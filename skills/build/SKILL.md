@@ -59,3 +59,9 @@ Never run a check with `git rebase --exec`. A rebase exports `GIT_DIR` to its co
 ## Clean up
 
 After the merge, remove the worktree with `git worktree remove <path>`.
+
+Then forget the plan: a plan is deleted when its work merges, and git keeps it.
+
+1. Move each open question of the plan to a note.
+2. When another document links to the plan, revise that document first. `memcore forget` refuses a plan that a document links to.
+3. Run `memcore forget <plan> --reason <text>`, and name the merge commit in the reason.
