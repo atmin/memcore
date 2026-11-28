@@ -41,7 +41,7 @@ The root is a level like any other, so nothing sits there loose. The folder give
 | --- | --- |
 | `memories/` | One current fact per file. When a fact is superseded, `forget` deletes it, and git keeps it. |
 | `plans/` | How to do one piece of work, written for an agent with no context. A plan is deleted when its work merges. |
-| `notes/` | Dated investigations. A note records findings at the time, not current truth. |
+| `notes/` | Dated investigations. A note records findings at the time, not current truth. A note can hold a [discussion](interface.md), in posts of you and agents. |
 | `skills/` | One folder per skill, in the open SKILL.md format<sup>[1](#sources)</sup>. A skill is a procedure that an agent follows, with any scripts it needs. |
 | `bin/` | Scripts: one executable file each, with any shared helper beside it. `push` links each script onto your `PATH`. |
 | `conventions.md` | The rules of one repo, for an agent with no context. A repo that keeps its own `AGENTS.md` needs no conventions file. |

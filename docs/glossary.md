@@ -37,3 +37,6 @@ The docs use each term below with one meaning only.
 - **held**: said of a commit of the review queue that the automatic push never sends. An example is a skill, or a commit with a likely secret.
 - **use log**: the local record of the calls of memcore, under `.git/memcore/`, which memcore never commits.
 - **read**: a document that a session reads, through a successful `show` or a tool call that a hook logs.
+- **discussion**: a note that holds posts. You and agents hold it with `memcore post` and `memcore wait`.
+- **post**: one message of a discussion: a heading that memcore writes, then the text of its author.
+- **participant**: the name under which you or an agent posts, such as `fable`.

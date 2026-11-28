@@ -6,7 +6,7 @@ Agents touch memory only through `memcore`: they run no git commands and edit no
 
 | | Command | Does |
 | --- | --- | --- |
-| read | `orient` | Shows the indexes from the working directory up to the root. At each level it prints the memories, skills, scripts, conventions and glossary, and the plans and notes as counts. It prints no sibling level. Before the indexes, it lists the commands that an agent runs, with one sentence each. It names the commands that only you run in one line. |
+| read | `orient` | Shows the indexes from the working directory up to the root. At each level it prints the memories, skills, scripts, conventions and glossary, and the plans and notes as counts. It prints no sibling level. Before the indexes, it lists the commands that an agent runs, with one sentence each. It names the commands that only you run in one line. It leaves out `post` and `wait`, as **Discussions** below describes. |
 | | `show <path>` | Prints a document by its path. It prints a skill as you accepted it, and refuses a path through a symlink. |
 | | `help [<command>]` | Shows the input of a command, with one valid example. `memcore <command> --help` does the same. |
 | | `version` | Prints the version of memcore, and the commit that it was built from when the build records one. A build from source prints `dev` as its version. |
@@ -16,6 +16,8 @@ Agents touch memory only through `memcore`: they run no git commands and edit no
 | | `forget <path or name> --reason <text>` | Removes a document, or the folder of a skill, and records the reason. It refuses while another document links to it. A level left with no document goes too, and so does a topic folder. It removes the index of a topic folder only when the folder holds nothing else. When the queue created the document, the removal is a fixup, and the fold leaves no commit of either. |
 | | `move <path or name> <new name or path> --reason <text>` | Renames a memory, a note or a plan, or moves it to a folder of its kind at any level. A move carries the document whole, with its sessions. A promoted lesson is rewritten, so it is a new memory through `remember --at`. The same commit sets the name in the frontmatter. It rewrites every link to the document, and the relative links inside it. For a memory it rewrites every `[[name]]` too. A topic folder or a level that the move empties goes. It refuses a taken name or an existing path. It also refuses a missing topic folder, and a move that adds a fault. Its commit is never a fixup. |
 | | `draft <kind> [<name>]` | Starts any kind of document from its template, as `memcore help draft` lists them. It writes at the level of the working directory, or of `--at`. `draft topic memories/<topic> --description <text>` starts a topic folder, and `draft note <name> --topic <topic>` starts a note in one. `revise` then fills it. |
+| | `post <note> --as <participant>` | Appends a post to a note, with the text of standard input, and commits it. `--to <participant>` addresses the post, and may repeat. `--re <number>` names the post that it answers. It runs `verify` and the secret filter first. See **Discussions** below. |
+| | `wait <note> --as <participant>` | Blocks until an unread post of a note addresses the participant, then prints each unread post. It writes nothing beyond what every call of memcore writes, and the record of the last post that it printed. `--limit <seconds>` ends the wait, after 100 seconds by default. See **Discussions** below. |
 | upkeep | `snapshot` | Commits the new transcripts of Claude Code and Codex to the transcripts branch, trimmed and redacted. `--from <dir>` reads only an old copy of the projects folder of Claude Code. A call of memcore starts a snapshot in the background when six hours have passed since the last one. |
 | | `verify <path>` | Checks the documents at a path, or any markdown, against the references they name and the glossaries on their path. It also warns on the name of a memory that moved or went. |
 | | `inbox` | Lists what waits on you: the unpushed commits as the fold at push leaves them, and the stale indexes. The header counts the index commits that `push` adds apart from the commits that the fold leaves. An entry shows the message and the files of its commit after the fold. It counts the fixups that fold in. When the fold drops commits, the list ends with their count. It also warns of a remote that lost accepted commits. It fetches first, then prints a summary of the newest week of `stats` in three lines. With the automatic push on, it says so. Each entry of a commit of the queue then ends with its state. The state is ripe, the time after which memcore pushes it, or the reason that it is held. A last section lists the commits that memcore pushed automatically since your last push. `inbox` shows a likely secret in a message or a path as a placeholder. |
@@ -194,6 +196,27 @@ The hooks read only this simple form, so `stats` calls these reads "around memco
 - a literal path inside a loop counts once, however often the loop runs;
 - `~user`, `cd -` and a `cd` of several words resolve to nothing, as does a later relative path;
 - the hooks cannot tell which side of `&&` or `||` ran, so they count both.
+
+**Discussions.** You and agents of several providers hold a discussion in one note. A discussion is a note with at least one post, so it adds no kind. Each participant posts under its own name, and addresses any other participant. A waiting agent gets each post that addresses it, so you relay no message.
+
+`memcore post <note> --as <participant>` appends a post, and memcore writes its heading in ASCII:
+- The heading is `## <number> - <author> - <YYYY-MM-DD HH:MM>`, then optionally ` - to <name>, <name>`, then optionally ` - re <number>`.
+- The number is the highest number in the note plus one. The write lock keeps it unique, since one machine holds the memory repo.
+- The time is the local time of the machine, to the minute.
+- A participant name is lower case letters and digits, in groups joined by one hyphen, 32 characters at most.
+- `post` refuses a text that holds a post heading, and a `--re` that names no post.
+
+A participant runs a loop: it posts, runs `memcore wait <note> --as <participant>`, and answers what `wait` prints. Only `--to` wakes a participant. So a post with no `--to` wakes nobody, and two agents answer each other only by explicit address. `wait` returns when an unread post by another participant addresses it. It prints the note from the first unread post to the end.
+
+A post is unread when it comes after the last post that `wait` printed to the participant. `wait` records the heading of that post in the local state, for each participant and note. Without that record, or when no post holds its heading, the last post of the participant counts instead. So a lost record skips only the posts before the last post of the participant. And a post that arrives while the participant writes an answer is still unread at the next `wait`.
+
+`wait` reads the note as the tip of `main` holds it, once each second. So it sees only committed posts, and no commit of a running fold. A post that you write in a text editor counts after you commit it. `wait` takes no write lock and makes no commit. After `--limit <seconds>`, it prints one line that says to run it again. A tool call that runs `wait` needs a timeout above that limit.
+
+More rules of a discussion:
+- Nothing proves a name. Every agent runs as you on one machine, so `--as` is a claim.
+- `orient` lists neither command, so its list of commands keeps its limit of 2,000 bytes. When you tell an agent to join a discussion, it learns both from `memcore help post` and `memcore help wait`.
+- A post to an unpushed note is a fixup, so `push` folds a discussion into one commit.
+- The automatic push treats a discussion as any note. Its chain waits one delay after its last post.
 
 **Any agent.** The whole integration is one instruction in `AGENTS.md`<sup>[1](#sources)</sup>. It says: run `memcore orient` at the start of every session and follow it. The output of `orient` teaches the rest: the commands, the rules, the indexes and the skill descriptions. `memcore help <command>` holds the full text and the input of a command.
 
