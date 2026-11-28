@@ -137,6 +137,35 @@ func TestHelp(t *testing.T) {
 		}
 	})
 
+	t.Run("the example of wait prints the post of the example of post", func(t *testing.T) {
+		help, err := run(t, home, "", "help", "wait")
+		if err != nil {
+			t.Fatalf("help wait: %v\n%s", err, help)
+		}
+		if !strings.HasPrefix(help, "memcore wait <note> --as <participant> [--limit <seconds>]\n") {
+			t.Errorf("the help of wait starts with no usage line:\n%s", help)
+		}
+		words := strings.Join(strings.Fields(help), " ")
+		for _, want := range []string{"timeout above the limit", "committed posts", "memcore post"} {
+			if !strings.Contains(words, want) {
+				t.Errorf("the help of wait lacks %q:\n%s", want, help)
+			}
+		}
+		var args []string
+		for _, line := range strings.Split(help, "\n") {
+			if rest, ok := strings.CutPrefix(line, "  memcore wait "); ok {
+				args = strings.Fields(rest)
+			}
+		}
+		if args == nil {
+			t.Fatalf("the help of wait holds no example:\n%s", help)
+		}
+		out, err := run(t, home, "", append([]string{"wait"}, args...)...)
+		if err != nil || !strings.HasPrefix(out, "## 1 - fable - ") {
+			t.Errorf("wait of the example: %v, output %q, want post 1", err, out)
+		}
+	})
+
 	t.Run("--help", func(t *testing.T) {
 		help, _ := run(t, home, "", "help", "remember")
 		for _, flag := range []string{"--help", "-h"} {
@@ -148,7 +177,7 @@ func TestHelp(t *testing.T) {
 
 	t.Run("the list", func(t *testing.T) {
 		out, err := run(t, home, "", "help")
-		if err != nil || !strings.Contains(out, "remember") || !strings.Contains(out, "memcore stats") || !strings.Contains(out, "\n  memcore post <note> ") || !strings.Contains(out, "memcore help <command>") {
+		if err != nil || !strings.Contains(out, "remember") || !strings.Contains(out, "memcore stats") || !strings.Contains(out, "\n  memcore post <note> ") || !strings.Contains(out, "\n  memcore wait <note> ") || !strings.Contains(out, "memcore help <command>") {
 			t.Errorf("help: %v, output %q, want the list of commands", err, out)
 		}
 		out, err = run(t, home, "", "help", "nope")

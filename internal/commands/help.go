@@ -157,6 +157,31 @@ the post folds into that change at the next push. For example:
 
   echo "Is the API stable?" | memcore post notes/api-review.md --as fable --to astra
 `,
+	"wait": `memcore wait <note> --as <participant> [--limit <seconds>]
+
+Blocks until a post of a note addresses the participant, then prints each unread post.
+It prints the note from the first unread post to the end, and returns.
+
+A post is unread when it comes after the last post that wait printed to the participant.
+Before the first wait, a post is unread when it comes after the last post of the participant.
+Only a post with --to <participant> by another participant ends the wait.
+
+wait reads only committed posts, as the tip of main holds them. A post that the person
+writes in a text editor counts after the person commits it. Without such a post, wait reads
+the note again each second. After --limit seconds, 100 by default and 3600 at most, it
+prints one line that says to run it again, and returns no error. So a tool call of an agent
+that runs wait needs a timeout above the limit.
+
+A participant in a discussion runs this loop:
+
+  1. memcore post addresses the others.
+  2. memcore wait gets their answers.
+  3. memcore post answers what wait printed, and the loop starts again.
+
+For example:
+
+  memcore wait notes/api-review.md --as astra
+`,
 	"verify": `memcore verify <path>
 
 Checks a document, or every document under a path, for dead references and forbidden
