@@ -313,6 +313,11 @@ func TestOrientCommands(t *testing.T) {
 				t.Errorf("orient lists %s, which only the person runs: %q", name, row)
 			}
 		}
+		for _, name := range []string{"post", "wait"} {
+			if strings.HasPrefix(row, "  memcore "+name+" ") {
+				t.Errorf("orient lists %s, which an agent learns from memcore help %s: %q", name, name, row)
+			}
+		}
 		if strings.HasPrefix(row, "  memcore reflect ") && strings.Contains(row, "Only the person runs a pass") {
 			t.Errorf("the row of reflect holds its rule of the person: %q", row)
 		}

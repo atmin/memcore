@@ -495,6 +495,32 @@ func TestReview(t *testing.T) {
 			want: []review{{created: 5, createdFixups: 3, dropped: 3, droppedFixups: 2}},
 		},
 		{
+			name: "a plain post counts as a queue commit, created, pushed and dropped",
+			events: []Event{
+				{Time: ago(3 * day), Command: "post", Paths: []string{"m/notes/talk.md"}, Outcome: "ok", Made: []string{"p1"}},
+				{Time: ago(2 * day), Command: "post", Paths: []string{"m/notes/other.md"}, Outcome: "ok", Made: []string{"p2"}},
+				{Time: ago(2 * day), Command: "push", Outcome: "ok", Pushed: []string{"p1"}},
+				{Time: ago(1 * day), Command: "drop", Outcome: "ok", Dropped: []string{"p2"}},
+			},
+			facts: with(map[string]fact{
+				"p1": factOf("post: m/notes/talk.md", "M m/notes/talk.md"),
+				"p2": factOf("post: m/notes/other.md", "M m/notes/other.md"),
+			}),
+			want: []review{{created: 2, pushed: 1, dropped: 1}},
+		},
+		{
+			name: "a post that is a fixup counts as a created fixup",
+			events: []Event{
+				{Time: ago(day), Command: "draft", Paths: []string{"m/notes/talk.md"}, Outcome: "ok", Made: []string{"d1"}},
+				{Time: ago(day), Command: "post", Paths: []string{"m/notes/talk.md"}, Outcome: "ok", Made: []string{"p1"}},
+			},
+			facts: with(map[string]fact{
+				"d1": factOf("draft: m/notes/talk.md", "A m/notes/talk.md"),
+				"p1": factOf("fixup! draft: m/notes/talk.md", "M m/notes/talk.md"),
+			}),
+			want: []review{{created: 2, createdFixups: 1}},
+		},
+		{
 			name: "a remember that failed after its commit counts as created",
 			events: []Event{
 				{Time: ago(day), Command: "remember", Paths: []string{a}, Outcome: "error", Error: "index the level", Made: []string{"r1"}},

@@ -20,6 +20,25 @@ func example(t *testing.T, help string) string {
 	return in + "\n"
 }
 
+// pipedExample returns the text and the arguments of an example line of a help text:
+// echo "<text>" | memcore <command> <arguments>.
+func pipedExample(t *testing.T, help, command string) (string, []string) {
+	t.Helper()
+	for _, line := range strings.Split(help, "\n") {
+		before, after, ok := strings.Cut(strings.TrimSpace(line), " | memcore "+command+" ")
+		if !ok {
+			continue
+		}
+		text, ok := strings.CutPrefix(before, "echo ")
+		if !ok || len(text) < 2 || text[0] != '"' || text[len(text)-1] != '"' {
+			t.Fatalf("the example pipes no quoted text: %q", line)
+		}
+		return text[1:len(text)-1] + "\n", strings.Fields(after)
+	}
+	t.Fatalf("the help holds no example of the form echo \"<text>\" | memcore %s:\n%s", command, help)
+	return "", nil
+}
+
 func TestHelp(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 	home, repo, _ := newMemory(t)
@@ -92,6 +111,32 @@ func TestHelp(t *testing.T) {
 		}
 	})
 
+	t.Run("the example of post posts", func(t *testing.T) {
+		help, err := run(t, home, "", "help", "post")
+		if err != nil {
+			t.Fatalf("help post: %v\n%s", err, help)
+		}
+		if !strings.HasPrefix(help, "memcore post <note> --as <participant> [--to <participant>] [--re <number>] < text\n") {
+			t.Errorf("the help of post starts with no usage line:\n%s", help)
+		}
+		words := strings.Join(strings.Fields(help), " ")
+		for _, want := range []string{"## <number> - <author> - <YYYY-MM-DD HH:MM>", "memcore wait", "A post with no --to wakes nobody"} {
+			if !strings.Contains(words, want) {
+				t.Errorf("the help of post lacks %q:\n%s", want, help)
+			}
+		}
+		text, args := pipedExample(t, help, "post")
+		if out, err := run(t, home, "", "draft", "note", "api-review", "--description", "Read when you review the API."); err != nil {
+			t.Fatalf("draft note: %v\n%s", err, out)
+		}
+		if out, err := run(t, home, text, append([]string{"post"}, args...)...); err != nil {
+			t.Fatalf("post of the example: %v\n%s", err, out)
+		}
+		if got := head(t, repo); got != "fixup! draft: notes/api-review.md" {
+			t.Errorf("commit = %q", got)
+		}
+	})
+
 	t.Run("--help", func(t *testing.T) {
 		help, _ := run(t, home, "", "help", "remember")
 		for _, flag := range []string{"--help", "-h"} {
@@ -103,7 +148,7 @@ func TestHelp(t *testing.T) {
 
 	t.Run("the list", func(t *testing.T) {
 		out, err := run(t, home, "", "help")
-		if err != nil || !strings.Contains(out, "remember") || !strings.Contains(out, "memcore stats") || !strings.Contains(out, "memcore help <command>") {
+		if err != nil || !strings.Contains(out, "remember") || !strings.Contains(out, "memcore stats") || !strings.Contains(out, "\n  memcore post <note> ") || !strings.Contains(out, "memcore help <command>") {
 			t.Errorf("help: %v, output %q, want the list of commands", err, out)
 		}
 		out, err = run(t, home, "", "help", "nope")

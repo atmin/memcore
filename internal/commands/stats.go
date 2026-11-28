@@ -37,7 +37,7 @@ const (
 )
 
 // queueSubjects start the subjects of the commits that agents add to the review queue.
-var queueSubjects = []string{"remember:", "revise:", "forget:", "draft:", "move:"}
+var queueSubjects = []string{"remember:", "revise:", "forget:", "draft:", "move:", "post:"}
 
 // fixupSubject starts the subject of a fixup, which push folds into the commit that it names.
 const fixupSubject = "fixup! "
@@ -54,7 +54,7 @@ type fileStatus struct{ status, path string }
 
 // review counts the commits of the review queue in a week, and the memories that its pushes accepted.
 type review struct {
-	created, createdFixups int // the commits of remember, revise, forget and draft, with the fixups among them
+	created, createdFixups int // the commits that agents add to the review queue, with the fixups among them
 	pushed                 int
 	byAgent                int // the pushed commits of the push lines that an agent ran
 	dropped, droppedFixups int
@@ -515,7 +515,7 @@ func (w *week) add(lines []logLine, facts map[string]fact, changed map[string][]
 				t.forgotten++
 			}
 		}
-		if slices.Contains([]string{"remember", "revise", "forget", "draft", "move"}, e.Command) {
+		if slices.Contains([]string{"remember", "revise", "forget", "draft", "move", "post"}, e.Command) {
 			for _, sha := range e.Made {
 				w.review.created++
 				if f, ok := lookup(sha); ok && strings.HasPrefix(f.subject, fixupSubject) {

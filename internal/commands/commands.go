@@ -28,6 +28,7 @@ type Command struct {
 	More   string // the sentences after the first, which help and the usage print and orient leaves out
 	Yours  bool   // only the person runs it
 	Hidden bool   // only a hook of an agent runs it, so orient, help and the usage leave it out
+	Rare   bool   // help and the usage print the row, and orient leaves it out
 	Help   string // unused: helps, in help.go, holds the help of each command
 	Run    func(env Env, args []string) error
 }
@@ -50,6 +51,7 @@ func Table() []Command {
 		{Name: "forget", Args: "<path or name> --reason <text>", Does: "Removes a document, or the folder of a skill, and commits the removal with the reason.", Run: runForget},
 		{Name: "move", Args: "<path or name> <new name or path> --reason <text>", Does: "Renames a memory, a note or a plan, or moves it to a topic folder or another level, and rewrites every link to it in the same commit.", Run: runMove},
 		{Name: "draft", Args: "<kind> [<name>]", Does: "Starts a plan, a note, a script, a helper, a skill, a topic folder, a conventions file or a glossary from its template, and commits it.", Run: runDraft},
+		{Name: "post", Args: "<note> --as <participant> [--to <participant>] [--re <number>]", Does: "Appends a post that it reads from standard input to a note, and commits it.", Rare: true, Run: runPost},
 		{Name: "verify", Args: "<path>", Does: "Checks a document, or every document under a path, for dead references and forbidden words.", Run: runVerify},
 		{Name: "snapshot", Args: "[--from <dir>]", Does: "Commits the new transcripts of Claude Code and Codex to the transcripts branch, trimmed and redacted.", Run: runSnapshot},
 		{Name: "inbox", Does: "Fetches, then lists the unpushed commits as the fold at push leaves them.", Run: runInbox},

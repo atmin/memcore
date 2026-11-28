@@ -77,7 +77,7 @@ func orientation(repo, dir string) (orientText, error) {
 	fmt.Fprintln(&w)
 	var yours []string
 	for _, c := range Table() {
-		if c.Hidden {
+		if c.Hidden || c.Rare {
 			continue
 		}
 		if c.Yours {

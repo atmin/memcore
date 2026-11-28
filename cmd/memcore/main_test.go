@@ -119,7 +119,7 @@ func TestUsage(t *testing.T) {
 	if !strings.HasPrefix(out, "usage: memcore <command> [arguments]\n") {
 		t.Errorf("usage = %q, want the line of the form first", out)
 	}
-	show := false
+	show, post := false, false
 	for _, row := range strings.Split(out, "\n") {
 		f := strings.Fields(row)
 		if len(f) == 0 {
@@ -127,6 +127,9 @@ func TestUsage(t *testing.T) {
 		}
 		if f[0] == "hook" {
 			t.Errorf("the usage names hook: %q", row)
+		}
+		if f[0] == "post" {
+			post = true
 		}
 		if f[0] == "show" {
 			show = true
@@ -137,5 +140,8 @@ func TestUsage(t *testing.T) {
 	}
 	if !show {
 		t.Errorf("the usage has no row of show:\n%s", out)
+	}
+	if !post {
+		t.Errorf("the usage has no row of post:\n%s", out)
 	}
 }

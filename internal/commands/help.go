@@ -136,6 +136,27 @@ memcore writes its index below the frontmatter. A nested topic needs its parent 
 
   memcore draft note slow-search --description "Read when search is slow."
 `,
+	"post": `memcore post <note> --as <participant> [--to <participant>] [--re <number>] < text
+
+Appends one post to a note, and commits it. The text of the post comes from standard input.
+A note with posts is a discussion, and memcore draft note starts the note. memcore writes
+the heading of each post, with its number and the local time to the minute:
+
+  ## <number> - <author> - <YYYY-MM-DD HH:MM> - to <name>, <name> - re <number>
+
+The parts "to" and "re" are optional. The number is the highest number in the note plus one.
+
+  --as <participant>  the author, such as fable: lower case letters and digits, in groups
+                      joined by one hyphen, 32 characters at most
+  --to <participant>  a participant whom the post addresses; it may repeat
+  --re <number>       the post that this one answers, which must exist
+
+--to wakes a participant who runs memcore wait on the note. A post with no --to wakes
+nobody. The text holds no post heading. When the last change of the note is not pushed,
+the post folds into that change at the next push. For example:
+
+  echo "Is the API stable?" | memcore post notes/api-review.md --as fable --to astra
+`,
 	"verify": `memcore verify <path>
 
 Checks a document, or every document under a path, for dead references and forbidden
