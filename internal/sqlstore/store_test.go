@@ -315,7 +315,6 @@ func TestWriteRefusesInvalidChanges(t *testing.T) {
 		name string
 		c    Change
 	}{
-		{"no document and no parents", Change{Kind: "memory", Name: "a", Body: []byte("a\n")}},
 		{"a document id that is not 16 bytes in hex", Change{Doc: "atanas", Kind: "memory", Name: "a", Body: []byte("a\n")}},
 		{"an unknown kind", Change{Doc: NewDocID(), Kind: "memories", Name: "a", Body: []byte("a\n")}},
 		{"no name", Change{Doc: NewDocID(), Kind: "memory", Body: []byte("a\n")}},

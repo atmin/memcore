@@ -159,26 +159,57 @@ func (s *Store) Body(hash string) ([]byte, error) {
 	return b, nil
 }
 
+// Description returns the description of the body with hash as a document of kind, which a write derived
+// from the body. A purged body has no description.
+func (s *Store) Description(hash, kind string) (string, error) {
+	cp, err := s.openCopy()
+	if err != nil {
+		return "", err
+	}
+	if cp != nil {
+		defer cp.Close()
+	}
+	purged, err := isPurged(s.db, cp, hash)
+	if err != nil {
+		return "", fmt.Errorf("read the description of %s: %w", hash, err)
+	}
+	if purged {
+		return "", fmt.Errorf("read the description of %s: %w", hash, ErrPurged)
+	}
+	files := []querier{s.db}
+	if cp != nil {
+		files = []querier{cp, s.db}
+	}
+	for _, q := range files {
+		var d string
+		found, err := queryOne(q, "summary", &d, `SELECT description FROM summary WHERE hash = ? AND kind = ?`, hash, kind)
+		if err != nil {
+			return "", fmt.Errorf("read the description of %s: %w", hash, err)
+		}
+		if found {
+			return d, nil
+		}
+	}
+	return "", fmt.Errorf("read the description of %s as a %s: %w", hash, kind, ErrNotFound)
+}
+
 // body reads the body with hash from the copy, which may be nil, and then from the outbox.
+// It returns ErrPurged when either file marks the hash as purged.
 func body(outbox querier, cp *sql.DB, hash string) ([]byte, error) {
+	purged, err := isPurged(outbox, cp, hash)
+	if err != nil {
+		return nil, err
+	}
+	if purged {
+		return nil, ErrPurged
+	}
 	files := []querier{outbox}
 	if cp != nil {
 		files = []querier{cp, outbox}
 	}
 	for _, q := range files {
-		rows, err := q.Query(`SELECT bytes FROM content WHERE hash = ?`, hash)
-		if err != nil {
-			if strings.Contains(err.Error(), "no such table: content") {
-				continue
-			}
-			return nil, err
-		}
 		var b []byte
-		found := rows.Next()
-		if found {
-			err = rows.Scan(&b)
-		}
-		rows.Close()
+		found, err := queryOne(q, "content", &b, `SELECT bytes FROM content WHERE hash = ?`, hash)
 		if err != nil {
 			return nil, err
 		}
