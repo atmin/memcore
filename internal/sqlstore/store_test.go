@@ -1,0 +1,505 @@
+package sqlstore
+
+import (
+	"database/sql"
+	"errors"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// newStore opens a store in a new temporary directory, and closes it at the end of the test.
+func newStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "memcore"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+// write writes c, and fails the test on an error.
+func write(t *testing.T, s *Store, c Change) Version {
+	t.Helper()
+	v, err := s.Write(c)
+	if err != nil {
+		t.Fatalf("write %s %s: %v", c.Kind, c.Name, err)
+	}
+	return v
+}
+
+// first returns the change of a first version of a new document.
+func first(kind, name, body string) Change {
+	return Change{Doc: NewDocID(), Kind: kind, Name: name, Body: []byte(body)}
+}
+
+// outbox opens the outbox of s for a test to read with SQL.
+func outbox(t *testing.T, s *Store) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(s.dir, outboxFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+// count returns the count of rows that query selects.
+func count(t *testing.T, db *sql.DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM "+query, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// fillCopy creates the copy of s, shared.db, with the schema and the given versions and bodies.
+// The bodies are stored under their hashes, with an empty description of the kind memory.
+func fillCopy(t *testing.T, s *Store, versions []Version, bodies ...string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(s.dir, copyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range versions {
+		if err := insertVersion(db, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, b := range bodies {
+		if err := insertBody(db, []byte(b), "memory", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+var hexID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func TestOpenCreatesTheSchema(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a", "memcore")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := os.Stat(filepath.Join(dir, outboxFile)); err != nil {
+		t.Fatalf("Open made no outbox: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, copyFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Open made a copy, or failed to look: %v", err)
+	}
+	db := outbox(t, s)
+	want := map[string][]string{
+		"version": {"id", "doc", "parents", "level", "kind", "name", "exec", "forgotten", "body", "reason", "machine", "session", "time"},
+		"content": {"hash", "bytes"},
+		"summary": {"hash", "kind", "description"},
+		"purged":  {"hash", "time"},
+		"meta":    {"key", "value"},
+	}
+	for table, columns := range want {
+		rows, err := db.Query("SELECT name FROM pragma_table_info(?) ORDER BY cid", table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for rows.Next() {
+			var c string
+			if err := rows.Scan(&c); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, c)
+		}
+		rows.Close()
+		if !reflect.DeepEqual(got, columns) {
+			t.Errorf("the columns of %s are %v, want %v", table, got, columns)
+		}
+	}
+	if n := count(t, db, "sqlite_master WHERE type = 'table'"); n != len(want) {
+		t.Errorf("the outbox has %d tables, want %d", n, len(want))
+	}
+}
+
+func TestOpenTwiceKeepsTheMachineID(t *testing.T) {
+	dir := t.TempDir()
+	snapshot := func() (string, string) {
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		db := outbox(t, s)
+		var schemaText, meta string
+		if err := db.QueryRow("SELECT group_concat(sql, ';') FROM (SELECT sql FROM sqlite_master ORDER BY name)").Scan(&schemaText); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow("SELECT group_concat(key || '=' || value, ';') FROM meta").Scan(&meta); err != nil {
+			t.Fatal(err)
+		}
+		if !hexID.MatchString(s.Machine()) {
+			t.Errorf("the machine id %q is not 16 bytes in hex", s.Machine())
+		}
+		if meta != "machine="+s.Machine() {
+			t.Errorf("meta holds %q, want the machine id %s", meta, s.Machine())
+		}
+		return schemaText, s.Machine()
+	}
+	schema1, machine1 := snapshot()
+	schema2, machine2 := snapshot()
+	if machine1 != machine2 {
+		t.Errorf("the machine id changed from %s to %s", machine1, machine2)
+	}
+	if schema1 != schema2 {
+		t.Errorf("the second Open changed the schema:\n%s\n%s", schema1, schema2)
+	}
+	other := newStore(t)
+	if other.Machine() == machine1 {
+		t.Errorf("two stores have the same machine id %s", machine1)
+	}
+}
+
+func TestWriteStoresVersionBodyAndSummary(t *testing.T) {
+	s := newStore(t)
+	c := Change{Doc: refDoc, Level: "dev/app", Kind: "script", Name: "greet", Exec: true, Body: []byte("#!/bin/sh\n# Run when you greet.\necho hello\n"), Reason: "a test", Session: "claude:1"}
+	v := write(t, s, c)
+	want := Fields{Doc: refDoc, Level: "dev/app", Kind: "script", Name: "greet", Exec: true, Body: BodyHash(c.Body)}
+	if !reflect.DeepEqual(v.Fields, want) || v.ID != VersionID(want) {
+		t.Errorf("Write returned %+v, want the fields %+v and the id %s", v, want, VersionID(want))
+	}
+
+	db := outbox(t, s)
+	var got Version
+	var parents string
+	var exec, forgotten int
+	var reason, session sql.NullString
+	err := db.QueryRow("SELECT id, doc, parents, level, kind, name, exec, forgotten, body, reason, machine, session, time FROM version").
+		Scan(&got.ID, &got.Doc, &parents, &got.Level, &got.Kind, &got.Name, &exec, &forgotten, &got.Body, &reason, &got.Machine, &session, &got.Time)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != v.ID || got.Doc != refDoc || parents != "" || got.Level != "dev/app" || got.Kind != "script" || got.Name != "greet" ||
+		exec != 1 || forgotten != 0 || got.Body != want.Body || reason.String != "a test" || session.String != "claude:1" ||
+		got.Machine != s.Machine() || got.Time != v.Time || got.Time == 0 {
+		t.Errorf("the row is %+v, parents %q, exec %d, forgotten %d, reason %v, session %v; want the version %+v", got, parents, exec, forgotten, reason, session, v)
+	}
+	var stored []byte
+	if err := db.QueryRow("SELECT bytes FROM content WHERE hash = ?", want.Body).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if string(stored) != string(c.Body) {
+		t.Errorf("content holds %q, want %q", stored, c.Body)
+	}
+	var description string
+	if err := db.QueryRow("SELECT description FROM summary WHERE hash = ? AND kind = 'script'", want.Body).Scan(&description); err != nil {
+		t.Fatal(err)
+	}
+	if description != "Run when you greet." {
+		t.Errorf("summary holds %q, want the comment line", description)
+	}
+
+	child := write(t, s, Change{Parents: []string{v.ID}, Level: "dev/app", Kind: "script", Name: "greet", Exec: true, Body: []byte("#!/bin/sh\necho hi\n")})
+	if child.Doc != refDoc || !reflect.DeepEqual(child.Parents, []string{v.ID}) {
+		t.Errorf("the second version has the document %s and the parents %v, want %s and %s", child.Doc, child.Parents, refDoc, v.ID)
+	}
+	if n := count(t, db, "version WHERE parents = ?", v.ID); n != 1 {
+		t.Errorf("%d rows name the first version as their parent, want 1", n)
+	}
+}
+
+func TestWriteImportsNoNetwork(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), f, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imp := range parsed.Imports {
+			p, _ := strconv.Unquote(imp.Path.Value)
+			if p == "net/url" {
+				continue // it escapes the path of a file, and opens no connection
+			}
+			if p == "net" || strings.HasPrefix(p, "net/") || p == "crypto/tls" || strings.HasPrefix(p, "github.com/atmin/memcore/") && p != "github.com/atmin/memcore/internal/store" {
+				t.Errorf("%s imports %s", f, p)
+			}
+		}
+	}
+}
+
+func TestSameVersionTwiceIsStoredOnce(t *testing.T) {
+	s := newStore(t)
+	c := Change{Doc: refDoc, Kind: "memory", Name: "atanas", Body: []byte("hello\n"), Reason: "first", Session: "claude:1"}
+	v1 := write(t, s, c)
+	c.Reason, c.Session = "second", "codex:2"
+	v2 := write(t, s, c)
+	if v1.ID != refV1 || !reflect.DeepEqual(v2, v1) {
+		t.Errorf("the second write returned %+v, want the first row %+v with the id %s", v2, v1, refV1)
+	}
+	db := outbox(t, s)
+	for _, table := range []string{"version", "content", "summary"} {
+		if n := count(t, db, table); n != 1 {
+			t.Errorf("the table %s has %d rows, want 1", table, n)
+		}
+	}
+
+	// A version that the copy holds already is not written to the outbox again.
+	other := newStore(t)
+	shared := Version{ID: refV1, Fields: Fields{Doc: refDoc, Kind: "memory", Name: "atanas", Body: helloHash}, Machine: "elsewhere", Time: 1}
+	fillCopy(t, other, []Version{shared}, "hello\n")
+	got := write(t, other, c)
+	if !reflect.DeepEqual(got, shared) {
+		t.Errorf("a write of a version in the copy returned %+v, want the row of the copy %+v", got, shared)
+	}
+	if n := count(t, outbox(t, other), "version"); n != 0 {
+		t.Errorf("the outbox holds %d versions, want 0", n)
+	}
+}
+
+func TestWriteRefusesUnknownParent(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "atanas", "hello\n"))
+	_, err := s.Write(Change{Parents: []string{v.ID, refOther}, Kind: "memory", Name: "atanas", Body: []byte("bye\n")})
+	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), refOther) {
+		t.Errorf("a write with an unknown parent returned %v, want ErrNotFound that names %s", err, refOther)
+	}
+	if n := count(t, outbox(t, s), "version"); n != 1 {
+		t.Errorf("the outbox holds %d versions, want 1", n)
+	}
+}
+
+func TestWriteRefusesParentsOfTwoDocuments(t *testing.T) {
+	s := newStore(t)
+	a := write(t, s, first("memory", "a", "a\n"))
+	b := write(t, s, first("memory", "b", "b\n"))
+	for _, parents := range [][]string{{a.ID, b.ID}, {b.ID, a.ID}} {
+		_, err := s.Write(Change{Parents: parents, Kind: "memory", Name: "a", Body: []byte("ab\n")})
+		if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), a.Doc) || !strings.Contains(err.Error(), b.Doc) {
+			t.Errorf("a write with the parents %v returned %v, want ErrRefused that names both documents", parents, err)
+		}
+	}
+	_, err := s.Write(Change{Doc: b.Doc, Parents: []string{a.ID}, Kind: "memory", Name: "a", Body: []byte("ab\n")})
+	if !errors.Is(err, ErrRefused) {
+		t.Errorf("a write that names another document than its parent returned %v, want ErrRefused", err)
+	}
+	if n := count(t, outbox(t, s), "version"); n != 2 {
+		t.Errorf("the outbox holds %d versions, want 2", n)
+	}
+}
+
+func TestWriteRefusesInvalidChanges(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "atanas", "hello\n"))
+	tests := []struct {
+		name string
+		c    Change
+	}{
+		{"no document and no parents", Change{Kind: "memory", Name: "a", Body: []byte("a\n")}},
+		{"a document id that is not 16 bytes in hex", Change{Doc: "atanas", Kind: "memory", Name: "a", Body: []byte("a\n")}},
+		{"an unknown kind", Change{Doc: NewDocID(), Kind: "memories", Name: "a", Body: []byte("a\n")}},
+		{"no name", Change{Doc: NewDocID(), Kind: "memory", Body: []byte("a\n")}},
+		{"a forget with a body", Change{Parents: []string{v.ID}, Kind: "memory", Name: "atanas", Forgotten: true, Body: []byte("a\n")}},
+		{"a forget without parents", Change{Doc: NewDocID(), Kind: "memory", Name: "atanas", Forgotten: true}},
+	}
+	for _, tt := range tests {
+		if _, err := s.Write(tt.c); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s: Write returned %v, want ErrRefused", tt.name, err)
+		}
+	}
+	if n := count(t, outbox(t, s), "version"); n != 1 {
+		t.Errorf("the outbox holds %d versions, want 1", n)
+	}
+}
+
+func TestNameAndSessionsLeaveTheBody(t *testing.T) {
+	const want = "---\ndescription: Read when you greet.\ntype: user\n---\n\nhello\n"
+	tests := []struct {
+		kind string
+		body string
+	}{
+		{"memory", "---\nname: greet\ndescription: Read when you greet.\ntype: user\nsessions:\n  - claude:1\n  - codex:2\n---\n\nhello\n"},
+		{"memory", "---\nname: \"hello-there\"\ndescription: Read when you greet.\ntype: user\nsessions: [claude:3]\n---\n\nhello\n"},
+		{"memory", "---\ndescription: Read when you greet.\nname: other\ntype: user\nsessions: []\n---\n\nhello\n"},
+		{"memory", "---\ndescription: Read when you greet.\ntype: user\nsessions:\n- claude:4\n---\n\nhello\n"},
+		{"memory", want},
+		{"plan", "---\nname: greet\ndescription: Read when you greet.\ntype: user\n---\n\nhello\n"},
+		{"note", "---\nname: greet\ndescription: Read when you greet.\ntype: user\nsessions: [a, b]\n---\n\nhello\n"},
+	}
+	s := newStore(t)
+	for _, tt := range tests {
+		v := write(t, s, first(tt.kind, "greet", tt.body))
+		if v.Body != BodyHash([]byte(want)) {
+			t.Errorf("%s %q: the body hash is %s, want the hash of %q", tt.kind, tt.body, v.Body, want)
+		}
+	}
+	db := outbox(t, s)
+	if n := count(t, db, "content"); n != 1 {
+		t.Errorf("content holds %d bodies, want 1", n)
+	}
+	var stored string
+	if err := db.QueryRow("SELECT bytes FROM content").Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != want {
+		t.Errorf("content holds %q, want %q", stored, want)
+	}
+}
+
+func TestScriptBodyIsStoredByteForByte(t *testing.T) {
+	tests := []struct {
+		kind, name, body string
+	}{
+		{"script", "greet", "#!/bin/sh\n# Run when you greet.\necho hello\n"},
+		{"script", "front", "---\nname: front\nsessions: [a]\n---\n"},
+		{"skill", "voice/SKILL.md", "---\nname: voice\ndescription: Use when you write.\n---\n\n# Voice\n"},
+		{"skill", "voice/check.sh", "#!/bin/sh\r\necho check\r\n"},
+		{"topic", "payments", "---\nname: payments\ndescription: Read when you pay.\n---\n"},
+		{"conventions", "conventions", "# Conventions\n"},
+		{"glossary", "glossary", "---\nname: x\n---\n"},
+		{"memory", "plain", "no frontmatter\nname: x\n"},
+		{"memory", "open", "---\nname: open\nno closing line\n"},
+		{"note", "empty", ""},
+	}
+	s := newStore(t)
+	db := outbox(t, s)
+	for _, tt := range tests {
+		v := write(t, s, first(tt.kind, tt.name, tt.body))
+		var stored []byte
+		if err := db.QueryRow("SELECT bytes FROM content WHERE hash = ?", v.Body).Scan(&stored); err != nil {
+			t.Fatalf("%s %s: %v", tt.kind, tt.name, err)
+		}
+		if string(stored) != tt.body || v.Body != BodyHash([]byte(tt.body)) {
+			t.Errorf("%s %s: content holds %q under %s, want %q under its hash", tt.kind, tt.name, stored, v.Body, tt.body)
+		}
+	}
+}
+
+func TestDescriptionOfEachKind(t *testing.T) {
+	const fm = "---\nname: x\ndescription: Read when you test.\n---\n\n# Title\n"
+	tests := []struct {
+		kind, body, want string
+	}{
+		{"memory", fm, "Read when you test."},
+		{"plan", fm, "Read when you test."},
+		{"note", fm, "Read when you test."},
+		{"skill", fm, "Read when you test."},
+		{"topic", fm, "Read when you test."},
+		{"memory", "---\ndescription: \"Read when: you test.\"\n---\n", "Read when: you test."},
+		{"memory", "no frontmatter\n", ""},
+		{"memory", "---\ntype: user\n---\n", ""},
+		{"memory", "---\ndescription: [a, b]\n---\n", ""},
+		{"skill", "#!/bin/sh\n# Run when you test.\n", ""},
+		{"script", "#!/bin/sh\n# Run when you test.\necho\n", "Run when you test."},
+		{"script", "#!/bin/sh\n\n  #   Run when you test.  \n", "Run when you test."},
+		{"script", "# Run when you test.\n", "Run when you test."},
+		{"script", "#!/bin/sh\n#\n# Run when you test.\n", ""},
+		{"script", "#!/bin/sh\necho\n# Run when you test.\n", ""},
+		{"script", fm, ""},
+		{"conventions", fm, "Read before you change anything in this repo."},
+		{"glossary", "# Glossary\n", "Read before you name anything at this level."},
+	}
+	s := newStore(t)
+	db := outbox(t, s)
+	for _, tt := range tests {
+		v := write(t, s, first(tt.kind, "x", tt.body))
+		var got string
+		if err := db.QueryRow("SELECT description FROM summary WHERE hash = ? AND kind = ?", v.Body, tt.kind).Scan(&got); err != nil {
+			t.Fatalf("%s %q: %v", tt.kind, tt.body, err)
+		}
+		if got != tt.want {
+			t.Errorf("%s %q: the description is %q, want %q", tt.kind, tt.body, got, tt.want)
+		}
+	}
+}
+
+func TestSameBytesTwoKindsTwoSummaries(t *testing.T) {
+	const body = "#!/bin/sh\n# Run when you test.\necho\n"
+	for _, kinds := range [][2]string{{"script", "skill"}, {"skill", "script"}} {
+		s := newStore(t)
+		a := write(t, s, first(kinds[0], "x/check.sh", body))
+		b := write(t, s, first(kinds[1], "x/check.sh", body))
+		if a.Body != b.Body {
+			t.Fatalf("%v: the body hashes differ: %s and %s", kinds, a.Body, b.Body)
+		}
+		db := outbox(t, s)
+		if n := count(t, db, "content"); n != 1 {
+			t.Errorf("%v: content holds %d bodies, want 1", kinds, n)
+		}
+		want := map[string]string{"script": "Run when you test.", "skill": ""}
+		rows, err := db.Query("SELECT kind, description FROM summary WHERE hash = ?", a.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for rows.Next() {
+			var k, d string
+			if err := rows.Scan(&k, &d); err != nil {
+				t.Fatal(err)
+			}
+			got[k] = d
+		}
+		rows.Close()
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%v: the summaries are %v, want %v", kinds, got, want)
+		}
+	}
+}
+
+func TestRepeatedFirstWriteIsOneVersion(t *testing.T) {
+	s := newStore(t)
+	doc := NewDocID()
+	if !hexID.MatchString(doc) || doc == NewDocID() {
+		t.Fatalf("NewDocID returned %q, want 16 random bytes in hex", doc)
+	}
+	c := Change{Doc: doc, Kind: "note", Name: "linked", Body: []byte("---\ndescription: Read when you link " + doc + ".\n---\n"), Session: "claude:1"}
+	v1 := write(t, s, c)
+	c.Session = "claude:2"
+	v2 := write(t, s, c)
+	if v1.ID != v2.ID || v1.Doc != doc {
+		t.Errorf("the writes gave the versions %s and %s of the document %s, want one version of %s", v1.ID, v2.ID, v1.Doc, doc)
+	}
+	if n := count(t, outbox(t, s), "version"); n != 1 {
+		t.Errorf("the outbox holds %d versions, want 1", n)
+	}
+}
+
+func TestWriteRefusesASecondFirstVersion(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, Change{Doc: refDoc, Kind: "memory", Name: "atanas", Body: []byte("hello\n")})
+	for _, c := range []Change{
+		{Doc: refDoc, Kind: "memory", Name: "atanas", Body: []byte("bye\n")},
+		{Doc: refDoc, Kind: "note", Name: "elsewhere", Body: []byte("hello\n")},
+	} {
+		if _, err := s.Write(c); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), refDoc) {
+			t.Errorf("a second first version of %s %s returned %v, want ErrRefused that names the document", c.Kind, c.Name, err)
+		}
+	}
+	if n := count(t, outbox(t, s), "version"); n != 1 {
+		t.Errorf("the outbox holds %d versions, want 1", n)
+	}
+
+	// The copy holds the document.
+	other := newStore(t)
+	fillCopy(t, other, []Version{v}, "hello\n")
+	if _, err := other.Write(Change{Doc: refDoc, Kind: "memory", Name: "atanas", Body: []byte("bye\n")}); !errors.Is(err, ErrRefused) {
+		t.Errorf("a second first version of a document in the copy returned %v, want ErrRefused", err)
+	}
+	if n := count(t, outbox(t, other), "version"); n != 0 {
+		t.Errorf("the outbox holds %d versions, want 0", n)
+	}
+}
