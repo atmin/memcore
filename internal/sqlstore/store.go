@@ -139,12 +139,13 @@ func (s *Store) Machine() string {
 }
 
 // openFile opens the SQLite file at path, with no network. The outbox takes a write lock at the start of
-// each transaction, so a busy file waits instead of failing.
+// each transaction, so a busy file waits instead of failing. A read-only file is mapped into memory: each read
+// opens the copy with an empty cache, and the map saves a system call for each page.
 func openFile(path string, readOnly bool) (*sql.DB, error) {
 	// A file URI with an escaped path: SQLite reads ?, # and % of a bare path as URI syntax.
 	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=busy_timeout(5000)"
 	if readOnly {
-		dsn += "&mode=ro"
+		dsn += "&mode=ro&_pragma=mmap_size(1073741824)"
 	} else {
 		dsn += "&_pragma=journal_mode(WAL)&_txlock=immediate"
 	}

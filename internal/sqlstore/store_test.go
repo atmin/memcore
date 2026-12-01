@@ -65,7 +65,13 @@ func count(t *testing.T, db *sql.DB, query string, args ...any) int {
 // The bodies are stored under their hashes, with an empty description of the kind memory.
 func fillCopy(t *testing.T, s *Store, versions []Version, bodies ...string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(s.dir, copyFile))
+	makeCopy(t, filepath.Join(s.dir, copyFile), versions, bodies...)
+}
+
+// makeCopy creates a database at path, as fillCopy does.
+func makeCopy(t *testing.T, path string, versions []Version, bodies ...string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
