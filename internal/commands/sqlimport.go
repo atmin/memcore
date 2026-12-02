@@ -32,6 +32,8 @@ func sqlCommand(name string) (func(Env, []string) error, bool) {
 		return runSQLExport, true
 	case "show":
 		return runSQLShow, true
+	case "history":
+		return runSQLHistory, true
 	}
 	return nil, false
 }

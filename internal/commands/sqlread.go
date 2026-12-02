@@ -88,12 +88,7 @@ func parseDocArg(arg string) (docArg, error) {
 				a.literal = p
 			}
 		}
-		ref := rest[i+1:]
-		if len(ref) < minRef || len(ref) > 64 {
-			a.refErr = inputErrf("the version reference %s holds %d characters: a reference is a version id or its first %d characters or more", ref, len(ref), minRef)
-		} else {
-			a.version = ref
-		}
+		a.version, a.refErr = parseRef(rest[i+1:])
 		rest = rest[:i]
 	}
 	if id, ok := strings.CutPrefix(rest, docPrefix); ok {
@@ -140,6 +135,14 @@ func holdsDoc(s *sqlstore.Store, p string) (bool, error) {
 		return false, err
 	}
 	return slices.ContainsFunc(hs, func(h sqlstore.Version) bool { return h.Kind == kind && h.Name == name }), nil
+}
+
+// parseRef checks a version reference: lower-case hex, with 6 to 64 characters.
+func parseRef(ref string) (string, error) {
+	if !hexText.MatchString(ref) || len(ref) < minRef || len(ref) > 64 {
+		return "", inputErrf("the version reference %s holds %d characters: a reference is a version id or its first %d characters or more, in lower-case hex", ref, len(ref), minRef)
+	}
+	return ref, nil
 }
 
 // noDocument is the error of a path that holds no document.
