@@ -181,11 +181,10 @@ func TestSwitchOffHidesTheCommands(t *testing.T) {
 	t.Setenv("MEMCORE_STORE", "")
 	help, orient := print("help"), print("orient")
 	sqlEnv(t)
-	if got := print("help"); got != help {
-		t.Errorf("help with the switch:\n%s\nwant the help without it:\n%s", got, help)
-	}
-	if got := print("orient"); got != orient {
-		t.Errorf("orient with the switch:\n%s\nwant the orient without it:\n%s", got, orient)
+	for _, name := range []string{"help", "orient"} {
+		if got := print(name); !strings.Contains(got, "  memcore import") || !strings.Contains(got, "  memcore export") {
+			t.Errorf("%s with the switch does not list import and export:\n%s", name, got)
+		}
 	}
 	for _, out := range []string{help, orient} {
 		for _, line := range strings.Split(out, "\n") {

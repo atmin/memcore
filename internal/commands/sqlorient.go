@@ -1,0 +1,311 @@
+package commands
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+
+	"github.com/atmin/memcore/internal/sqlstore"
+	"github.com/atmin/memcore/internal/store"
+)
+
+// storeCommands returns the commands that work on the SQLite store, in the order that orient and help print
+// them. The switch MEMCORE_STORE=sqlite turns them on.
+func storeCommands() []Command {
+	return []Command{
+		{Name: "orient", Does: "Shows these commands, the voice and the indexes from the working directory up to the root.", Run: runSQLOrient},
+		{Name: "show", Args: "<path>[@<version>] | doc:<id>[@<version>]", Does: "Prints a document, an index, or an old version of a document from the store.", More: "It prints each head of a document in conflict.", Run: runSQLShow},
+		{Name: "history", Args: "<path> [<version>] | doc:<id> [<version>]", Does: "Lists the versions of a document, the newest first, with what each changed.", More: "With a version, it prints the changed lines of that version.", Run: runSQLHistory},
+		{Name: "import", Args: "<dir>", Does: "Reads a tree of Markdown files into the store, and prints a report.", Run: runSQLImport},
+		{Name: "export", Args: "<dir>", Does: "Writes the documents of the store as a tree into an empty folder.", More: "It refuses a store with a conflict.", Run: runSQLExport},
+	}
+}
+
+// runSQLHelp lists the commands of the SQLite store, or prints the help of one. For a command of the git store,
+// it prints the help of the git store.
+func runSQLHelp(env Env, args []string) error {
+	if len(args) > 1 {
+		return usageErr("usage: memcore help [<command>]")
+	}
+	if len(args) == 1 {
+		for _, c := range storeCommands() {
+			if c.Name == args[0] {
+				_, err := fmt.Fprintf(env.Out, "memcore %s\n\n%s\n", strings.TrimSpace(c.Name+" "+c.Args), c.Text())
+				return err
+			}
+		}
+		return runHelp(env, args)
+	}
+	var w strings.Builder
+	for _, c := range storeCommands() {
+		fmt.Fprintf(&w, "  memcore %-20s %s\n", strings.TrimSpace(c.Name+" "+c.Args), c.Text())
+	}
+	fmt.Fprintf(&w, "\nThese are the commands of the SQLite store, which %s=sqlite turns on. memcore help <command> shows the input of a command.\n", storeSwitch)
+	_, err := io.WriteString(env.Out, w.String())
+	return err
+}
+
+// runSQLOrient prints what orient of the git store prints, from the SQLite store: the header, the voice skill and
+// the indexes from the working directory to the root. The header names the folder of the store and lists the
+// commands of the store. No line carries the label [unreviewed], and the voice comes from the head of the voice
+// skill. It runs no git.
+func runSQLOrient(env Env, args []string) error {
+	if len(args) != 0 {
+		return usageErr("usage: memcore orient, with " + storeSwitch + "=sqlite")
+	}
+	dir, err := storeDir()
+	if err != nil {
+		return err
+	}
+	s, err := sqlstore.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	h, err := home()
+	if err != nil {
+		return err
+	}
+	levels := []string{""}
+	level, err := levelOf(env.Dir, h)
+	switch {
+	case err == nil:
+		levels = store.Path(level)
+	case !errors.Is(err, store.ErrOutsideHome):
+		return err
+	}
+
+	var w strings.Builder
+	fmt.Fprintf(&w, "memcore keeps the long-term memory of your agents, in %s. Touch it only through these commands:\n", tilde(dir))
+	fmt.Fprintln(&w)
+	for _, c := range storeCommands() {
+		fmt.Fprintf(&w, "  memcore %-20s %s\n", strings.TrimSpace(c.Name+" "+c.Args), c.Does)
+	}
+	var yours []string
+	for _, c := range Table() {
+		if c.Yours && !c.Hidden && !c.Rare {
+			yours = append(yours, c.Name)
+		}
+	}
+	fmt.Fprintf(&w, "\nOnly the person runs %s, and a reflect pass.\n", series(yours))
+	fmt.Fprintln(&w, "Run push only when the person asks. An agent's push sends only memories, notes, plans and indexes.")
+	fmt.Fprintln(&w, "Before you first use a command, run memcore help <command>: it shows the input, with an example.")
+	fmt.Fprintln(&w)
+	fmt.Fprintln(&w, "When the person settles a choice that future sessions will need, check where it belongs. If the config or spec already records it, use that source. Otherwise, save one scoped memory with memcore remember.")
+	fmt.Fprintln(&w)
+	if err := writeVoice(&w, s); err != nil {
+		return err
+	}
+	fmt.Fprintln(&w, "\nThe indexes, from the working directory to the root. Each line says when to read a document, and memcore show <path> prints it.")
+
+	o := orientText{header: w.String()}
+	counts, err := docCounts(s, levels)
+	if err != nil {
+		return err
+	}
+	for _, l := range levels {
+		ix, err := s.Index(l)
+		if err != nil {
+			return err
+		}
+		part := levelPart{title: title(l)}
+		for _, kind := range []string{store.KindMemories, store.KindSkills, store.KindScripts, store.KindConventions, store.KindGlossary} {
+			for _, line := range ix.Of(kind) {
+				part.lines = append(part.lines, fmt.Sprintf("- %s: %s", line.Path, line.Text))
+				part.short = append(part.short, "- "+line.Path)
+			}
+		}
+		plans, notes := counts[l]["plan"], counts[l]["note"]
+		if c := countLine(plans, notes); c != "" {
+			part.count = fmt.Sprintf("%s: memcore show %s lists them.", c, path.Join(store.Folder(l), "README.md"))
+		}
+		part.documents = len(part.lines) + plans + notes
+		if len(part.lines) == 0 && part.count == "" {
+			continue
+		}
+		o.levels = append(o.levels, part)
+	}
+	text, _, _ := o.full()
+	_, err = io.WriteString(env.Out, text)
+	return err
+}
+
+// writeVoice writes the parts Always and Talking of the head of the voice skill, as orient of the git store
+// writes them from the accepted version.
+func writeVoice(w *strings.Builder, s *sqlstore.Store) error {
+	h, err := s.Head("", "skill", "voice/SKILL.md")
+	var conflict *sqlstore.ConflictError
+	switch {
+	case errors.Is(err, sqlstore.ErrNotFound):
+		fmt.Fprintf(w, "The store holds no voice skill at %s.\n", voicePath)
+		return nil
+	case errors.As(err, &conflict):
+		fmt.Fprintf(w, "The voice skill is in conflict: memcore show %s prints each head.\n", voicePath)
+		return nil
+	case err != nil:
+		return err
+	}
+	b, err := s.Body(h.Body)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(w, "Follow the voice skill in every reply and every document:")
+	for _, part := range []string{"Always", "Talking"} {
+		if text := section(string(b), part); text != "" {
+			fmt.Fprintf(w, "\n%s\n", text)
+		}
+	}
+	fmt.Fprintf(w, "\nBefore you write a document, read the Writing part: memcore show %s\n", voicePath)
+	return nil
+}
+
+// docCounts counts the plans and the notes of each level, as countDocs counts them in a tree: each path with a
+// head that is not forgotten, in its folders too, with no part of its name that starts with a dot. A README.md
+// inside a folder of plans is no plan. Two heads at one path count once, as the one file of a tree.
+func docCounts(s *sqlstore.Store, levels []string) (map[string]map[string]int, error) {
+	hs, err := s.HeadsAt(levels)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]map[string]int{}
+	for _, l := range levels {
+		out[l] = map[string]int{}
+	}
+	seen := map[[3]string]bool{}
+	for _, h := range hs {
+		key := [3]string{h.Level, h.Kind, h.Name}
+		if h.Forgotten || (h.Kind != "plan" && h.Kind != "note") || hiddenPart(h.Name) || seen[key] {
+			continue
+		}
+		if strings.Contains(h.Name, "/") && path.Base(h.Name) == "README" {
+			continue
+		}
+		seen[key] = true
+		out[h.Level][h.Kind]++
+	}
+	return out, nil
+}
+
+// hiddenPart reports whether a part of a name starts with a dot.
+func hiddenPart(name string) bool {
+	for _, part := range strings.Split(name, "/") {
+		if strings.HasPrefix(part, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// levelOf returns the level of a working directory, as store.Level does, and runs no git. The level is the
+// top folder of the git repo, the first folder up from cwd that holds .git. A worktree maps to its main checkout:
+// its .git file names its git folder, and the file commondir there names the common git folder. A repo whose
+// common git folder is not named .git maps to itself. A folder in no repo maps to itself, and home maps to "".
+func levelOf(cwd, home string) (string, error) {
+	home, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return "", fmt.Errorf("resolve home: %w", err)
+	}
+	cwd, err = filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "", fmt.Errorf("resolve the working directory: %w", err)
+	}
+	if _, err := underHome(home, cwd); err != nil {
+		return "", fmt.Errorf("%s: %w", cwd, err)
+	}
+	dir := cwd
+	top, dotGit, found, err := findDotGit(cwd)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		dir = top
+		common, err := commonDir(dotGit)
+		if err != nil {
+			return "", err
+		}
+		if filepath.Base(common) == ".git" {
+			if dir, err = filepath.EvalSymlinks(filepath.Dir(common)); err != nil {
+				return "", fmt.Errorf("resolve the main checkout of %s: %w", top, err)
+			}
+		}
+	}
+	rel, err := underHome(home, dir)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", cwd, err)
+	}
+	return rel, nil
+}
+
+// underHome returns dir relative to home, with slashes, or store.ErrOutsideHome.
+func underHome(home, dir string) (string, error) {
+	rel, err := filepath.Rel(home, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", store.ErrOutsideHome
+	}
+	if rel == "." {
+		return "", nil
+	}
+	return filepath.ToSlash(rel), nil
+}
+
+// findDotGit walks up from dir to the root of the file system, and returns the first folder that holds an entry
+// .git, with the path of that entry.
+func findDotGit(dir string) (top, dotGit string, found bool, err error) {
+	for {
+		p := filepath.Join(dir, ".git")
+		_, err := os.Lstat(p)
+		if err == nil {
+			return dir, p, true, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", "", false, fmt.Errorf("find the repo of %s: %w", dir, err)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", "", false, nil
+		}
+		dir = parent
+	}
+}
+
+// commonDir returns the common git folder of the repo whose entry .git is dotGit. A folder .git is its own common
+// folder. A file .git names the git folder in a line "gitdir: <path>". The file commondir in that folder names
+// the common folder, and without that file the git folder is the common folder.
+func commonDir(dotGit string) (string, error) {
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", dotGit, err)
+	}
+	if info.IsDir() {
+		return dotGit, nil
+	}
+	b, err := os.ReadFile(dotGit)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", dotGit, err)
+	}
+	first, _, _ := strings.Cut(string(b), "\n")
+	gitDir, ok := strings.CutPrefix(strings.TrimSpace(first), "gitdir: ")
+	if !ok {
+		return "", fmt.Errorf("read %s: it has no line gitdir", dotGit)
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(filepath.Dir(dotGit), gitDir)
+	}
+	c, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return filepath.Clean(gitDir), nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read the common git folder of %s: %w", dotGit, err)
+	}
+	common := strings.TrimSpace(string(c))
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(gitDir, common)
+	}
+	return filepath.Clean(common), nil
+}

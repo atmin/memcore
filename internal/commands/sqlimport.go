@@ -25,15 +25,13 @@ func sqlCommand(name string) (func(Env, []string) error, bool) {
 	if os.Getenv(storeSwitch) != "sqlite" {
 		return nil, false
 	}
-	switch name {
-	case "import":
-		return runSQLImport, true
-	case "export":
-		return runSQLExport, true
-	case "show":
-		return runSQLShow, true
-	case "history":
-		return runSQLHistory, true
+	if name == "help" {
+		return runSQLHelp, true
+	}
+	for _, c := range storeCommands() {
+		if c.Name == name {
+			return c.Run, true
+		}
 	}
 	return nil, false
 }
