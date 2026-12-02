@@ -123,7 +123,8 @@ type IngestObject struct {
 }
 
 // IngestPass inserts the rows of objects, the rows of other machines, in one transaction. First it inserts every
-// purge, keeps the smaller time of a purge, and removes each body that a new purge names. Then it inserts the
+// purge, keeps the smaller time of a purge, and removes each body that a new purge names. A new purge also marks
+// the rows of every outgoing object as undelivered again, and empties the outgoing tables. Then it inserts the
 // other rows, and refuses each body whose hash is purged. A version that the store holds keeps the row of the
 // merge rule. It records each object as ingested, with the hashes of its bodies, unless the object held a purged
 // body. It marks no row as undelivered.
@@ -140,6 +141,7 @@ func (s *Store) ingestPass(objects []IngestObject) error {
 		return fmt.Errorf("begin: %w", err)
 	}
 	defer tx.Rollback()
+	var purged []string // the hashes of the new purges
 	for _, o := range objects {
 		for _, p := range o.Rows.Purges {
 			added, err := insertPurge(tx, p)
@@ -147,10 +149,18 @@ func (s *Store) ingestPass(objects []IngestObject) error {
 				return err
 			}
 			if added {
-				if err := removePurgedBody(tx, p.Hash); err != nil {
-					return err
-				}
+				purged = append(purged, p.Hash)
 			}
+		}
+	}
+	if len(purged) > 0 {
+		if err := requeueOutgoing(tx); err != nil {
+			return err
+		}
+	}
+	for _, hash := range purged {
+		if err := removePurgedBody(tx, hash); err != nil {
+			return err
 		}
 	}
 	touched := map[string]bool{} // the bodies whose summaries a new body or a new version may complete
@@ -360,4 +370,258 @@ func (s *Store) Ingested(names []string) (map[string]bool, error) {
 		}
 	}
 	return out, nil
+}
+
+// The limits of the plain bytes of a row object.
+const (
+	// maxObjectRows is the size at which a delivery cuts: an object ends before the record that would pass it.
+	maxObjectRows = 32 << 20
+	// MaxObjectPlain is the most plain bytes of a row object: one record of a body of maxBody bytes, and its frame.
+	// A reader refuses more.
+	MaxObjectPlain = 33 << 20
+)
+
+// Object is an outgoing object: its name in the bucket, and its sealed bytes.
+type Object struct {
+	Name  string
+	Bytes []byte
+}
+
+// TakeOutgoing builds the objects of the undelivered rows, in one transaction. It encodes the rows in their fixed
+// order, cuts them into objects at a record border, and gives the plain bytes of each object to seal, which
+// returns the bytes and the name of the object. It stores each object in the table outgoing, with its rows, and
+// clears the marks. It returns the count of new objects. A failure of seal changes nothing.
+func (s *Store) TakeOutgoing(seal func(plain []byte) ([]byte, string, error)) (int, error) {
+	n, err := s.takeOutgoing(seal)
+	if err != nil {
+		return 0, fmt.Errorf("take the outgoing objects: %w", err)
+	}
+	return n, nil
+}
+
+func (s *Store) takeOutgoing(seal func(plain []byte) ([]byte, string, error)) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback()
+	rows, err := deliverable(tx)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM undelivered`); err != nil {
+		return 0, fmt.Errorf("clear the marks: %w", err)
+	}
+	objects := cutObjects(records(rows))
+	for _, recs := range objects {
+		plain := make([]byte, 0, plainLen(recs))
+		plain = append(plain, rowsHeader...)
+		for _, r := range recs {
+			plain = append(plain, r.data...)
+		}
+		sealed, name, err := seal(plain)
+		if err != nil {
+			return 0, fmt.Errorf("seal an object of %d records: %w", len(recs), err)
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO outgoing (name, bytes) VALUES (?, ?)`, name, sealed); err != nil {
+			return 0, fmt.Errorf("store the object %s: %w", name, err)
+		}
+		for _, r := range recs {
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO outgoing_row (name, tbl, key) VALUES (?, ?, ?)`, name, rowTables[r.table], r.key); err != nil {
+				return 0, fmt.Errorf("store the rows of the object %s: %w", name, err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit: %w", err)
+	}
+	return len(objects), nil
+}
+
+// deliverable returns the undelivered rows. It is the one function that chooses the rows of a delivery: it leaves
+// out the body of every purged hash, and a mark whose row is gone.
+func deliverable(tx *sql.Tx) (RowSet, error) {
+	var rs RowSet
+	rows, err := tx.Query(`SELECT content.bytes FROM undelivered JOIN content ON content.hash = undelivered.key
+		WHERE undelivered.tbl = 'content' AND content.hash NOT IN (SELECT hash FROM purged)`)
+	if err != nil {
+		return RowSet{}, fmt.Errorf("read the undelivered bodies: %w", err)
+	}
+	for rows.Next() {
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			rows.Close()
+			return RowSet{}, fmt.Errorf("read the undelivered bodies: %w", err)
+		}
+		if b == nil {
+			b = []byte{}
+		}
+		rs.Bodies = append(rs.Bodies, b)
+	}
+	if err := closeRows(rows); err != nil {
+		return RowSet{}, fmt.Errorf("read the undelivered bodies: %w", err)
+	}
+
+	rows, err = tx.Query(`SELECT purged.hash, purged.time FROM undelivered JOIN purged ON purged.hash = undelivered.key
+		WHERE undelivered.tbl = 'purged'`)
+	if err != nil {
+		return RowSet{}, fmt.Errorf("read the undelivered purges: %w", err)
+	}
+	for rows.Next() {
+		var p Purge
+		if err := rows.Scan(&p.Hash, &p.Time); err != nil {
+			rows.Close()
+			return RowSet{}, fmt.Errorf("read the undelivered purges: %w", err)
+		}
+		rs.Purges = append(rs.Purges, p)
+	}
+	if err := closeRows(rows); err != nil {
+		return RowSet{}, fmt.Errorf("read the undelivered purges: %w", err)
+	}
+
+	rows, err = tx.Query(`SELECT provenance.doc, provenance.session FROM undelivered JOIN provenance
+		ON undelivered.key = provenance.doc || ' ' || provenance.session WHERE undelivered.tbl = 'provenance'`)
+	if err != nil {
+		return RowSet{}, fmt.Errorf("read the undelivered sessions: %w", err)
+	}
+	for rows.Next() {
+		var p Provenance
+		if err := rows.Scan(&p.Doc, &p.Session); err != nil {
+			rows.Close()
+			return RowSet{}, fmt.Errorf("read the undelivered sessions: %w", err)
+		}
+		rs.Sessions = append(rs.Sessions, p)
+	}
+	if err := closeRows(rows); err != nil {
+		return RowSet{}, fmt.Errorf("read the undelivered sessions: %w", err)
+	}
+
+	rs.Versions, err = queryVersions(tx, `SELECT `+versionColumns+` FROM undelivered JOIN version ON version.id = undelivered.key
+		WHERE undelivered.tbl = 'version'`)
+	if err != nil {
+		return RowSet{}, fmt.Errorf("read the undelivered versions: %w", err)
+	}
+	return rs, nil
+}
+
+// closeRows closes rows, and returns the error of the iteration or of the close.
+func closeRows(rows *sql.Rows) error {
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	return rows.Close()
+}
+
+// cutObjects cuts records into objects at a record border: an object ends before the record that would pass
+// maxObjectRows plain bytes, and it holds at least one record.
+func cutObjects(recs []record) [][]record {
+	var out [][]record
+	var cur []record
+	size := len(rowsHeader)
+	for _, r := range recs {
+		if len(cur) > 0 && size+len(r.data) > maxObjectRows {
+			out = append(out, cur)
+			cur, size = nil, len(rowsHeader)
+		}
+		cur = append(cur, r)
+		size += len(r.data)
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
+}
+
+// plainLen returns the count of plain bytes of an object of recs.
+func plainLen(recs []record) int {
+	n := len(rowsHeader)
+	for _, r := range recs {
+		n += len(r.data)
+	}
+	return n
+}
+
+// Outgoing returns the outgoing objects, in the order of their build.
+func (s *Store) Outgoing() ([]Object, error) {
+	rows, err := s.db.Query(`SELECT name, bytes FROM outgoing ORDER BY rowid`)
+	if err != nil {
+		return nil, fmt.Errorf("read the outgoing objects: %w", err)
+	}
+	var out []Object
+	for rows.Next() {
+		var o Object
+		if err := rows.Scan(&o.Name, &o.Bytes); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read the outgoing objects: %w", err)
+		}
+		out = append(out, o)
+	}
+	if err := closeRows(rows); err != nil {
+		return nil, fmt.Errorf("read the outgoing objects: %w", err)
+	}
+	return out, nil
+}
+
+// DropOutgoing removes the outgoing object name and its rows, after its put.
+func (s *Store) DropOutgoing(name string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("drop the outgoing object %s: begin: %w", name, err)
+	}
+	defer tx.Rollback()
+	for _, q := range []string{`DELETE FROM outgoing_row WHERE name = ?`, `DELETE FROM outgoing WHERE name = ?`} {
+		if _, err := tx.Exec(q, name); err != nil {
+			return fmt.Errorf("drop the outgoing object %s: %w", name, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("drop the outgoing object %s: commit: %w", name, err)
+	}
+	return nil
+}
+
+// requeueOutgoing marks the rows of every outgoing object as undelivered again, and empties the outgoing tables.
+// So no stored object with a purged body is put later.
+func requeueOutgoing(tx *sql.Tx) error {
+	for _, q := range []string{
+		`INSERT OR IGNORE INTO undelivered (tbl, key) SELECT tbl, key FROM outgoing_row`,
+		`DELETE FROM outgoing_row`,
+		`DELETE FROM outgoing`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("empty the outgoing objects: %w", err)
+		}
+	}
+	return nil
+}
+
+// seenKey is the key of the table meta that holds the highest number of a data key that the machine saw.
+const seenKey = "seen key number"
+
+// SeenKeyNumber returns the highest number of a data key that the machine saw, or 0.
+func (s *Store) SeenKeyNumber() (uint32, error) {
+	var text string
+	found, err := queryOne(s.db, &text, `SELECT value FROM meta WHERE key = ?`, seenKey)
+	if err != nil {
+		return 0, fmt.Errorf("read the seen key number: %w", err)
+	}
+	if !found {
+		return 0, nil
+	}
+	n, err := strconv.ParseUint(text, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("read the seen key number: %w", err)
+	}
+	return uint32(n), nil
+}
+
+// SawKeyNumber records that the machine saw a data key of the number n. It never lowers the stored number.
+func (s *Store) SawKeyNumber(n uint32) error {
+	if _, err := s.db.Exec(`INSERT INTO meta (key, value) VALUES (?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE CAST(excluded.value AS INTEGER) > CAST(meta.value AS INTEGER)`,
+		seenKey, strconv.FormatUint(uint64(n), 10)); err != nil {
+		return fmt.Errorf("record the seen key number %d: %w", n, err)
+	}
+	return nil
 }

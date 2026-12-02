@@ -1,8 +1,10 @@
 package sqlstore
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -583,5 +585,330 @@ func TestIngestedVersionHashesToItsID(t *testing.T) {
 	}
 	if n := count(t, s.db, "version WHERE id = ?", refV1); n != 0 {
 		t.Errorf("the store holds the version under the wrong id")
+	}
+}
+
+// plainSeal seals nothing: the object is the plain bytes, under their hash.
+func plainSeal(plain []byte) ([]byte, string, error) {
+	return bytes.Clone(plain), BodyHash(plain), nil
+}
+
+// take runs TakeOutgoing with plainSeal, and fails the test on an error.
+func take(t *testing.T, s *Store) int {
+	t.Helper()
+	n, err := s.TakeOutgoing(plainSeal)
+	if err != nil {
+		t.Fatalf("TakeOutgoing: %v", err)
+	}
+	return n
+}
+
+// outgoingRows returns the decoded rows of each outgoing object of s, which plainSeal sealed.
+func outgoingRows(t *testing.T, s *Store) []RowSet {
+	t.Helper()
+	objects, err := s.Outgoing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []RowSet
+	for _, o := range objects {
+		if o.Name != BodyHash(o.Bytes) {
+			t.Errorf("the outgoing object %s has bytes of another hash", o.Name)
+		}
+		out = append(out, decode(t, o.Bytes))
+	}
+	return out
+}
+
+// allRows returns the rows of sets in one set.
+func allRows(sets []RowSet) RowSet {
+	var out RowSet
+	for _, rs := range sets {
+		out.Bodies = append(out.Bodies, rs.Bodies...)
+		out.Purges = append(out.Purges, rs.Purges...)
+		out.Sessions = append(out.Sessions, rs.Sessions...)
+		out.Versions = append(out.Versions, rs.Versions...)
+	}
+	return out
+}
+
+func TestTakeOutgoingClearsTheMarks(t *testing.T) {
+	s := newStore(t)
+	c := first("memory", "fact", "1\n")
+	c.Sessions = []string{"claude:1"}
+	v1 := write(t, s, c)
+	v2 := write(t, s, next(v1, "2\n"))
+	if n := take(t, s); n != 1 {
+		t.Fatalf("TakeOutgoing built %d objects, want 1", n)
+	}
+	if got := marks(t, s); len(got) != 0 {
+		t.Errorf("the marks after TakeOutgoing are %v, want none", got)
+	}
+	want := RowSet{
+		Bodies:   [][]byte{[]byte("1\n"), []byte("2\n")},
+		Sessions: []Provenance{{Doc: v1.Doc, Session: "claude:1"}},
+		Versions: []Version{v1, v2},
+	}
+	sets := outgoingRows(t, s)
+	if len(sets) != 1 || !sameRows(sets[0], want) {
+		t.Errorf("the outgoing rows are %+v, want %+v", sets, want)
+	}
+	objects, err := s.Outgoing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRows := sortedTexts(
+		objects[0].Name+" version "+v1.ID, objects[0].Name+" version "+v2.ID,
+		objects[0].Name+" content "+v1.Body, objects[0].Name+" content "+v2.Body,
+		objects[0].Name+" provenance "+v1.Doc+" claude:1",
+	)
+	if got := texts(t, s.db, `SELECT name || ' ' || tbl || ' ' || key FROM outgoing_row ORDER BY 1`); !reflect.DeepEqual(got, wantRows) {
+		t.Errorf("outgoing_row holds %v, want %v", got, wantRows)
+	}
+
+	// A second delivery finds no mark.
+	if n := take(t, s); n != 0 {
+		t.Errorf("a second TakeOutgoing built %d objects, want none", n)
+	}
+	// A later write goes into the next object.
+	v3 := write(t, s, next(v2, "3\n"))
+	if n := take(t, s); n != 1 {
+		t.Fatalf("TakeOutgoing after a write built %d objects, want 1", n)
+	}
+	if sets := outgoingRows(t, s); len(sets) != 2 || !sameRows(sets[1], RowSet{Bodies: [][]byte{[]byte("3\n")}, Versions: []Version{v3}}) {
+		t.Errorf("the outgoing rows are %+v, want a second object with the version %s", sets, v3.ID)
+	}
+	if err := s.DropOutgoing(objects[0].Name); err != nil {
+		t.Fatal(err)
+	}
+	if sets := outgoingRows(t, s); len(sets) != 1 || len(sets[0].Versions) != 1 || sets[0].Versions[0].ID != v3.ID {
+		t.Errorf("after DropOutgoing, the outgoing rows are %+v, want only the object of %s", sets, v3.ID)
+	}
+	if n := count(t, s.db, "outgoing_row WHERE name = ?", objects[0].Name); n != 0 {
+		t.Errorf("outgoing_row holds %d rows of the dropped object, want none", n)
+	}
+}
+
+func TestTakeOutgoingWithNoMarkWritesNothing(t *testing.T) {
+	s := newStore(t)
+	called := false
+	n, err := s.TakeOutgoing(func(plain []byte) ([]byte, string, error) {
+		called = true
+		return plainSeal(plain)
+	})
+	if err != nil || n != 0 || called {
+		t.Errorf("TakeOutgoing of an empty store returned %d, %v, and called seal: %v; want nothing", n, err, called)
+	}
+	if n := count(t, s.db, "outgoing"); n != 0 {
+		t.Errorf("outgoing holds %d objects, want none", n)
+	}
+}
+
+func TestTakeOutgoingIsOneTransaction(t *testing.T) {
+	s := newStore(t)
+	for _, name := range []string{"a", "b"} {
+		write(t, s, first("script", name, strings.Repeat(name, 20<<20)))
+	}
+	before := dumpAll(t, s)
+	calls := 0
+	failure := errors.New("the seal failed")
+	_, err := s.TakeOutgoing(func(plain []byte) ([]byte, string, error) {
+		if calls++; calls == 2 {
+			return nil, "", failure
+		}
+		return plainSeal(plain)
+	})
+	if !errors.Is(err, failure) || calls != 2 {
+		t.Fatalf("TakeOutgoing returned %v after %d seals, want the failure of the second seal", err, calls)
+	}
+	if after := dumpAll(t, s); !reflect.DeepEqual(after, before) {
+		t.Errorf("the failed TakeOutgoing changed the store")
+	}
+}
+
+// sizedRecord returns a record of the table content whose data has n bytes, with the key k.
+func sizedRecord(k string, n int) record {
+	return record{table: tableContent, key: k, data: make([]byte, n)}
+}
+
+// sizes returns the count of bytes of the plain bytes of each object.
+func sizes(objects [][]record) []int {
+	var out []int
+	for _, o := range objects {
+		out = append(out, plainLen(o))
+	}
+	return out
+}
+
+func TestTakeOutgoingCutsAtTheLimit(t *testing.T) {
+	const limit, head = maxObjectRows, len(rowsHeader)
+	tests := []struct {
+		name  string
+		sizes []int
+		want  []int // the plain bytes of each object
+	}{
+		{"one small record", []int{10}, []int{head + 10}},
+		{"two records that fill the limit", []int{limit/2 - head, limit / 2}, []int{limit}},
+		{"two records one byte over the limit", []int{limit/2 - head, limit/2 + 1}, []int{limit / 2, head + limit/2 + 1}},
+		{"a record that fills the limit, and one more", []int{limit - head, 1}, []int{limit, head + 1}},
+		{"three records of 12 MiB", []int{12 << 20, 12 << 20, 12 << 20}, []int{head + 24<<20, head + 12<<20}},
+	}
+	for _, tt := range tests {
+		var recs []record
+		for i, n := range tt.sizes {
+			recs = append(recs, sizedRecord(fmt.Sprint(i), n))
+		}
+		objects := cutObjects(recs)
+		if got := sizes(objects); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: the objects hold %v bytes, want %v", tt.name, got, tt.want)
+		}
+		var keys []string
+		for _, o := range objects {
+			for _, r := range o {
+				keys = append(keys, r.key)
+			}
+		}
+		if len(keys) != len(recs) || !slices.IsSorted(keys) {
+			t.Errorf("%s: the objects hold the records %v, want every record in its order", tt.name, keys)
+		}
+	}
+
+	// A store with three bodies of 12 MiB.
+	s := newStore(t)
+	var vs []Version
+	for _, name := range []string{"a", "b", "c"} {
+		vs = append(vs, write(t, s, first("script", name, strings.Repeat(name, 12<<20))))
+	}
+	if n := take(t, s); n != 2 {
+		t.Fatalf("TakeOutgoing built %d objects, want 2", n)
+	}
+	objects, err := s.Outgoing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range objects {
+		if len(o.Bytes) > maxObjectRows {
+			t.Errorf("an object holds %d plain bytes, more than %d", len(o.Bytes), maxObjectRows)
+		}
+	}
+	if got := allRows(outgoingRows(t, s)); len(got.Bodies) != 3 || len(got.Versions) != 3 {
+		t.Errorf("the objects hold %d bodies and %d versions, want 3 and 3", len(got.Bodies), len(got.Versions))
+	}
+}
+
+func TestTakeOutgoingKeepsOneLargeRecordInItsOwnObject(t *testing.T) {
+	s := newStore(t)
+	big := write(t, s, first("script", "big", strings.Repeat("b", maxBody)))
+	small := write(t, s, first("script", "small", "small\n"))
+	// The small body, the large body and the versions: the large record cuts before and after itself.
+	if n := take(t, s); n < 2 {
+		t.Fatalf("TakeOutgoing built %d objects, want at least 2", n)
+	}
+	objects, err := s.Outgoing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var large int
+	for _, o := range objects {
+		if len(o.Bytes) > MaxObjectPlain {
+			t.Errorf("an object holds %d plain bytes, more than %d", len(o.Bytes), MaxObjectPlain)
+		}
+		rs := decode(t, o.Bytes)
+		if len(o.Bytes) > maxObjectRows {
+			large++
+			if len(rs.Bodies) != 1 || BodyHash(rs.Bodies[0]) != big.Body || len(rs.Versions)+len(rs.Sessions)+len(rs.Purges) != 0 {
+				t.Errorf("the large object holds more than the large body")
+			}
+		}
+	}
+	if large != 1 {
+		t.Errorf("%d objects pass %d bytes, want the one of the large body", large, maxObjectRows)
+	}
+	if got := allRows(outgoingRows(t, s)); !sameRows(got, RowSet{Bodies: [][]byte{[]byte(strings.Repeat("b", maxBody)), []byte("small\n")}, Versions: []Version{big, small}}) {
+		t.Errorf("the objects do not hold the rows of the two writes")
+	}
+}
+
+func TestTakeOutgoingLeavesOutAPurgedBody(t *testing.T) {
+	s := newStore(t)
+	leak := write(t, s, first("script", "leak", "secret\n"))
+	kept := write(t, s, first("script", "kept", "kept\n"))
+	purge(t, s, leak.Body)
+	if n := take(t, s); n != 1 {
+		t.Fatalf("TakeOutgoing built %d objects, want 1", n)
+	}
+	want := RowSet{Bodies: [][]byte{[]byte("kept\n")}, Versions: []Version{leak, kept}}
+	if got := allRows(outgoingRows(t, s)); !sameRows(got, want) {
+		t.Errorf("the outgoing rows are %+v, want %+v without the purged body", got, want)
+	}
+	if got := marks(t, s); len(got) != 0 {
+		t.Errorf("the marks are %v, want none", got)
+	}
+}
+
+func TestAPurgeEmptiesTheOutgoingTable(t *testing.T) {
+	s := newStore(t)
+	leak := write(t, s, first("script", "leak", "secret\n"))
+	kept := write(t, s, first("script", "kept", "kept\n"))
+	ingest(t, s, object(RowSet{Purges: []Purge{{Hash: byeHash, Time: 1}}}))
+	take(t, s)
+
+	// A purge that the store holds already changes nothing.
+	before := dumpAll(t, s)
+	ingest(t, s, object(RowSet{Purges: []Purge{{Hash: byeHash, Time: 2}}}))
+	if after := dumpAll(t, s); !reflect.DeepEqual(after["outgoing"], before["outgoing"]) || len(after["outgoing"]) != 1 {
+		t.Fatalf("a known purge changed the outgoing table")
+	}
+
+	ingest(t, s, object(RowSet{Purges: []Purge{{Hash: leak.Body, Time: 1}}}))
+	if n := count(t, s.db, "outgoing"); n != 0 {
+		t.Errorf("outgoing holds %d objects after a new purge, want none", n)
+	}
+	if n := count(t, s.db, "outgoing_row"); n != 0 {
+		t.Errorf("outgoing_row holds %d rows after a new purge, want none", n)
+	}
+	wantMarks := sortedTexts("version "+leak.ID, "version "+kept.ID, "content "+kept.Body)
+	if got := marks(t, s); !reflect.DeepEqual(got, wantMarks) {
+		t.Errorf("the marks after the purge are %v, want %v", got, wantMarks)
+	}
+	take(t, s)
+	want := RowSet{Bodies: [][]byte{[]byte("kept\n")}, Versions: []Version{leak, kept}}
+	if got := allRows(outgoingRows(t, s)); !sameRows(got, want) {
+		t.Errorf("the outgoing rows after the purge are %+v, want %+v", got, want)
+	}
+}
+
+func TestSeenKeyNumberSurvivesAReopen(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.SeenKeyNumber(); err != nil || n != 0 {
+		t.Errorf("a new store saw the key number %d, %v; want 0", n, err)
+	}
+	if err := s.SawKeyNumber(3); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if n, err := s.SeenKeyNumber(); err != nil || n != 3 {
+		t.Errorf("the reopened store saw the key number %d, %v; want 3", n, err)
+	}
+}
+
+func TestSawKeyNumberNeverLowersTheNumber(t *testing.T) {
+	s := newStore(t)
+	for _, tt := range []struct{ saw, want uint32 }{{5, 5}, {2, 5}, {5, 5}, {10, 10}, {9, 10}, {math.MaxUint32, math.MaxUint32}, {1, math.MaxUint32}} {
+		if err := s.SawKeyNumber(tt.saw); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.SeenKeyNumber(); err != nil || n != tt.want {
+			t.Errorf("after the number %d, the store saw %d, %v; want %d", tt.saw, n, err, tt.want)
+		}
 	}
 }
