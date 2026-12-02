@@ -13,7 +13,7 @@ Read [README.md](README.md) first. It indexes the design docs and the skills.
 
 - memcore is one Go module, and it builds with `CGO_ENABLED=0`.
 - `cmd/memcore` holds the entry point. `internal/` holds one package for each part in [Architecture](docs/architecture.md): `commands`, `store`, `readers`, `guards`, `thinking` and `ui`.
-- During the move to SQLite, `internal/sqlstore` holds the new store. Only the commands `import`, `export`, `orient`, `show` and `history` use it, with `MEMCORE_STORE=sqlite`.
+- During the move to SQLite, `internal/sqlstore` holds the new store. With `MEMCORE_STORE=sqlite`, eleven commands use it: `orient`, `show`, `history`, `remember`, `revise`, `forget`, `move`, `draft`, `verify`, `import` and `export`.
 - Use the standard library first. A new dependency is an open question in the plan.
 - memcore runs the installed git, and never links a git library.
 - Wrap each error with its context: `fmt.Errorf("<what failed>: %w", err)`.
