@@ -96,6 +96,7 @@ type Change struct {
 	Body      []byte // the bytes of the document, with its frontmatter
 	Reason    string
 	Session   string
+	Sessions  []string // the sessions that wrote the document: WriteAll adds them to provenance in its transaction
 }
 
 // NewDocID returns a new document id: 16 random bytes in hex. It writes nothing.
@@ -307,15 +308,43 @@ func nullable(s string) any {
 // its parents, which must exist and belong to one document, and Write derives the document from them. A version
 // that the store holds already is not written again, and Write returns the stored row.
 func (s *Store) Write(c Change) (Version, error) {
-	v, err := s.write(c)
+	vs, err := s.WriteAll([]Change{c})
 	if err != nil {
-		return Version{}, fmt.Errorf("write the %s %s: %w", c.Kind, c.Name, err)
+		return Version{}, err
 	}
-	return v, nil
+	return vs[0], nil
 }
 
-// write is Write without the context of its error.
-func (s *Store) write(c Change) (Version, error) {
+// WriteAll stores each change of changes as Write does, in the order of the list, inside one transaction. A
+// later change may name a version of an earlier change as its parent. It adds the Sessions of each change to
+// provenance for the document of the change, in the same transaction. When one change is refused, it stores
+// nothing.
+func (s *Store) WriteAll(changes []Change) ([]Version, error) {
+	what := fmt.Sprintf("%d changes", len(changes))
+	if len(changes) == 1 {
+		what = fmt.Sprintf("the %s %s", changes[0].Kind, changes[0].Name)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("write %s: begin: %w", what, err)
+	}
+	defer tx.Rollback()
+	out := make([]Version, 0, len(changes))
+	for _, c := range changes {
+		v, err := s.write(tx, c)
+		if err != nil {
+			return nil, fmt.Errorf("write the %s %s: %w", c.Kind, c.Name, err)
+		}
+		out = append(out, v)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("write %s: commit: %w", what, err)
+	}
+	return out, nil
+}
+
+// write stores c inside the transaction tx, and adds its sessions. It is Write without the context of its error.
+func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 	if err := check(c); err != nil {
 		return Version{}, err
 	}
@@ -332,12 +361,6 @@ func (s *Store) write(c Change) (Version, error) {
 		v.Body = BodyHash(body)
 	}
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return Version{}, fmt.Errorf("begin: %w", err)
-	}
-	defer tx.Rollback()
-
 	if !c.Forgotten {
 		purged, err := isPurged(tx, v.Body)
 		if err != nil {
@@ -347,6 +370,7 @@ func (s *Store) write(c Change) (Version, error) {
 			return Version{}, fmt.Errorf("the body %s: %w", v.Body, ErrPurged)
 		}
 	}
+	var err error
 	if len(c.Parents) > 0 {
 		if v.Doc, v.Parents, err = resolveParents(tx, c); err != nil {
 			return Version{}, err
@@ -360,7 +384,7 @@ func (s *Store) write(c Change) (Version, error) {
 		return Version{}, err
 	}
 	if ok {
-		return stored, nil
+		return stored, addSessions(tx, stored.Doc, c.Sessions)
 	}
 	if len(v.Parents) == 0 {
 		exists, err := docExists(tx, v.Doc)
@@ -379,10 +403,7 @@ func (s *Store) write(c Change) (Version, error) {
 	if err := insertVersion(tx, v); err != nil {
 		return Version{}, err
 	}
-	if err := tx.Commit(); err != nil {
-		return Version{}, fmt.Errorf("commit: %w", err)
-	}
-	return v, nil
+	return v, addSessions(tx, v.Doc, c.Sessions)
 }
 
 // Rebuild makes the derived tables parent and head again from the table version, in one transaction. It
@@ -460,6 +481,8 @@ func check(c Change) error {
 		return fmt.Errorf("a forget names the versions that it forgets as its parents: %w", ErrRefused)
 	case c.Doc != "" && !docIDRE.MatchString(c.Doc):
 		return fmt.Errorf("the document id %q is not 16 bytes in lower-case hex: %w", c.Doc, ErrRefused)
+	case slices.Contains(c.Sessions, ""):
+		return fmt.Errorf("a session is empty: %w", ErrRefused)
 	}
 	return nil
 }

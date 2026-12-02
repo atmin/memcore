@@ -22,10 +22,8 @@ func (s *Store) AddSessions(doc string, sessions []string) error {
 		return fmt.Errorf("add the sessions of %s: begin: %w", doc, err)
 	}
 	defer tx.Rollback()
-	for _, session := range sessions {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO provenance (doc, session) VALUES (?, ?)`, doc, session); err != nil {
-			return fmt.Errorf("add the session %s of %s: %w", session, doc, err)
-		}
+	if err := addSessions(tx, doc, sessions); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("add the sessions of %s: commit: %w", doc, err)
@@ -52,4 +50,15 @@ func (s *Store) Sessions(doc string) ([]string, error) {
 		return nil, fmt.Errorf("read the sessions of %s: %w", doc, err)
 	}
 	return out, nil
+}
+
+// addSessions adds the rows of provenance for the sessions of doc. A row that exists is ignored. Call it inside
+// a transaction.
+func addSessions(db execer, doc string, sessions []string) error {
+	for _, session := range sessions {
+		if _, err := db.Exec(`INSERT OR IGNORE INTO provenance (doc, session) VALUES (?, ?)`, doc, session); err != nil {
+			return fmt.Errorf("add the session %s of %s: %w", session, doc, err)
+		}
+	}
+	return nil
 }

@@ -577,3 +577,141 @@ func TestStoredHashEqualsTheBodyOfAWrite(t *testing.T) {
 		}
 	}
 }
+
+// writeAll writes changes with WriteAll, and fails the test on an error.
+func writeAll(t *testing.T, s *Store, changes ...Change) []Version {
+	t.Helper()
+	vs, err := s.WriteAll(changes)
+	if err != nil {
+		t.Fatalf("WriteAll: %v", err)
+	}
+	return vs
+}
+
+// firstID returns the id of the first version that c writes, when c names a new document.
+func firstID(c Change) string {
+	return VersionID(Fields{Doc: c.Doc, Level: c.Level, Kind: c.Kind, Name: c.Name, Exec: c.Exec, Body: StoredHash(c.Kind, c.Body)})
+}
+
+func TestWriteAllIsOneTransaction(t *testing.T) {
+	s := newStore(t)
+	old := write(t, s, first("memory", "old", "old\n"))
+	tests := []struct {
+		name   string
+		second Change
+	}{
+		{"an unknown parent", Change{Parents: []string{refOther}, Kind: "memory", Name: "b", Body: []byte("b\n")}},
+		{"an unknown kind", Change{Doc: NewDocID(), Kind: "memories", Name: "b", Body: []byte("b\n")}},
+		{"a second first version", Change{Doc: old.Doc, Kind: "memory", Name: "old", Body: []byte("other\n")}},
+	}
+	for _, tt := range tests {
+		_, err := s.WriteAll([]Change{first("memory", "a", "a\n"), next(old, "new\n"), tt.second})
+		if err == nil {
+			t.Errorf("%s: WriteAll returned no error", tt.name)
+		}
+		db := dbOf(t, s)
+		if n := count(t, db, "version"); n != 1 {
+			t.Errorf("%s: the store holds %d versions, want only the old one", tt.name, n)
+		}
+		if n := count(t, db, "content"); n != 1 {
+			t.Errorf("%s: the store holds %d bodies, want only the old one", tt.name, n)
+		}
+		wantDerivedTables(t, s, tt.name)
+	}
+	if _, err := s.WriteAll([]Change{{Doc: NewDocID(), Kind: "memories", Name: "b", Body: []byte("b\n")}}); !errors.Is(err, ErrRefused) {
+		t.Errorf("a refused change returned %v, want ErrRefused", err)
+	}
+}
+
+func TestWriteAllChainsItsChanges(t *testing.T) {
+	s := newStore(t)
+	a := first("memory", "a", "a\n")
+	b := Change{Parents: []string{firstID(a)}, Kind: "memory", Name: "b", Body: []byte("b\n")}
+	c := Change{Parents: []string{VersionID(Fields{Doc: a.Doc, Parents: b.Parents, Kind: "memory", Name: "b", Body: StoredHash("memory", b.Body)})},
+		Kind: "memory", Name: "b", Forgotten: true}
+	vs := writeAll(t, s, a, b, c)
+	if len(vs) != 3 {
+		t.Fatalf("WriteAll returned %d versions, want 3", len(vs))
+	}
+	for i, v := range vs {
+		if v.Doc != a.Doc {
+			t.Errorf("the version %d has the document %s, want %s", i, v.Doc, a.Doc)
+		}
+	}
+	if !reflect.DeepEqual(vs[1].Parents, []string{vs[0].ID}) || !reflect.DeepEqual(vs[2].Parents, []string{vs[1].ID}) || !vs[2].Forgotten {
+		t.Errorf("the versions are %+v, want a chain that ends with a forget", vs)
+	}
+	hist, err := s.History(a.Doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 3 || hist[0].ID != vs[2].ID {
+		t.Errorf("the history is %+v, want the three versions from the forget back", hist)
+	}
+}
+
+func TestWriteAllKeepsTheHeadTable(t *testing.T) {
+	s := newStore(t)
+	x := write(t, s, first("memory", "x", "x\n"))
+	y := write(t, s, first("note", "y", "y\n"))
+	a := first("memory", "a", "a\n")
+	writeAll(t, s,
+		a,
+		Change{Parents: []string{firstID(a)}, Level: "dev/app", Kind: "memory", Name: "a", Body: []byte("a\n")},
+		next(x, "x2\n"),
+		forget(y),
+	)
+	wantDerivedTables(t, s, "WriteAll")
+	if n := len(headTable(t, s)); n != 3 {
+		t.Errorf("the table head holds %d rows, want 3", n)
+	}
+}
+
+func TestWriteAllAddsTheSessions(t *testing.T) {
+	s := newStore(t)
+	x := write(t, s, first("memory", "x", "x\n"))
+	a := first("memory", "a", "a\n")
+	a.Sessions = []string{"claude:1", "codex:2"}
+	nx := next(x, "x2\n")
+	nx.Sessions = []string{"claude:1"}
+	vs := writeAll(t, s, a, nx)
+	if got, want := sessionsOf(t, s, vs[0].Doc), []string{"claude:1", "codex:2"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the new document has the sessions %v, want %v", got, want)
+	}
+	if got, want := sessionsOf(t, s, x.Doc), []string{"claude:1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the revised document has the sessions %v, want %v", got, want)
+	}
+
+	// A version that the store holds already still adds its sessions.
+	again := next(x, "x2\n")
+	again.Sessions = []string{"claude:3"}
+	vs2 := writeAll(t, s, again)
+	if vs2[0].ID != vs[1].ID {
+		t.Errorf("the same change gave the version %s, want the stored %s", vs2[0].ID, vs[1].ID)
+	}
+	if got, want := sessionsOf(t, s, x.Doc), []string{"claude:1", "claude:3"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the sessions are %v, want %v", got, want)
+	}
+
+	bad := first("memory", "b", "b\n")
+	bad.Sessions = []string{""}
+	if _, err := s.WriteAll([]Change{bad}); !errors.Is(err, ErrRefused) {
+		t.Errorf("an empty session returned %v, want ErrRefused", err)
+	}
+}
+
+func TestWriteAllRollsBackTheSessions(t *testing.T) {
+	s := newStore(t)
+	x := write(t, s, first("memory", "x", "x\n"))
+	a := first("memory", "a", "a\n")
+	a.Sessions = []string{"claude:1"}
+	nx := next(x, "x2\n")
+	nx.Sessions = []string{"claude:1"}
+	bad := Change{Parents: []string{refOther}, Kind: "memory", Name: "b", Body: []byte("b\n")}
+	if _, err := s.WriteAll([]Change{a, nx, bad}); err == nil {
+		t.Fatal("WriteAll returned no error")
+	}
+	if n := count(t, dbOf(t, s), "provenance"); n != 0 {
+		t.Errorf("provenance holds %d rows, want none", n)
+	}
+}
