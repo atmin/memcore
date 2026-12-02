@@ -254,3 +254,24 @@ func TestRenderQuotesANameThatIsNoPlainString(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderedBodyStoresTheSameBody(t *testing.T) {
+	s := newStore(t)
+	for _, body := range []string{
+		"---\n\nname: blank\ndescription: Read when.\n---\n\nText.\n",
+		"---\nname: blank\n\ndescription: Read when.\n---\n",
+		"---\nname: blank\nsessions: []\n\ndescription: Read when.\n---\n",
+		"---\nname: blank\nsessions: [a]\n\ndescription: Read when.\n---\n",
+		"---\nname: blank\n\nsessions:\n  - a\n\n  - b\n\ndescription: Read when.\n---\n",
+		"---\ndescription: Read when.\n\n---\n",
+	} {
+		v := write(t, s, first("memory", "blank", body))
+		rendered, err := s.Render(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := StoredHash("memory", rendered); got != v.Body {
+			t.Errorf("the rendered %q of %q stores the body %s, want %s", rendered, body, got, v.Body)
+		}
+	}
+}

@@ -555,15 +555,17 @@ func storedBody(kind string, body []byte) []byte {
 	}
 	var out bytes.Buffer
 	out.WriteString(lines[0])
-	list := false // the lines are the items of a removed list
+	list := false // the lines are the items of a removed block list
 	for _, line := range lines[1:end] {
 		bare := strings.TrimRight(line, " \r\n")
 		if list && (bare == "" || strings.HasPrefix(strings.TrimLeft(bare, " "), "- ") || strings.TrimLeft(bare, " ") == "-") {
 			continue
 		}
 		list = false
-		if key, _, _ := strings.Cut(bare, ":"); key == "name" || key == "sessions" {
-			list = true
+		if key, value, _ := strings.Cut(bare, ":"); key == "name" || key == "sessions" {
+			// Only a key without a value starts a block list. A blank line after any other value stays, so
+			// a body that Render returned stores the same body again.
+			list = strings.TrimSpace(value) == ""
 			continue
 		}
 		out.WriteString(line)

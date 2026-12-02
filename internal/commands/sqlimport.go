@@ -341,8 +341,3 @@ func fileSessions(kind string, body []byte) ([]string, error) {
 	}
 	return slices.DeleteFunc(fm.Lists["sessions"], func(s string) bool { return s == "" }), nil
 }
-
-// runSQLExport writes the current documents of the SQLite store as a tree. It is not built yet.
-func runSQLExport(env Env, args []string) error {
-	return errors.New("export is not built yet")
-}
