@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/atmin/memcore/internal/bucket"
@@ -411,5 +412,242 @@ func TestAStoreFilledFromTheBucketEqualsItsSource(t *testing.T) {
 	}
 	if got := list(t, w.bk, "live/"); len(got) != 1 {
 		t.Errorf("the filled machine delivered rows: live/ holds %v", got)
+	}
+}
+
+// rowKeys returns the keys of the rows of rs that rule 3 keeps in the bucket: the hash of each body that is not in
+// purged, each purge, each session, and the id of each version.
+func rowKeys(rs sqlstore.RowSet, purged map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for _, b := range rs.Bodies {
+		if h := sqlstore.BodyHash(b); !purged[h] {
+			out["body "+h] = true
+		}
+	}
+	for _, p := range rs.Purges {
+		out["purge "+p.Hash] = true
+	}
+	for _, p := range rs.Sessions {
+		out["session "+p.Doc+" "+p.Session] = true
+	}
+	for _, v := range rs.Versions {
+		out["version "+sqlstore.VersionID(v.Fields)] = true
+	}
+	return out
+}
+
+// keeping is a bucket that checks, before each delete, that the other objects of live/ and archive/ hold every key
+// of want. It reads each object once, since an object never changes under its key.
+type keeping struct {
+	bucket.Bucket
+	t       *testing.T
+	want    map[string]bool
+	purged  map[string]bool
+	read    map[string]map[string]bool
+	deletes int
+}
+
+func (k *keeping) Delete(ctx context.Context, key string) error {
+	k.t.Helper()
+	have := map[string]bool{}
+	for _, other := range objects(k.t, k.Bucket) {
+		if other == key {
+			continue
+		}
+		if k.read[other] == nil {
+			k.read[other] = rowKeys(rowsOf(k.t, get(k.t, k.Bucket, other), key1), k.purged)
+		}
+		for row := range k.read[other] {
+			have[row] = true
+		}
+	}
+	for row := range k.want {
+		if !have[row] {
+			k.t.Errorf("before the delete of %s, no other object holds the row %s", key, row)
+		}
+	}
+	k.deletes++
+	return k.Bucket.Delete(ctx, key)
+}
+
+func TestEachRowStaysInTheBucketDuringACompaction(t *testing.T) {
+	s, folder := compactBucket(t, maxLive+1, maxSmall+1)
+	// An object with a purged body, which the fetch rewrites, and a purge row.
+	putRows(t, folder, purgeRows(secretHash))
+	putRows(t, folder, leakRows())
+	purged := map[string]bool{secretHash: true}
+	all, _ := bucketRows(t, folder, "")
+	k := &keeping{Bucket: folder, t: t, want: rowKeys(all, purged), purged: purged, read: map[string]map[string]bool{}}
+
+	if r := fetch(t, s, k); r.Deleted != 1 {
+		t.Errorf("the fetch reports %+v, want the rewrite of one object", r)
+	}
+	n := len(objects(t, folder))
+	if r := compact(t, s, k); r.Deleted != n || k.deletes != n+1 {
+		t.Errorf("Compact reports %+v, and the bucket saw %d deletes; want %d deletes of the compaction", r, k.deletes, n)
+	}
+	after, _ := bucketRows(t, folder, "")
+	if got := rowKeys(after, purged); !reflect.DeepEqual(got, k.want) {
+		t.Errorf("the bucket holds %d keys of rows after the compaction, want %d", len(got), len(k.want))
+	}
+}
+
+// compactWorld returns two machines that wrote, delivered and fetched, with a bucket of more than maxLive live
+// objects that both ingested.
+func compactWorld(t *testing.T) *world {
+	t.Helper()
+	w := newWorld(t)
+	putLive(t, w.bk, 0, maxLive)
+	c := first("memory", "fact", "1\n")
+	c.Sessions = []string{"claude:1"}
+	v := w.write(w.a, c)
+	w.write(w.b, first("note", "plan", "---\ndescription: Read when you plan.\n---\n"))
+	w.sync(w.a)
+	w.sync(w.b)
+	w.write(w.b, change(v, "dev", "fact", "2\n"))
+	w.sync(w.b)
+	w.sync(w.a)
+	if n := len(list(t, w.bk, "live/")); n <= maxLive {
+		t.Fatalf("live/ holds %d objects, want more than %d", n, maxLive)
+	}
+	return w
+}
+
+// deleting is a bucket that runs a hook before its first delete.
+type deleting struct {
+	bucket.Bucket
+	before func()
+}
+
+func (d *deleting) Delete(ctx context.Context, key string) error {
+	if d.before != nil {
+		before := d.before
+		d.before = nil
+		before()
+	}
+	return d.Bucket.Delete(ctx, key)
+}
+
+func TestTwoStoresThatCompactConverge(t *testing.T) {
+	w := compactWorld(t)
+	live := list(t, w.bk, "live/")
+	var rb Report
+	// a lists, reads and puts its bundle. Then b compacts the same objects before a deletes any of them.
+	bk := &deleting{Bucket: w.bk, before: func() { rb = compact(t, w.b.s, w.bk) }}
+	ra := compact(t, w.a.s, bk)
+	if ra.Bundles != 1 || rb.Bundles != 1 || rb.Deleted != len(live) || ra.Deleted != len(live) {
+		t.Errorf("the compactions report %+v and %+v, want one bundle and %d deletes each", ra, rb, len(live))
+	}
+	if got := list(t, w.bk, "live/"); len(got) != 0 {
+		t.Errorf("live/ holds %d objects, want none", len(got))
+	}
+	if got := list(t, w.bk, "archive/"); len(got) != 2 {
+		t.Errorf("archive/ holds %v, want the bundles of both machines", got)
+	}
+	w.sync(w.a)
+	w.sync(w.b)
+	c := newMachine(t, "c")
+	fetch(t, c.s, w.bk)
+	sa, sb, sc := stateOf(t, w.a.s), stateOf(t, w.b.s), stateOf(t, c.s)
+	if !reflect.DeepEqual(sa, sb) || !reflect.DeepEqual(sa, sc) || len(sa.Heads) != maxLive+2 {
+		t.Errorf("the machines differ after two compactions:\na: %d heads\nb: %d heads\nc: %d heads", len(sa.Heads), len(sb.Heads), len(sc.Heads))
+	}
+}
+
+func TestAFetchDuringACompactionLosesNothing(t *testing.T) {
+	w := compactWorld(t)
+	c := newMachine(t, "c")
+	compacted := false
+	// c lists, then a compacts and deletes every live object, and then c gets them.
+	bk := &hooked{Bucket: w.bk, get: func(key string) {
+		if strings.HasPrefix(key, "live/") && !compacted {
+			compacted = true
+			if r := compact(t, w.a.s, w.bk); r.Deleted == 0 {
+				t.Errorf("the compaction deleted nothing")
+			}
+		}
+	}}
+	r := fetch(t, c.s, bk)
+	if !compacted || !r.Ended || r.Passes != 2 {
+		t.Errorf("the fetch reports %+v, want a second pass that gets the bundle, and an end", r)
+	}
+	if sa, sc := stateOf(t, w.a.s), stateOf(t, c.s); !reflect.DeepEqual(sa, sc) {
+		t.Errorf("the fetch during a compaction holds %d heads, want the %d heads of a", len(sc.Heads), len(sa.Heads))
+	}
+}
+
+func TestNoObjectKeepsAPurgedBody(t *testing.T) {
+	w := newWorld(t)
+	// The body is in a live object and in a bundle, and the machine a ingested both.
+	putRows(t, w.bk, leakRows())
+	bundled := leakRows()
+	bundled.Bodies = append(bundled.Bodies, []byte("bundled\n"))
+	putArchive(t, w.bk, bundled, 0)
+	w.fetch(w.a)
+
+	// The purge arrives, with one more object that holds the body.
+	putRows(t, w.bk, purgeRows(secretHash))
+	late := leakRows()
+	late.Sessions = append(late.Sessions, sqlstore.Provenance{Doc: testDoc, Session: "codex:2"})
+	putRows(t, w.bk, late)
+	r := fetch(t, w.a.s, w.bk)
+	if !r.Ended || r.Deleted != 3 {
+		t.Errorf("the fetch reports %+v, want an end and three rewrites", r)
+	}
+	all, _ := bucketRows(t, w.bk, "")
+	if hasBody(all, secretHash) {
+		t.Errorf("an object of the bucket holds the purged body after the fetch")
+	}
+	for _, body := range []string{"hello\n", "bundled\n"} {
+		if !hasBody(all, sqlstore.BodyHash([]byte(body))) {
+			t.Errorf("the rewrites lost the body %q", body)
+		}
+	}
+	w.fetch(w.b)
+	if _, err := w.b.s.Body(secretHash); !errors.Is(err, sqlstore.ErrPurged) {
+		t.Errorf("the other machine holds the purged body: %v", err)
+	}
+	if sa, sb := stateOf(t, w.a.s), stateOf(t, w.b.s); !reflect.DeepEqual(sa, sb) {
+		t.Errorf("the machines differ after the purge")
+	}
+}
+
+func TestASecondCompactChangesNothing(t *testing.T) {
+	for name, fill := range map[string]func(t *testing.T, b bucket.Bucket){
+		"small objects": func(t *testing.T, b bucket.Bucket) {
+			putLive(t, b, 0, maxLive+1)
+			putSmall(t, b, maxLive+1, maxSmall+1)
+		},
+		"bodies that fill a bundle": func(t *testing.T, b bucket.Bucket) {
+			for i, body := range bigBodies() {
+				putArchive(t, b, docRows(i, body), 0)
+			}
+			putSmall(t, b, 3, maxSmall+1-3)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, b := newMachine(t, "a"), newBucket(t, testRoot, key1)
+			fill(t, b)
+			fetch(t, m.s, b)
+			if r := compact(t, m.s, b); r.Bundles == 0 || r.Deleted == 0 {
+				t.Fatalf("the first Compact reports %+v, want bundles and deletes", r)
+			}
+			before, objectsBefore := tables(t, m), objects(t, b)
+			puts := 0
+			if r := compact(t, m.s, countingPuts(b, &puts)); r.Bundles != 0 || r.Deleted != 0 || puts != 0 {
+				t.Errorf("the second Compact reports %+v after %d puts, want nothing", r, puts)
+			}
+			if after := objects(t, b); !reflect.DeepEqual(after, objectsBefore) {
+				t.Errorf("the second Compact changed the bucket")
+			}
+			if after := tables(t, m); !reflect.DeepEqual(after, before) {
+				t.Errorf("the second Compact changed the store")
+			}
+			// A fetch after the compaction changes no row either.
+			fetch(t, m.s, b)
+			if after := tables(t, m); !reflect.DeepEqual(after, before) {
+				t.Errorf("a fetch after the compaction changed the store")
+			}
+		})
 	}
 }
