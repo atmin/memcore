@@ -41,6 +41,8 @@ type Report struct {
 	Passes  int       // the passes of a fetch that found something new
 	Ended   bool      // a pass of the fetch found nothing new
 	Refused []Refused // the objects that a fetch refused, which it did not record as ingested
+	Bundles int       // the bundles that a call put under archive/
+	Deleted int       // the objects that a call deleted
 }
 
 // Deliver puts the rows that st marks as undelivered into b. It opens the key objects of b with root, chooses the
@@ -69,17 +71,13 @@ func runDeliver(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root s
 	if err != nil {
 		return r, err
 	}
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	enc, err := newEncoder()
 	if err != nil {
-		return r, fmt.Errorf("make the compressor: %w", err)
+		return r, err
 	}
 	defer enc.Close()
 	if _, err := st.TakeOutgoing(func(plain []byte) ([]byte, string, error) {
-		object, err := sealed.SealRows(k, enc.EncodeAll(plain, nil))
-		if err != nil {
-			return nil, "", err
-		}
-		return object, sealed.Name(object), nil
+		return sealRows(k, enc, plain)
 	}); err != nil {
 		return r, err
 	}
@@ -101,8 +99,15 @@ func runDeliver(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root s
 
 // Fetch inserts the rows of the objects of b that st did not ingest, in passes. A pass lists live/ and archive/,
 // gets each object that is new, and inserts the rows of the objects that pass the checks in one transaction. An
-// object that fails a check changes no row, is not recorded, and is named in the report. A fetch gets each object
-// once. It ends after a pass that finds nothing new, or after maxPasses passes, and keeps no cursor.
+// object that fails a check changes no row, is not recorded, and is named in the report. It ends after a pass that
+// finds nothing new, or after maxPasses passes, and keeps no cursor.
+//
+// A fetch rewrites each object that holds a purged body, in the pass that met it: it puts the other rows of the
+// object into bundles under archive/, confirms them with a list, records them as ingested, and deletes the object.
+// It chooses the data key of the rewrites once. When no data key may seal, it leaves the object and names it in
+// the report. A fetch gets each object once, apart from an object that a new purge of a later pass names, and an
+// object that it rewrote, or that a get did not find, and that a late put brought back: it gets those again in its
+// next pass.
 func Fetch(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root sealed.RootKey) (Report, error) {
 	r, err := runFetch(ctx, st, b, root)
 	if err != nil {
@@ -117,6 +122,11 @@ func runFetch(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root sea
 	if err != nil {
 		return r, err
 	}
+	seen, err := st.SeenKeyNumber()
+	if err != nil {
+		return r, err
+	}
+	k, keyErr := sealed.Choose(keys, root.Floor, seen) // a failed choice only stops the rewrites
 	got := map[string]bool{}
 	for r.Passes < maxPasses {
 		todo, err := newObjects(ctx, st, b, got)
@@ -129,25 +139,43 @@ func runFetch(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root sea
 		}
 		r.Passes++
 		var objects []sqlstore.IngestObject
+		byName := map[string]sqlstore.IngestObject{}
 		for _, key := range todo {
-			got[key] = true
 			data, err := b.Get(ctx, key)
 			if errors.Is(err, bucket.ErrNotFound) {
-				continue // a compaction removed it after the list, and its rows are in a bundle
+				// A compaction removed it after the list, and its rows are in a bundle. A late put may bring it
+				// back, so a later pass gets it when a list shows it again.
+				continue
 			}
 			if err != nil {
 				return r, err
 			}
+			got[key] = true
 			r.Got++
-			rows, err := openObject(keys, key, data)
+			o, err := openObject(keys, key, data)
 			if err != nil {
 				r.Refused = append(r.Refused, Refused{Key: key, Reason: err.Error()})
 				continue
 			}
-			objects = append(objects, rows)
+			objects = append(objects, o)
+			byName[key] = o
 		}
-		if _, _, err := st.IngestPass(objects); err != nil {
+		dirty, again, err := st.IngestPass(objects)
+		if err != nil {
 			return r, err
+		}
+		for _, key := range again {
+			delete(got, key) // its object held the body of a new purge: the next pass gets it and rewrites it
+		}
+		for _, key := range dirty {
+			if keyErr != nil {
+				r.Refused = append(r.Refused, Refused{Key: key, Reason: "holds a purged body, and no data key seals its rewrite"})
+				continue
+			}
+			if err := rewrite(ctx, st, b, k, byName[key], &r); err != nil {
+				return r, err
+			}
+			delete(got, key) // a late put may bring the same object back: the next pass gets it again
 		}
 	}
 	return r, nil
