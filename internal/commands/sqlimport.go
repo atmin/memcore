@@ -54,7 +54,7 @@ func storeDir() (string, error) {
 // treeArg returns the folder that the one argument of import or export names, from the working directory.
 func treeArg(env Env, name string, args []string) (string, error) {
 	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
-		return "", fmt.Errorf("usage: memcore %s <dir>, with %s=sqlite", name, storeSwitch)
+		return "", usageErr(fmt.Sprintf("usage: memcore %s <dir>, with %s=sqlite", name, storeSwitch))
 	}
 	dir := args[0]
 	if !filepath.IsAbs(dir) {

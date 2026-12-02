@@ -170,15 +170,35 @@ func showIndex(s *sqlstore.Store, p string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	b, err := s.Body(h.Body)
-	if err != nil {
-		return "", false, err
-	}
-	text, err := store.RenderTopicFrom(b, ix)
+	text, err := topicFrom(s, h, ix)
 	if err != nil {
 		return "", false, err
 	}
 	return text, true, nil
+}
+
+// topicText returns the text of the topic index of the head h, as show prints it: the frontmatter of its
+// stored body, and the list that the index of its topic folder gives.
+func topicText(s *sqlstore.Store, h sqlstore.Version) (string, error) {
+	folder, topic, _ := strings.Cut(h.Name, "/")
+	docKind := "memory"
+	if folder == "notes" {
+		docKind = "note"
+	}
+	ix, err := s.TopicIndex(h.Level, docKind, topic)
+	if err != nil {
+		return "", err
+	}
+	return topicFrom(s, h, ix)
+}
+
+// topicFrom returns the text of the topic index of the head h with the lines of ix.
+func topicFrom(s *sqlstore.Store, h sqlstore.Version, ix store.Index) (string, error) {
+	b, err := s.Body(h.Body)
+	if err != nil {
+		return "", err
+	}
+	return store.RenderTopicFrom(b, ix)
 }
 
 // hasLiveHead reports whether the level holds a head that is not forgotten, such as a helper, which gives no line

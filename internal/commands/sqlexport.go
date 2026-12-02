@@ -75,16 +75,28 @@ func exportFiles(s *sqlstore.Store) ([]exportFile, error) {
 		return nil, err
 	}
 	if len(cs) > 0 {
-		var lines []string
-		for _, c := range cs {
-			lines = append(lines, "- "+(&sqlstore.ConflictError{Conflict: c}).Error())
-		}
-		return nil, fmt.Errorf("the store has %d conflicts, so export writes nothing:\n%s", len(cs), strings.Join(lines, "\n"))
+		return nil, conflictsError(cs, "export")
 	}
 	heads, err := s.Heads()
 	if err != nil {
 		return nil, err
 	}
+	return headFiles(s, heads)
+}
+
+// conflictsError is the error of a command that writes nothing because the store holds conflicts. It lists the
+// conflicts.
+func conflictsError(cs []sqlstore.Conflict, command string) error {
+	var lines []string
+	for _, c := range cs {
+		lines = append(lines, "- "+(&sqlstore.ConflictError{Conflict: c}).Error())
+	}
+	return fmt.Errorf("the store has %d conflicts, so %s writes nothing:\n%s", len(cs), command, strings.Join(lines, "\n"))
+}
+
+// headFiles returns the file of each head of heads that is not forgotten, as export writes it. It refuses a
+// row that has no path in a tree.
+func headFiles(s *sqlstore.Store, heads []sqlstore.Version) ([]exportFile, error) {
 	var files []exportFile
 	for _, h := range heads {
 		if h.Forgotten {

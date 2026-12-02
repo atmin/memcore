@@ -61,7 +61,7 @@ func Late(name string, args []string) bool {
 // before Run locates the memory repo, and Run does nothing else for it.
 func Run(env Env, name string, args []string) error {
 	if run, ok := sqlCommand(name); ok {
-		return run(env, args)
+		return runSQL(env, name, args, run)
 	}
 	var cmd *Command
 	for _, c := range Table() {
@@ -132,6 +132,21 @@ func Run(env Env, name string, args []string) error {
 	}
 	if late {
 		return nil
+	}
+	return err
+}
+
+// runSQL runs a command of the SQLite store. It prints the help for --help and -h, and ends an input error with
+// the pointer to the help, as Run does for a command of the git store. It writes no event.
+func runSQL(env Env, name string, args []string, run func(Env, []string) error) error {
+	var err error
+	if slices.Contains(args, "--help") || slices.Contains(args, "-h") {
+		err = runSQLHelp(env, []string{name})
+	} else {
+		err = run(env, args)
+	}
+	if isInput(err) {
+		err = fmt.Errorf("%w; memcore help %s shows the input", err, name)
 	}
 	return err
 }
