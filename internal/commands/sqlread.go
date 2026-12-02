@@ -1,0 +1,290 @@
+package commands
+
+import (
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/atmin/memcore/internal/sqlstore"
+	"github.com/atmin/memcore/internal/store"
+)
+
+// openStore opens the SQLite store in its folder: $MEMCORE_HOME, or ~/.memcore.
+func openStore() (*sqlstore.Store, error) {
+	dir, err := storeDir()
+	if err != nil {
+		return nil, err
+	}
+	return sqlstore.Open(dir)
+}
+
+// renderDoc returns a version of a document as a file: Render of the version, with the sessions of its document
+// put back. export writes it, and show prints it.
+func renderDoc(s *sqlstore.Store, v sqlstore.Version) ([]byte, error) {
+	b, err := s.Render(v)
+	if err != nil {
+		return nil, err
+	}
+	sessions, err := s.Sessions(v.Doc)
+	if err != nil {
+		return nil, err
+	}
+	return withSessions(v.Kind, b, sessions), nil
+}
+
+// withSessions puts the session list of a memory, a plan or a note last into its frontmatter. A document with
+// no session gets no key sessions.
+func withSessions(kind string, body []byte, sessions []string) []byte {
+	if len(sessions) == 0 || !slices.Contains([]string{"memory", "plan", "note"}, kind) || !store.HasFrontmatter(string(body)) {
+		return body
+	}
+	lines := strings.SplitAfter(string(body), "\n")
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], " \r\n") != "---" {
+			continue
+		}
+		fm := store.Frontmatter{Keys: []string{"sessions"}, Lists: map[string][]string{"sessions": sessions}}
+		list := strings.TrimSuffix(strings.TrimPrefix(string(fm.Bytes()), "---\n"), "---\n")
+		if strings.HasSuffix(lines[0], "\r\n") {
+			list = strings.ReplaceAll(list, "\n", "\r\n")
+		}
+		return []byte(strings.Join(lines[:i], "") + list + strings.Join(lines[i:], ""))
+	}
+	return body
+}
+
+// docArg is the argument of show and history: a path of a tree, or a document by its id, with an optional
+// version reference after @.
+type docArg struct {
+	arg     string // the argument as given
+	path    string // the clean path, or "" for doc:<id>
+	doc     string // the id of the document after doc:, or its first characters
+	version string // the version reference after @, or ""
+	literal string // the whole argument as a clean path, when it ends in @ and hex; resolveArg prefers it
+	refErr  error  // the error of a reference that breaks its rule; resolveArg returns it
+}
+
+// docPrefix is the prefix of an argument that names a document by its id.
+const docPrefix = "doc:"
+
+// minRef is the least count of characters of an id that a reference holds.
+const minRef = 6
+
+var hexText = regexp.MustCompile(`^[0-9a-f]+$`)
+
+// parseDocArg reads the argument of show or history: <path>[@<version>] or doc:<id>[@<version>].
+// A text after the last @ is a version reference only when it is lower-case hex. A path may end in @ and hex
+// too, so parseDocArg keeps the whole argument as a path, and resolveArg prefers it when it holds a document.
+func parseDocArg(arg string) (docArg, error) {
+	a := docArg{arg: arg}
+	rest := arg
+	if i := strings.LastIndex(rest, "@"); i >= 0 && hexText.MatchString(rest[i+1:]) {
+		if !strings.HasPrefix(rest, docPrefix) {
+			if p, err := cleanPath(rest); err == nil {
+				a.literal = p
+			}
+		}
+		ref := rest[i+1:]
+		if len(ref) < minRef || len(ref) > 64 {
+			a.refErr = inputErrf("the version reference %s holds %d characters: a reference is a version id or its first %d characters or more", ref, len(ref), minRef)
+		} else {
+			a.version = ref
+		}
+		rest = rest[:i]
+	}
+	if id, ok := strings.CutPrefix(rest, docPrefix); ok {
+		if !hexText.MatchString(id) || len(id) < minRef || len(id) > 32 {
+			return a, inputErrf("%s names no document: doc:<id> takes a document id, or its first %d characters or more", rest, minRef)
+		}
+		a.doc = id
+		return a, nil
+	}
+	p, err := cleanPath(rest)
+	if err != nil {
+		return a, err
+	}
+	a.path = p
+	return a, nil
+}
+
+// resolveArg settles an argument that ends in @ and hex. The whole argument is a path when a head lies at that
+// path. Otherwise the text after @ is a version reference, and resolveArg returns its error when it has one.
+func resolveArg(s *sqlstore.Store, a docArg) (docArg, error) {
+	if a.literal != "" {
+		held, err := holdsDoc(s, a.literal)
+		if err != nil {
+			return a, err
+		}
+		if held {
+			return docArg{arg: a.arg, path: a.literal}, nil
+		}
+	}
+	if a.refErr != nil {
+		return a, a.refErr
+	}
+	return a, nil
+}
+
+// holdsDoc reports whether a head, live or forgotten, lies at the path p of a document.
+func holdsDoc(s *sqlstore.Store, p string) (bool, error) {
+	level, kind, name, err := sqlstore.ParsePath(p)
+	if err != nil {
+		return false, nil
+	}
+	hs, err := s.HeadsAt([]string{level})
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(hs, func(h sqlstore.Version) bool { return h.Kind == kind && h.Name == name }), nil
+}
+
+// noDocument is the error of a path that holds no document.
+func noDocument(p string) error {
+	return inputErrf("no document at %s: memcore orient lists the documents", p)
+}
+
+// findDoc returns the document that a names, by design item 7 of the plan sqlite-reads:
+//   - doc:<id> names the one document whose id starts with the given characters;
+//   - a path names the one document with a live head at the path;
+//   - with no live head at the path, it names the one document with a forgotten head there.
+//
+// In every other case with more than one document, it lists their ids.
+func findDoc(s *sqlstore.Store, a docArg) (string, error) {
+	if a.doc != "" {
+		return docByID(s, a.doc)
+	}
+	level, kind, name, err := sqlstore.ParsePath(a.path)
+	if errors.Is(err, sqlstore.ErrLevelIndex) {
+		return "", inputErrf("%s is the index of a level, which is no document", a.path)
+	}
+	if err != nil {
+		if folder, ferr := isFolder(s, a.path); ferr != nil {
+			return "", ferr
+		} else if folder {
+			return "", inputErrf("%s is a folder: memcore show %s prints its index", a.path, path.Join(a.path, "README.md"))
+		}
+		return "", noDocument(a.path)
+	}
+	hs, err := s.HeadsAt([]string{level})
+	if err != nil {
+		return "", err
+	}
+	var live, forgotten []string
+	for _, h := range hs {
+		if h.Kind != kind || h.Name != name {
+			continue
+		}
+		if h.Forgotten {
+			if !slices.Contains(forgotten, h.Doc) {
+				forgotten = append(forgotten, h.Doc)
+			}
+		} else if !slices.Contains(live, h.Doc) {
+			live = append(live, h.Doc)
+		}
+	}
+	switch {
+	case len(live) == 1:
+		return live[0], nil
+	case len(live) == 0 && len(forgotten) == 1:
+		return forgotten[0], nil
+	case len(live) == 0 && len(forgotten) == 0:
+		return "", noDocument(a.path)
+	}
+	docs := live
+	if len(docs) == 0 {
+		docs = forgotten
+	}
+	slices.Sort(docs)
+	return "", inputErrf("%d documents hold %s, so the path names none of them: name one as doc:<id>, of %s", len(docs), a.path, strings.Join(docs, ", "))
+}
+
+// docByID returns the one document whose id starts with prefix.
+func docByID(s *sqlstore.Store, prefix string) (string, error) {
+	hs, err := s.Heads()
+	if err != nil {
+		return "", err
+	}
+	var docs []string
+	for _, h := range hs {
+		if strings.HasPrefix(h.Doc, prefix) && !slices.Contains(docs, h.Doc) {
+			docs = append(docs, h.Doc)
+		}
+	}
+	switch len(docs) {
+	case 0:
+		return "", inputErrf("no document has an id that starts with %s", prefix)
+	case 1:
+		return docs[0], nil
+	}
+	slices.Sort(docs)
+	return "", inputErrf("%d documents have an id that starts with %s: %s", len(docs), prefix, strings.Join(docs, ", "))
+}
+
+// isFolder reports whether p is a folder of a tree of the store: the path of a document that is not forgotten
+// starts with p and a slash.
+func isFolder(s *sqlstore.Store, p string) (bool, error) {
+	hs, err := s.Heads()
+	if err != nil {
+		return false, err
+	}
+	for _, h := range hs {
+		if h.Forgotten {
+			continue
+		}
+		hp, err := sqlstore.PathOf(h.Level, h.Kind, h.Name)
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(hp, p+"/") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// findVersion returns the one version of the document doc whose id starts with ref. A reference that fits no
+// version, or more than one, is an error that lists the versions.
+func findVersion(s *sqlstore.Store, doc, ref string) (sqlstore.Version, error) {
+	vs, err := s.History(doc)
+	if err != nil {
+		return sqlstore.Version{}, err
+	}
+	var fit []sqlstore.Version
+	for _, v := range vs {
+		if strings.HasPrefix(v.ID, ref) {
+			fit = append(fit, v)
+		}
+	}
+	if len(fit) == 1 {
+		return fit[0], nil
+	}
+	list := vs
+	what := "no version"
+	if len(fit) > 1 {
+		list, what = fit, fmt.Sprintf("%d versions", len(fit))
+	}
+	var lines []string
+	for _, v := range list {
+		lines = append(lines, "  "+headLine(v))
+	}
+	return sqlstore.Version{}, inputErrf("the reference %s fits %s of the document %s. The versions:\n%s", ref, what, doc, strings.Join(lines, "\n"))
+}
+
+// headLine names a version: its id, its time and its machine.
+func headLine(v sqlstore.Version) string {
+	return fmt.Sprintf("%s, %s, on the machine %s", v.ID, versionTime(v.Time), v.Machine)
+}
+
+// versionTime writes the time of a version, in nanoseconds since the Unix epoch, in UTC to the second.
+func versionTime(t int64) string {
+	return time.Unix(0, t).UTC().Format(time.RFC3339)
+}
+
+// forgetText is the print of a version that forgets its document.
+func forgetText(v sqlstore.Version) string {
+	return fmt.Sprintf("The version %s forgets the document %s.\n", v.ID, v.Doc)
+}

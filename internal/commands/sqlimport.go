@@ -30,6 +30,8 @@ func sqlCommand(name string) (func(Env, []string) error, bool) {
 		return runSQLImport, true
 	case "export":
 		return runSQLExport, true
+	case "show":
+		return runSQLShow, true
 	}
 	return nil, false
 }

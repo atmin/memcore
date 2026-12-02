@@ -6,11 +6,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/atmin/memcore/internal/sqlstore"
-	"github.com/atmin/memcore/internal/store"
 )
 
 // exportFile is one file of an export: its path in the tree, its bytes and its executable flag.
@@ -96,38 +94,13 @@ func exportFiles(s *sqlstore.Store) ([]exportFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("export the version %s: %w", h.ID, err)
 		}
-		b, err := s.Render(h)
+		b, err := renderDoc(s, h)
 		if err != nil {
 			return nil, err
 		}
-		sessions, err := s.Sessions(h.Doc)
-		if err != nil {
-			return nil, err
-		}
-		files = append(files, exportFile{path: p, data: withSessions(h.Kind, b, sessions), exec: h.Exec})
+		files = append(files, exportFile{path: p, data: b, exec: h.Exec})
 	}
 	return files, nil
-}
-
-// withSessions puts the session list of a memory, a plan or a note last into its frontmatter. A document with
-// no session gets no key sessions.
-func withSessions(kind string, body []byte, sessions []string) []byte {
-	if len(sessions) == 0 || !slices.Contains([]string{"memory", "plan", "note"}, kind) || !store.HasFrontmatter(string(body)) {
-		return body
-	}
-	lines := strings.SplitAfter(string(body), "\n")
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimRight(lines[i], " \r\n") != "---" {
-			continue
-		}
-		fm := store.Frontmatter{Keys: []string{"sessions"}, Lists: map[string][]string{"sessions": sessions}}
-		list := strings.TrimSuffix(strings.TrimPrefix(string(fm.Bytes()), "---\n"), "---\n")
-		if strings.HasSuffix(lines[0], "\r\n") {
-			list = strings.ReplaceAll(list, "\n", "\r\n")
-		}
-		return []byte(strings.Join(lines[:i], "") + list + strings.Join(lines[i:], ""))
-	}
-	return body
 }
 
 // writeExported writes one file of an export under root, with the mode 0755 when it is executable, and 0644
