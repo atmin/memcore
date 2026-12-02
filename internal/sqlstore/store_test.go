@@ -61,16 +61,14 @@ func count(t *testing.T, db *sql.DB, query string, args ...any) int {
 	return n
 }
 
-// fetched inserts versions and bodies into s as a fetch inserts the rows of another machine. The bodies are
-// stored under their hashes, with an empty description of the kind memory.
+// fetched inserts versions and bodies into s with one pass of a fetch, as the rows of another machine.
 func fetched(t *testing.T, s *Store, versions []Version, bodies ...string) {
 	t.Helper()
-	insertAll(t, s, versions...)
+	rows := RowSet{Versions: versions}
 	for _, b := range bodies {
-		if _, err := insertBody(s.db, []byte(b), "memory", ""); err != nil {
-			t.Fatal(err)
-		}
+		rows.Bodies = append(rows.Bodies, []byte(b))
 	}
+	ingest(t, s, object(rows))
 }
 
 var hexID = regexp.MustCompile(`^[0-9a-f]{32}$`)

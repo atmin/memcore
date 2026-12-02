@@ -106,19 +106,23 @@ func TestRowsOfAnotherMachine(t *testing.T) {
 	}
 }
 
-func TestVersionInsertedTwiceKeepsTheFirstRow(t *testing.T) {
+func TestVersionInsertedTwiceKeepsTheSmallerTuple(t *testing.T) {
 	s := newStore(t)
 	local := write(t, s, Change{Doc: refDoc, Kind: "memory", Name: "atanas", Body: []byte("hello\n"), Reason: "local", Session: "claude:1"})
 	theirs := local
 	theirs.Reason, theirs.Machine, theirs.Session, theirs.Time = "theirs", "elsewhere", "codex:2", 1
 	fetched(t, s, []Version{theirs}, "hello\n")
+	later := local
+	later.Reason, later.Machine, later.Session, later.Time = "later", "elsewhere", "", 2
+	fetched(t, s, []Version{later})
 
-	if got := headsOf(t, s); len(got) != 1 || !reflect.DeepEqual(got[0], local) {
-		t.Errorf("the heads are %+v, want the first row %+v", got, local)
+	// The fetched row has the smaller time, so it wins over the local row, and over the later row.
+	if got := headsOf(t, s); len(got) != 1 || !reflect.DeepEqual(got[0], theirs) {
+		t.Errorf("the heads are %+v, want the row of the smaller tuple %+v", got, theirs)
 	}
 	h, err := s.History(refDoc)
-	if err != nil || len(h) != 1 || !reflect.DeepEqual(h[0], local) {
-		t.Errorf("the history is %+v, %v; want the first row %+v", h, err, local)
+	if err != nil || len(h) != 1 || !reflect.DeepEqual(h[0], theirs) {
+		t.Errorf("the history is %+v, %v; want the row of the smaller tuple %+v", h, err, theirs)
 	}
 }
 

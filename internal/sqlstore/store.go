@@ -408,9 +408,9 @@ func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 			return Version{}, fmt.Errorf("the document %s exists, so a new version names its parents: %w", v.Doc, ErrRefused)
 		}
 	}
+	added := false
 	if !c.Forgotten {
-		added, err := insertBody(tx, body, c.Kind, describe(c.Kind, body))
-		if err != nil {
+		if added, err = insertBody(tx, body, c.Kind, describe(c.Kind, body)); err != nil {
 			return Version{}, err
 		}
 		if added {
@@ -421,6 +421,12 @@ func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 	}
 	if err := insertVersion(tx, v); err != nil {
 		return Version{}, err
+	}
+	if added {
+		// A fetch may have stored versions of the body under other kinds before the body.
+		if err := addSummaries(tx, v.Body); err != nil {
+			return Version{}, err
+		}
 	}
 	if err := markRow(tx, "version", v.ID); err != nil {
 		return Version{}, err
