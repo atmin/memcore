@@ -187,7 +187,8 @@ func isIngested(t *testing.T, s *sqlstore.Store, key string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return got[key]
+	_, ok := got[key]
+	return ok
 }
 
 // headsOf returns the heads of s.

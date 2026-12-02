@@ -144,9 +144,9 @@ func runFetch(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root sea
 				r.Refused = append(r.Refused, Refused{Key: key, Reason: err.Error()})
 				continue
 			}
-			objects = append(objects, sqlstore.IngestObject{Name: key, Rows: rows})
+			objects = append(objects, rows)
 		}
-		if err := st.IngestPass(objects); err != nil {
+		if _, _, err := st.IngestPass(objects); err != nil {
 			return r, err
 		}
 	}
@@ -171,7 +171,7 @@ func newObjects(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, got ma
 	}
 	var out []string
 	for _, key := range listed {
-		if !ingested[key] && !got[key] {
+		if _, done := ingested[key]; !done && !got[key] {
 			out = append(out, key)
 		}
 	}
@@ -179,21 +179,26 @@ func newObjects(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, got ma
 }
 
 // openObject checks the object data under key, in this order: its name is the hash of its bytes, it opens with one
-// of keys, its plain bytes stay within the limit, and each row is right in itself. It returns its rows.
-func openObject(keys []sealed.DataKey, key string, data []byte) (sqlstore.RowSet, error) {
+// of keys, its plain bytes stay within the limit, and each row is right in itself. It returns the object with its
+// rows and the count of its plain bytes.
+func openObject(keys []sealed.DataKey, key string, data []byte) (sqlstore.IngestObject, error) {
 	_, name, _ := strings.Cut(key, "/")
 	if hash := sealed.Name(data); name != hash {
-		return sqlstore.RowSet{}, fmt.Errorf("the name %s is not the hash %s of the bytes", name, hash)
+		return sqlstore.IngestObject{}, fmt.Errorf("the name %s is not the hash %s of the bytes", name, hash)
 	}
 	compressed, err := sealed.OpenRows(keys, data)
 	if err != nil {
-		return sqlstore.RowSet{}, err
+		return sqlstore.IngestObject{}, err
 	}
 	plain, err := decompress(compressed)
 	if err != nil {
-		return sqlstore.RowSet{}, err
+		return sqlstore.IngestObject{}, err
 	}
-	return sqlstore.DecodeRows(plain)
+	rows, err := sqlstore.DecodeRows(plain)
+	if err != nil {
+		return sqlstore.IngestObject{}, err
+	}
+	return sqlstore.IngestObject{Name: key, Rows: rows, Plain: int64(len(plain))}, nil
 }
 
 // decompress returns the plain bytes of compressed. It stops at sqlstore.MaxObjectPlain bytes, and refuses more.

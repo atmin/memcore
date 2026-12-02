@@ -251,7 +251,7 @@ func object(rows RowSet) IngestObject {
 // ingest runs one pass with objects, and fails the test on an error.
 func ingest(t *testing.T, s *Store, objects ...IngestObject) {
 	t.Helper()
-	if err := s.IngestPass(objects); err != nil {
+	if _, _, err := s.IngestPass(objects); err != nil {
 		t.Fatalf("IngestPass: %v", err)
 	}
 }
@@ -263,7 +263,8 @@ func isIngested(t *testing.T, s *Store, name string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return got[name]
+	_, ok := got[name]
+	return ok
 }
 
 // storedRow returns the stored row of the version id.
@@ -458,7 +459,7 @@ func TestIngestIsOneTransaction(t *testing.T) {
 
 	wrong := rowVersion(Fields{Doc: refDoc, Kind: "memory", Name: "fact", Body: helloHash}, "", "", 1)
 	wrong.ID = refOther
-	err := s.IngestPass([]IngestObject{
+	_, _, err := s.IngestPass([]IngestObject{
 		object(RowSet{Purges: []Purge{{Hash: byeHash, Time: 1}}, Sessions: []Provenance{{Doc: refDoc, Session: "claude:1"}}}),
 		object(secretRows()),
 		object(RowSet{Bodies: [][]byte{[]byte("hello\n")}, Versions: []Version{wrong}}),
@@ -580,7 +581,7 @@ func TestIngestedVersionHashesToItsID(t *testing.T) {
 	}
 	wrong := v
 	wrong.ID = refV1
-	if err := s.IngestPass([]IngestObject{object(RowSet{Versions: []Version{wrong}})}); !errors.Is(err, ErrRefused) {
+	if _, _, err := s.IngestPass([]IngestObject{object(RowSet{Versions: []Version{wrong}})}); !errors.Is(err, ErrRefused) {
 		t.Errorf("a version whose id is not the hash of its fields returned %v, want ErrRefused", err)
 	}
 	if n := count(t, s.db, "version WHERE id = ?", refV1); n != 0 {
@@ -909,6 +910,235 @@ func TestSawKeyNumberNeverLowersTheNumber(t *testing.T) {
 		}
 		if n, err := s.SeenKeyNumber(); err != nil || n != tt.want {
 			t.Errorf("after the number %d, the store saw %d, %v; want %d", tt.saw, n, err, tt.want)
+		}
+	}
+}
+
+// exportRows runs Exportable, and fails the test on an error.
+func exportRows(t *testing.T, s *Store, rs RowSet) RowSet {
+	t.Helper()
+	out, err := s.Exportable(rs)
+	if err != nil {
+		t.Fatalf("Exportable: %v", err)
+	}
+	return out
+}
+
+func TestExportableDropsAPurgedBody(t *testing.T) {
+	s := newStore(t)
+	purge(t, s, secretHash)
+	rs := RowSet{Bodies: [][]byte{[]byte("secret\n"), []byte("hello\n"), []byte("secret\n")}}
+	got := exportRows(t, s, rs)
+	if len(got.Bodies) != 1 || BodyHash(got.Bodies[0]) != helloHash {
+		t.Errorf("Exportable kept the bodies %q, want only hello", got.Bodies)
+	}
+	if len(rs.Bodies) != 3 || string(rs.Bodies[0]) != "secret\n" {
+		t.Errorf("Exportable changed its input to %q", rs.Bodies)
+	}
+}
+
+func TestExportableKeepsTheOtherRows(t *testing.T) {
+	s := newStore(t)
+	purge(t, s, secretHash)
+	rs := sampleRows()
+	rs.Versions = append(rs.Versions, secretRows().Versions...)
+	if got := exportRows(t, s, rs); !sameRows(got, rs) {
+		t.Errorf("Exportable of rows without a purged body returned %+v, want %+v", got, rs)
+	}
+
+	// The purge row of a purged body, and the version of that body, stay.
+	withSecret := rs
+	withSecret.Bodies = append(slices.Clone(rs.Bodies), []byte("secret\n"))
+	if got := exportRows(t, s, withSecret); !sameRows(got, rs) {
+		t.Errorf("Exportable returned %+v, want every row but the purged body: %+v", got, rs)
+	}
+}
+
+func TestDeliverableUsesTheExporterRule(t *testing.T) {
+	s := newStore(t)
+	c := first("script", "leak", "secret\n")
+	c.Sessions = []string{"claude:1"}
+	leak := write(t, s, c)
+	kept := write(t, s, first("script", "kept", "kept\n"))
+	// The purge comes after the marks of the body.
+	purge(t, s, leak.Body)
+	if _, err := s.db.Exec(`INSERT INTO undelivered (tbl, key) VALUES ('purged', ?)`, leak.Body); err != nil {
+		t.Fatal(err)
+	}
+	marked := RowSet{
+		Bodies:   [][]byte{[]byte("secret\n"), []byte("kept\n")},
+		Purges:   []Purge{{Hash: leak.Body, Time: 1}},
+		Sessions: []Provenance{{Doc: leak.Doc, Session: "claude:1"}},
+		Versions: []Version{leak, kept},
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	got, err := deliverable(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := exportRows(t, s, marked); !sameRows(got, want) || len(want.Bodies) != 1 {
+		t.Errorf("deliverable returned %+v, want the exportable rows %+v", got, want)
+	}
+}
+
+func TestIngestPassNamesTheObjectsWithAPurgedBody(t *testing.T) {
+	s := newStore(t)
+	ingest(t, s, object(RowSet{Purges: []Purge{{Hash: secretHash, Time: 1}}}))
+	held, clean := object(secretRows()), object(RowSet{Bodies: [][]byte{[]byte("hello\n")}})
+	dirty, again, err := s.IngestPass([]IngestObject{clean, held})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(dirty, []string{held.Name}) || len(again) != 0 {
+		t.Errorf("IngestPass named %v and %v, want %s and nothing", dirty, again, held.Name)
+	}
+	if isIngested(t, s, held.Name) || !isIngested(t, s, clean.Name) {
+		t.Errorf("IngestPass recorded the object with the purged body, or not the clean one")
+	}
+
+	// A body and its purge in one pass.
+	s = newStore(t)
+	held = object(secretRows())
+	dirty, _, err = s.IngestPass([]IngestObject{held, object(RowSet{Purges: []Purge{{Hash: secretHash, Time: 1}}})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(dirty, []string{held.Name}) {
+		t.Errorf("a pass with a body and its purge named %v, want %s", dirty, held.Name)
+	}
+}
+
+func TestIngestPassNamesTheObjectsOfANewPurge(t *testing.T) {
+	s := newStore(t)
+	held, other := object(secretRows()), object(RowSet{Bodies: [][]byte{[]byte("hello\n")}})
+	ingest(t, s, held, other)
+	dirty, again, err := s.IngestPass([]IngestObject{object(RowSet{Purges: []Purge{{Hash: secretHash, Time: 1}}})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirty) != 0 || !reflect.DeepEqual(again, []string{held.Name}) {
+		t.Errorf("IngestPass named %v and %v, want nothing and %s", dirty, again, held.Name)
+	}
+	// A purge that the store holds already names nothing.
+	dirty, again, err = s.IngestPass([]IngestObject{object(RowSet{Purges: []Purge{{Hash: secretHash, Time: 0}}})})
+	if err != nil || len(dirty) != 0 || len(again) != 0 {
+		t.Errorf("a known purge named %v and %v, %v; want nothing", dirty, again, err)
+	}
+}
+
+func TestIngestRecordsThePlainSize(t *testing.T) {
+	s := newStore(t)
+	o := object(RowSet{Bodies: [][]byte{[]byte("hello\n")}})
+	o.Plain = 1234
+	ingest(t, s, o)
+	missing := object(RowSet{}).Name
+	got, err := s.Ingested([]string{o.Name, missing})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]int64{o.Name: 1234}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Ingested returned %v, want %v", got, want)
+	}
+}
+
+func TestRecordIngestedRecordsTheBodiesAndTheSize(t *testing.T) {
+	s := newStore(t)
+	write(t, s, first("script", "kept", "kept\n"))
+	before := dumpAll(t, s)
+	bundles := []Bundle{
+		{Key: "archive/" + strings.Repeat("a", 64), Plain: 40 << 20, Bodies: []string{helloHash, secretHash}},
+		{Key: "archive/" + strings.Repeat("b", 64), Plain: 100},
+	}
+	if err := s.RecordIngested(bundles); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Ingested([]string{bundles[0].Key, bundles[1].Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]int64{bundles[0].Key: 40 << 20, bundles[1].Key: 100}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Ingested returned %v, want %v", got, want)
+	}
+	wantBodies := sortedTexts(bundles[0].Key+" "+helloHash, bundles[0].Key+" "+secretHash)
+	if got := texts(t, s.db, `SELECT name || ' ' || hash FROM ingested_body ORDER BY 1`); !reflect.DeepEqual(got, wantBodies) {
+		t.Errorf("ingested_body holds %v, want %v", got, wantBodies)
+	}
+	// It inserts no row, and marks nothing.
+	after := dumpAll(t, s)
+	for _, table := range []string{"version", "content", "purged", "provenance", "undelivered"} {
+		if !reflect.DeepEqual(after[table], before[table]) {
+			t.Errorf("RecordIngested changed the table %s", table)
+		}
+	}
+
+	// A new purge of one of its bodies forgets the bundle.
+	_, again, err := s.IngestPass([]IngestObject{object(RowSet{Purges: []Purge{{Hash: secretHash, Time: 1}}})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(again, []string{bundles[0].Key}) || isIngested(t, s, bundles[0].Key) {
+		t.Errorf("the purge named %v, want the bundle %s forgotten", again, bundles[0].Key)
+	}
+}
+
+func TestRecordIngestedRefusesAPurgedBody(t *testing.T) {
+	s := newStore(t)
+	purge(t, s, secretHash)
+	bundles := []Bundle{
+		{Key: "archive/" + strings.Repeat("a", 64), Plain: 10, Bodies: []string{helloHash}},
+		{Key: "archive/" + strings.Repeat("b", 64), Plain: 10, Bodies: []string{byeHash, secretHash}},
+	}
+	before := dumpAll(t, s)
+	if err := s.RecordIngested(bundles); !errors.Is(err, ErrRefused) {
+		t.Errorf("RecordIngested of a purged body returned %v, want ErrRefused", err)
+	}
+	if after := dumpAll(t, s); !reflect.DeepEqual(after, before) {
+		t.Errorf("the refused RecordIngested changed the store")
+	}
+}
+
+func TestCutRowsCutsAsADelivery(t *testing.T) {
+	// Small rows make one part.
+	if parts := CutRows(sampleRows()); len(parts) != 1 || !sameRows(parts[0], sampleRows()) {
+		t.Errorf("CutRows of small rows returned %d parts, want one with every row", len(parts))
+	}
+	if parts := CutRows(RowSet{}); len(parts) != 0 {
+		t.Errorf("CutRows of no row returned %d parts, want none", len(parts))
+	}
+
+	// A store with three bodies of 12 MiB and a small one: a delivery cuts it into two objects.
+	s := newStore(t)
+	var rs RowSet
+	for _, name := range []string{"a", "b", "c", "d"} {
+		body := "small\n"
+		if name != "d" {
+			body = strings.Repeat(name, 12<<20)
+		}
+		c := first("script", name, body)
+		c.Sessions = []string{"claude:" + name}
+		v := write(t, s, c)
+		rs.Bodies = append(rs.Bodies, []byte(body))
+		rs.Sessions = append(rs.Sessions, Provenance{Doc: v.Doc, Session: "claude:" + name})
+		rs.Versions = append(rs.Versions, v)
+	}
+	var plains [][]byte
+	if _, err := s.TakeOutgoing(func(plain []byte) ([]byte, string, error) {
+		plains = append(plains, plain)
+		return plainSeal(plain)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	parts := CutRows(rs)
+	if len(parts) != len(plains) || len(parts) != 2 {
+		t.Fatalf("CutRows returned %d parts, and the delivery sealed %d objects; want 2 and 2", len(parts), len(plains))
+	}
+	for i, part := range parts {
+		if !bytes.Equal(EncodeRows(part), plains[i]) {
+			t.Errorf("the part %d does not encode to the plain bytes of the object %d", i, i)
 		}
 	}
 }

@@ -16,15 +16,15 @@ import (
 //     session.
 //   - outgoing holds the sealed objects that a delivery built and did not put yet, and outgoing_row the rows of
 //     each of them.
-//   - ingested holds the bucket key of each object that a fetch inserted, and ingested_body the hash of each body
-//     that the object held.
+//   - ingested holds the bucket key of each object that a fetch inserted or that the machine wrote itself, with the
+//     count of its plain bytes, and ingested_body the hash of each body that the object held.
 //
 // The index version_body finds the kinds of a body, for its summaries.
 const syncSchema = `
 CREATE TABLE IF NOT EXISTS undelivered (tbl TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (tbl, key));
 CREATE TABLE IF NOT EXISTS outgoing (name TEXT PRIMARY KEY NOT NULL, bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS outgoing_row (name TEXT NOT NULL, tbl TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (name, tbl, key));
-CREATE TABLE IF NOT EXISTS ingested (name TEXT PRIMARY KEY NOT NULL);
+CREATE TABLE IF NOT EXISTS ingested (name TEXT PRIMARY KEY NOT NULL, plain INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS ingested_body (name TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (name, hash));
 CREATE INDEX IF NOT EXISTS ingested_body_hash ON ingested_body (hash);
 CREATE INDEX IF NOT EXISTS version_body ON version (body, kind);
@@ -116,29 +116,34 @@ func markRow(db execer, tbl, key string) error {
 	return nil
 }
 
-// IngestObject is one object of a fetch: its key in the bucket, and its decoded rows.
+// IngestObject is one object of a fetch: its key in the bucket, its decoded rows, and the count of its plain bytes.
 type IngestObject struct {
-	Name string
-	Rows RowSet
+	Name  string
+	Rows  RowSet
+	Plain int64
 }
 
 // IngestPass inserts the rows of objects, the rows of other machines, in one transaction. First it inserts every
 // purge, keeps the smaller time of a purge, and removes each body that a new purge names. A new purge also marks
 // the rows of every outgoing object as undelivered again, and empties the outgoing tables. Then it inserts the
 // other rows, and refuses each body whose hash is purged. A version that the store holds keeps the row of the
-// merge rule. It records each object as ingested, with the hashes of its bodies, unless the object held a purged
-// body. It marks no row as undelivered.
-func (s *Store) IngestPass(objects []IngestObject) error {
-	if err := s.ingestPass(objects); err != nil {
-		return fmt.Errorf("ingest %d objects: %w", len(objects), err)
+// merge rule. It records each object as ingested, with the count of its plain bytes and the hashes of its bodies,
+// unless the object held a purged body. It marks no row as undelivered.
+//
+// It returns dirty, the names of the objects of the pass that held a purged body, and again, the names of the
+// recorded objects that held the body of a new purge, which it no longer records as ingested.
+func (s *Store) IngestPass(objects []IngestObject) (dirty, again []string, err error) {
+	dirty, again, err = s.ingestPass(objects)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ingest %d objects: %w", len(objects), err)
 	}
-	return nil
+	return dirty, again, nil
 }
 
-func (s *Store) ingestPass(objects []IngestObject) error {
+func (s *Store) ingestPass(objects []IngestObject) (dirty, again []string, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("begin: %w", err)
+		return nil, nil, fmt.Errorf("begin: %w", err)
 	}
 	defer tx.Rollback()
 	var purged []string // the hashes of the new purges
@@ -146,7 +151,7 @@ func (s *Store) ingestPass(objects []IngestObject) error {
 		for _, p := range o.Rows.Purges {
 			added, err := insertPurge(tx, p)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			if added {
 				purged = append(purged, p.Hash)
@@ -155,35 +160,40 @@ func (s *Store) ingestPass(objects []IngestObject) error {
 	}
 	if len(purged) > 0 {
 		if err := requeueOutgoing(tx); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	for _, hash := range purged {
-		if err := removePurgedBody(tx, hash); err != nil {
-			return err
+		names, err := removePurgedBody(tx, hash)
+		if err != nil {
+			return nil, nil, err
 		}
+		again = append(again, names...)
 	}
 	touched := map[string]bool{} // the bodies whose summaries a new body or a new version may complete
 	for _, o := range objects {
 		clean, err := ingestRows(tx, o.Rows, touched)
 		if err != nil {
-			return fmt.Errorf("the object %s: %w", o.Name, err)
+			return nil, nil, fmt.Errorf("the object %s: %w", o.Name, err)
 		}
-		if clean {
-			if err := recordIngested(tx, o); err != nil {
-				return err
-			}
+		if !clean {
+			dirty = append(dirty, o.Name)
+			continue
+		}
+		if err := recordIngested(tx, o); err != nil {
+			return nil, nil, err
 		}
 	}
 	for _, hash := range slices.Sorted(maps.Keys(touched)) {
 		if err := addSummaries(tx, hash); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit: %w", err)
+		return nil, nil, fmt.Errorf("commit: %w", err)
 	}
-	return nil
+	slices.Sort(again)
+	return dirty, slices.Compact(again), nil
 }
 
 // insertPurge inserts the purge p, or lowers the time of a stored purge of its hash. It reports whether the purge
@@ -207,29 +217,29 @@ func insertPurge(tx *sql.Tx, p Purge) (bool, error) {
 }
 
 // removePurgedBody removes the body hash, its summaries and its mark. It removes from the ingested objects each
-// object that held the body, so a later pass gets it again.
-func removePurgedBody(tx *sql.Tx, hash string) error {
+// object that held the body, so a later pass gets it again, and returns their names.
+func removePurgedBody(tx *sql.Tx, hash string) ([]string, error) {
 	for _, q := range []string{
 		`DELETE FROM content WHERE hash = ?`,
 		`DELETE FROM summary WHERE hash = ?`,
 		`DELETE FROM undelivered WHERE tbl = 'content' AND key = ?`,
 	} {
 		if _, err := tx.Exec(q, hash); err != nil {
-			return fmt.Errorf("remove the purged body %s: %w", hash, err)
+			return nil, fmt.Errorf("remove the purged body %s: %w", hash, err)
 		}
 	}
 	names, err := queryTexts(tx, `SELECT DISTINCT name FROM ingested_body WHERE hash = ?`, hash)
 	if err != nil {
-		return fmt.Errorf("find the objects of the purged body %s: %w", hash, err)
+		return nil, fmt.Errorf("find the objects of the purged body %s: %w", hash, err)
 	}
 	for _, name := range names {
 		for _, q := range []string{`DELETE FROM ingested WHERE name = ?`, `DELETE FROM ingested_body WHERE name = ?`} {
 			if _, err := tx.Exec(q, name); err != nil {
-				return fmt.Errorf("forget the object %s of the purged body %s: %w", name, hash, err)
+				return nil, fmt.Errorf("forget the object %s of the purged body %s: %w", name, hash, err)
 			}
 		}
 	}
-	return nil
+	return names, nil
 }
 
 // ingestRows inserts the bodies, the sessions and the versions of rows. It adds to touched the hash of each new
@@ -300,15 +310,70 @@ func mergeVersion(tx *sql.Tx, v Version) (bool, error) {
 	return false, nil
 }
 
-// recordIngested records the object o as ingested, with the hash of each of its bodies.
+// recordIngested records the object o as ingested, with the count of its plain bytes and the hash of each of its
+// bodies.
 func recordIngested(tx *sql.Tx, o IngestObject) error {
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO ingested (name) VALUES (?)`, o.Name); err != nil {
-		return fmt.Errorf("record the object %s: %w", o.Name, err)
+	hashes := make([]string, len(o.Rows.Bodies))
+	for i, b := range o.Rows.Bodies {
+		hashes[i] = BodyHash(b)
 	}
-	for _, b := range o.Rows.Bodies {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO ingested_body (name, hash) VALUES (?, ?)`, o.Name, BodyHash(b)); err != nil {
-			return fmt.Errorf("record the bodies of the object %s: %w", o.Name, err)
+	return recordObject(tx, o.Name, o.Plain, hashes)
+}
+
+// recordObject records the object name as ingested, with plain, the count of its plain bytes, and the hashes of
+// its bodies.
+func recordObject(tx *sql.Tx, name string, plain int64, hashes []string) error {
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO ingested (name, plain) VALUES (?, ?)`, name, plain); err != nil {
+		return fmt.Errorf("record the object %s: %w", name, err)
+	}
+	for _, hash := range hashes {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO ingested_body (name, hash) VALUES (?, ?)`, name, hash); err != nil {
+			return fmt.Errorf("record the bodies of the object %s: %w", name, err)
 		}
+	}
+	return nil
+}
+
+// Bundle is an object that the machine wrote itself from rows that its store holds: its key in the bucket, the
+// count of its plain bytes, and the hashes of its bodies. It holds no row.
+type Bundle struct {
+	Key    string
+	Plain  int64
+	Bodies []string
+}
+
+// RecordIngested records bundles as ingested, in one transaction, with the count of the plain bytes and the hashes
+// of the bodies of each. It inserts no row, since the store holds the rows of a bundle already. It refuses a
+// bundle that names a purged body, with ErrRefused, and then records none.
+func (s *Store) RecordIngested(bundles []Bundle) error {
+	if err := s.recordIngestedBundles(bundles); err != nil {
+		return fmt.Errorf("record %d bundles: %w", len(bundles), err)
+	}
+	return nil
+}
+
+func (s *Store) recordIngestedBundles(bundles []Bundle) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback()
+	for _, b := range bundles {
+		for _, hash := range b.Bodies {
+			purged, err := isPurged(tx, hash)
+			if err != nil {
+				return err
+			}
+			if purged {
+				return fmt.Errorf("the bundle %s holds the purged body %s: %w", b.Key, hash, ErrRefused)
+			}
+		}
+		if err := recordObject(tx, b.Key, b.Plain, b.Bodies); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
 	}
 	return nil
 }
@@ -353,23 +418,38 @@ func queryTexts(q querier, query string, args ...any) ([]string, error) {
 	return out, rows.Err()
 }
 
-// Ingested reports which of names the store records as ingested.
-func (s *Store) Ingested(names []string) (map[string]bool, error) {
-	out := make(map[string]bool, len(names))
+// Ingested returns the count of plain bytes of each of names that the store records as ingested. A name that it
+// does not record has no entry.
+func (s *Store) Ingested(names []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(names))
 	for chunk := range slices.Chunk(names, 500) {
 		args := make([]any, len(chunk))
 		for i, n := range chunk {
 			args[i] = n
 		}
-		found, err := queryTexts(s.db, `SELECT name FROM ingested WHERE name IN (?`+strings.Repeat(", ?", len(chunk)-1)+`)`, args...)
-		if err != nil {
+		if err := s.readIngested(out, `SELECT name, plain FROM ingested WHERE name IN (?`+strings.Repeat(", ?", len(chunk)-1)+`)`, args); err != nil {
 			return nil, fmt.Errorf("read the ingested objects: %w", err)
-		}
-		for _, n := range found {
-			out[n] = true
 		}
 	}
 	return out, nil
+}
+
+// readIngested adds the name and the plain size of each row that query selects to out.
+func (s *Store) readIngested(out map[string]int64, query string, args []any) error {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var name string
+		var plain int64
+		if err := rows.Scan(&name, &plain); err != nil {
+			rows.Close()
+			return err
+		}
+		out[name] = plain
+	}
+	return closeRows(rows)
 }
 
 // The limits of the plain bytes of a row object.
@@ -438,12 +518,11 @@ func (s *Store) takeOutgoing(seal func(plain []byte) ([]byte, string, error)) (i
 	return len(objects), nil
 }
 
-// deliverable returns the undelivered rows. It is the one function that chooses the rows of a delivery: it leaves
-// out the body of every purged hash, and a mark whose row is gone.
+// deliverable returns the undelivered rows, as exportable chooses them. It leaves out a mark whose row is gone.
 func deliverable(tx *sql.Tx) (RowSet, error) {
 	var rs RowSet
 	rows, err := tx.Query(`SELECT content.bytes FROM undelivered JOIN content ON content.hash = undelivered.key
-		WHERE undelivered.tbl = 'content' AND content.hash NOT IN (SELECT hash FROM purged)`)
+		WHERE undelivered.tbl = 'content'`)
 	if err != nil {
 		return RowSet{}, fmt.Errorf("read the undelivered bodies: %w", err)
 	}
@@ -501,6 +580,33 @@ func deliverable(tx *sql.Tx) (RowSet, error) {
 	if err != nil {
 		return RowSet{}, fmt.Errorf("read the undelivered versions: %w", err)
 	}
+	return exportable(tx, rs)
+}
+
+// Exportable returns the rows of rs that a row object may carry, as exportable chooses them.
+func (s *Store) Exportable(rs RowSet) (RowSet, error) {
+	out, err := exportable(s.db, rs)
+	if err != nil {
+		return RowSet{}, fmt.Errorf("choose the exportable rows: %w", err)
+	}
+	return out, nil
+}
+
+// exportable is the one rule of every writer of a row object: a delivery and each writer of a bundle choose their
+// rows with it. It returns rs without the body of every purged hash. It keeps every other row, and every purge.
+// It does not change rs.
+func exportable(q querier, rs RowSet) (RowSet, error) {
+	bodies := make([][]byte, 0, len(rs.Bodies))
+	for _, b := range rs.Bodies {
+		purged, err := isPurged(q, BodyHash(b))
+		if err != nil {
+			return RowSet{}, err
+		}
+		if !purged {
+			bodies = append(bodies, b)
+		}
+	}
+	rs.Bodies = bodies
 	return rs, nil
 }
 
@@ -529,6 +635,30 @@ func cutObjects(recs []record) [][]record {
 	}
 	if len(cur) > 0 {
 		out = append(out, cur)
+	}
+	return out
+}
+
+// CutRows returns the rows of rs cut into the sets of rows of objects, as a delivery cuts them: in the order of
+// EncodeRows, an object ends before the record that would pass maxObjectRows plain bytes. A row that rs holds
+// twice is in one set, as EncodeRows writes it once. It returns no set for no row.
+func CutRows(rs RowSet) []RowSet {
+	var out []RowSet
+	for _, recs := range cutObjects(records(rs)) {
+		var part RowSet
+		for _, r := range recs {
+			switch row := r.row.(type) {
+			case []byte:
+				part.Bodies = append(part.Bodies, row)
+			case Purge:
+				part.Purges = append(part.Purges, row)
+			case Provenance:
+				part.Sessions = append(part.Sessions, row)
+			case Version:
+				part.Versions = append(part.Versions, row)
+			}
+		}
+		out = append(out, part)
 	}
 	return out
 }

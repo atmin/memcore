@@ -46,11 +46,13 @@ type RowSet struct {
 	Versions []Version // the receiver computes each id
 }
 
-// record is the encoded record of one row, with its table and the key of its row.
+// record is the encoded record of one row, with its table, the key of its row, and the row: a []byte of a body,
+// a Purge, a Provenance or a Version.
 type record struct {
 	table int
 	key   string
 	data  []byte
+	row   any
 }
 
 // EncodeRows returns the plain bytes of a row object that holds rs. The records are sorted by table, and inside
@@ -76,7 +78,7 @@ func records(rs RowSet) []record {
 
 	bodies := make([]record, 0, len(rs.Bodies))
 	for _, b := range rs.Bodies {
-		bodies = append(bodies, record{tableContent, BodyHash(b), contentRecord(b)})
+		bodies = append(bodies, record{tableContent, BodyHash(b), contentRecord(b), b})
 	}
 	slices.SortStableFunc(bodies, func(a, b record) int { return strings.Compare(a.key, b.key) })
 	out = append(out, slices.CompactFunc(bodies, func(a, b record) bool { return a.key == b.key })...)
@@ -85,7 +87,7 @@ func records(rs RowSet) []record {
 	slices.SortFunc(purges, func(a, b Purge) int { return cmp.Or(strings.Compare(a.Hash, b.Hash), cmp.Compare(a.Time, b.Time)) })
 	purges = slices.CompactFunc(purges, func(a, b Purge) bool { return a.Hash == b.Hash })
 	for _, p := range purges {
-		out = append(out, record{tablePurged, p.Hash, appendRecord(nil, "purged", purgeFields(p))})
+		out = append(out, record{tablePurged, p.Hash, appendRecord(nil, "purged", purgeFields(p)), p})
 	}
 
 	sessions := slices.Clone(rs.Sessions)
@@ -93,7 +95,7 @@ func records(rs RowSet) []record {
 		return cmp.Or(strings.Compare(a.Doc, b.Doc), strings.Compare(a.Session, b.Session))
 	})
 	for _, p := range slices.Compact(sessions) {
-		out = append(out, record{tableProvenance, sessionKey(p.Doc, p.Session), appendRecord(nil, "provenance", sessionFields(p.Doc, p.Session))})
+		out = append(out, record{tableProvenance, sessionKey(p.Doc, p.Session), appendRecord(nil, "provenance", sessionFields(p.Doc, p.Session)), p})
 	}
 
 	versions := slices.Clone(rs.Versions)
@@ -103,7 +105,7 @@ func records(rs RowSet) []record {
 	slices.SortFunc(versions, func(a, b Version) int { return cmp.Or(strings.Compare(a.ID, b.ID), compareMerge(a, b)) })
 	versions = slices.CompactFunc(versions, func(a, b Version) bool { return a.ID == b.ID })
 	for _, v := range versions {
-		out = append(out, record{tableVersion, v.ID, appendRecord(nil, "version", versionFields(v))})
+		out = append(out, record{tableVersion, v.ID, appendRecord(nil, "version", versionFields(v)), v})
 	}
 	return out
 }

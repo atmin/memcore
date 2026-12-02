@@ -106,7 +106,7 @@ func TestOpenCreatesTheSchema(t *testing.T) {
 		"undelivered":   {"tbl", "key"},
 		"outgoing":      {"name", "bytes"},
 		"outgoing_row":  {"name", "tbl", "key"},
-		"ingested":      {"name"},
+		"ingested":      {"name", "plain"},
 		"ingested_body": {"name", "hash"},
 	}
 	for table, columns := range want {
