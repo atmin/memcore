@@ -26,6 +26,7 @@ func storeCommands() []Command {
 		{Name: "forget", Args: "<path or name> --reason <text>", Does: "Forgets a document, or the folder of a skill, with the reason.", Run: runSQLForget},
 		{Name: "move", Args: "<path or name> <new name or path> --reason <text>", Does: "Renames a memory, a note or a plan, or moves it to a topic folder or another level, and rewrites every link to it in the same write.", Run: runSQLMove},
 		{Name: "draft", Args: "<kind> [<name>]", Does: "Starts a plan, a note, a script, a helper, a skill, a topic folder, a conventions file or a glossary from its template, and stores it.", Run: runSQLDraft},
+		{Name: "verify", Args: "<path>", Does: "Checks a document, or every document under a path of the store, for dead references and forbidden words.", Run: runSQLVerify},
 		{Name: "import", Args: "<dir>", Does: "Reads a tree of Markdown files into the store, and prints a report.", Run: runSQLImport},
 		{Name: "export", Args: "<dir>", Does: "Writes the documents of the store as a tree into an empty folder.", More: "It refuses a store with a conflict.", Run: runSQLExport},
 	}
