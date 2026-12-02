@@ -34,6 +34,12 @@ type parityCase struct {
 	args  []string
 	setup func(t *testing.T, home, repo string) // changes the memory repo, and commits, before the import
 	want  string                                // a text that the print or the error holds
+	// before runs on each store after the import, before the command, with the switch of that store.
+	before func(t *testing.T, home string)
+	// stdinOf names a file of the git repo, after before ran: its text, with the replacements of replace, is
+	// the standard input in place of stdin.
+	stdinOf string
+	replace []string
 }
 
 // parityRun is the result of a parity case.
@@ -61,9 +67,19 @@ func parity(t *testing.T, base string, c parityCase) parityRun {
 	importT(t, repo)
 
 	t.Setenv("MEMCORE_STORE", "")
-	gitOut, gitErr := run(t, dir, c.stdin, c.args...)
+	if c.before != nil {
+		c.before(t, home)
+	}
+	stdin := c.stdin
+	if c.stdinOf != "" {
+		stdin = strings.NewReplacer(c.replace...).Replace(readT(t, filepath.Join(repo, filepath.FromSlash(c.stdinOf))))
+	}
+	gitOut, gitErr := run(t, dir, stdin, c.args...)
 	t.Setenv("MEMCORE_STORE", "sqlite")
-	sqlOut, sqlErr := run(t, dir, c.stdin, c.args...)
+	if c.before != nil {
+		c.before(t, home)
+	}
+	sqlOut, sqlErr := run(t, dir, stdin, c.args...)
 
 	if sqlOut != gitOut {
 		t.Errorf("%s: the SQLite store prints\n%s\nwant the print of the git store\n%s", c.name, sqlOut, gitOut)

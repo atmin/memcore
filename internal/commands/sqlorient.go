@@ -22,6 +22,7 @@ func storeCommands() []Command {
 		{Name: "show", Args: "<path>[@<version>] | doc:<id>[@<version>]", Does: "Prints a document, an index, or an old version of a document from the store.", More: "It prints each head of a document in conflict.", Run: runSQLShow},
 		{Name: "history", Args: "<path> [<version>] | doc:<id> [<version>]", Does: "Lists the versions of a document, the newest first, with what each changed.", More: "With a version, it prints the changed lines of that version.", Run: runSQLHistory},
 		{Name: "remember", Args: "[--new] [--at <dir>] [--topic <topic>]", Does: "Places, checks and stores a memory that it reads from standard input.", More: "It lists near-duplicates and writes nothing, unless --new.", Run: runSQLRemember},
+		{Name: "revise", Args: "<path or name> --reason <text>", Does: "Replaces a document with the one on standard input, checks it, and stores it with the reason.", Run: runSQLRevise},
 		{Name: "import", Args: "<dir>", Does: "Reads a tree of Markdown files into the store, and prints a report.", Run: runSQLImport},
 		{Name: "export", Args: "<dir>", Does: "Writes the documents of the store as a tree into an empty folder.", More: "It refuses a store with a conflict.", Run: runSQLExport},
 	}

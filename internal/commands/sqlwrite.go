@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -18,6 +19,7 @@ import (
 // level above a live head. The checks of the git store run on it, unchanged.
 type workTree struct {
 	dir    string                        // the folder, from os.MkdirTemp
+	named  string                        // the document of the command, or ""
 	levels []string                      // the root, and each level on the path of a live head to the root
 	docs   map[string][]sqlstore.Version // every head of each document, as the command read them
 	files  map[string]sqlstore.Version   // the head whose file the tree holds, by its path
@@ -33,7 +35,7 @@ func openWorkTree(s *sqlstore.Store, doc string) (*workTree, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &workTree{levels: []string{""}, docs: map[string][]sqlstore.Version{}, files: map[string]sqlstore.Version{}, live: map[string][]string{}}
+	w := &workTree{named: doc, levels: []string{""}, docs: map[string][]sqlstore.Version{}, files: map[string]sqlstore.Version{}, live: map[string][]string{}}
 	chosen := map[string]sqlstore.Version{} // the live head of each document that the tree holds
 	for _, h := range heads {
 		w.docs[h.Doc] = append(w.docs[h.Doc], h)
@@ -76,8 +78,13 @@ func openWorkTree(s *sqlstore.Store, doc string) (*workTree, error) {
 		w.close()
 		return nil, err
 	}
+	workTreeOpened()
 	return w, nil
 }
+
+// workTreeOpened runs after openWorkTree wrote a tree. A test replaces it to run a second command while the
+// first one holds its tree.
+var workTreeOpened = func() {}
 
 // write writes the files of the tree, and the indexes of the levels.
 func (w *workTree) write(s *sqlstore.Store) error {
@@ -130,7 +137,7 @@ func (w *workTree) read(p string) ([]byte, error) {
 }
 
 // docAt returns the document at the path p: the document whose file the tree holds there, or else the one
-// document with a live head there.
+// document with a live head there, or else the named document of the tree when all its heads are forgets at p.
 func (w *workTree) docAt(p string) (string, bool) {
 	if h, ok := w.files[p]; ok {
 		return h.Doc, true
@@ -138,7 +145,38 @@ func (w *workTree) docAt(p string) (string, bool) {
 	if len(w.live[p]) == 1 {
 		return w.live[p][0], true
 	}
+	if len(w.live[p]) == 0 && w.named != "" && w.forgotten(w.named) {
+		if at, err := w.forgottenPath(w.named); err == nil && at == p {
+			return w.named, true
+		}
+	}
 	return "", false
+}
+
+// forgotten reports whether every head of the document doc is a forget.
+func (w *workTree) forgotten(doc string) bool {
+	hs := w.docs[doc]
+	return len(hs) > 0 && !slices.ContainsFunc(hs, func(h sqlstore.Version) bool { return !h.Forgotten })
+}
+
+// forgottenPath returns the one path of the heads of the document doc, whose heads are all forgets. It refuses
+// heads at different paths.
+func (w *workTree) forgottenPath(doc string) (string, error) {
+	var paths []string
+	for _, h := range w.docs[doc] {
+		p, err := sqlstore.PathOf(h.Level, h.Kind, h.Name)
+		if err != nil {
+			return "", fmt.Errorf("place the version %s in a tree: %w", h.ID, err)
+		}
+		if !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) != 1 {
+		slices.Sort(paths)
+		return "", inputErrf("the forgotten heads of the document %s lie at %s, so no command ends their conflict", doc, strings.Join(paths, " and "))
+	}
+	return paths[0], nil
 }
 
 // inConflict reports whether the document doc has two or more heads, or shares the path of one of its live heads
@@ -349,4 +387,68 @@ func refuseConflicts(s *sqlstore.Store, command string, ends func(sqlstore.Confl
 		return nil
 	}
 	return conflictsError(cs, command)
+}
+
+// docIDArg returns the document that an argument doc:<id> names, or "" for any other argument. A write command
+// takes a document, and no version.
+func docIDArg(s *sqlstore.Store, arg, command string) (string, error) {
+	if !strings.HasPrefix(arg, docPrefix) {
+		return "", nil
+	}
+	a, err := parseDocArg(arg)
+	if err != nil {
+		return "", err
+	}
+	if a.version != "" || a.refErr != nil {
+		return "", inputErrf("%s names a version, so %s wrote nothing: %s takes a document, as doc:<id>", arg, command, command)
+	}
+	return docByID(s, a.doc)
+}
+
+// livePath returns the one path of the live heads of the document doc. It refuses a forgotten document, and a
+// document whose live heads lie at different paths: a move of that document ends that conflict first.
+func (w *workTree) livePath(doc, command string) (string, error) {
+	var paths []string
+	for _, h := range w.docs[doc] {
+		if h.Forgotten {
+			continue
+		}
+		p, err := sqlstore.PathOf(h.Level, h.Kind, h.Name)
+		if err != nil {
+			return "", fmt.Errorf("place the version %s in a tree: %w", h.ID, err)
+		}
+		if !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	slices.Sort(paths)
+	switch len(paths) {
+	case 0:
+		return "", inputErrf("the document %s is forgotten, so %s wrote nothing", doc, command)
+	case 1:
+		return paths[0], nil
+	}
+	return "", inputErrf("the heads of the document %s lie at %s, so %s wrote nothing: memcore move doc:%s <path> ends that conflict first",
+		doc, strings.Join(paths, " and "), command, doc)
+}
+
+// pathDoc returns the one document with a live head at the path p. It refuses a path in conflict of paths, and
+// names each document there as doc:<id>.
+func (w *workTree) pathDoc(p, command string) (string, error) {
+	docs := w.live[p]
+	switch len(docs) {
+	case 0:
+		if _, _, _, err := sqlstore.ParsePath(p); errors.Is(err, sqlstore.ErrLevelIndex) {
+			return "", inputErrf("%s is the index of a level, which is no document", p)
+		}
+		return "", noDocument(p)
+	case 1:
+		return docs[0], nil
+	}
+	return "", inputErrf("%d documents hold %s, so %s wrote nothing: name one as doc:<id>, of %s", len(docs), p, command, strings.Join(docs, ", "))
+}
+
+// endsHeadsOf returns the test of refuseConflicts for a command that ends the conflict of heads of doc.
+func endsHeadsOf(doc string) func(sqlstore.Conflict) bool {
+	return func(c sqlstore.Conflict) bool { return c.Type == sqlstore.ConflictOfHeads && c.Doc == doc }
 }
