@@ -29,6 +29,9 @@ func TestMain(m *testing.M) {
 	os.Unsetenv("CLAUDE_CODE_SESSION_ID")
 	os.Unsetenv("CODEX_THREAD_ID")
 	os.Unsetenv("MEMCORE_REPO")
+	// Each test starts on the git store, and no test reads or writes the SQLite store of the machine.
+	os.Unsetenv("MEMCORE_STORE")
+	os.Unsetenv("MEMCORE_HOME")
 	// No test reads or writes the Claude Code folder of the machine.
 	os.Unsetenv("CLAUDE_CONFIG_DIR")
 	// Nor the folder of Codex.
@@ -51,6 +54,16 @@ func TestMain(m *testing.M) {
 		os.RemoveAll(fixture.dir)
 	}
 	os.Exit(code)
+}
+
+// TestStoreVariablesUnset checks that no test sees the store variables of the caller. Run it with
+// MEMCORE_STORE=sqlite and MEMCORE_HOME set, as a shell of a sqlite user sets them.
+func TestStoreVariablesUnset(t *testing.T) {
+	for _, k := range []string{"MEMCORE_STORE", "MEMCORE_HOME"} {
+		if v, ok := os.LookupEnv(k); ok {
+			t.Errorf("%s = %q, want it unset", k, v)
+		}
+	}
 }
 
 // run runs one command in dir and returns what it printed, standard output and standard error together.
