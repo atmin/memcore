@@ -71,7 +71,7 @@ func gitStoreTree(t *testing.T) (home, repo string) {
 	cmd(app, "", "draft", "topic", "notes/incidents", "--description", "Read when you look into an incident.")
 	cmd(app, "", "draft", "note", "outage", "--description", "Read when the service is down.", "--topic", "incidents")
 	cmd(dev, "", "draft", "note", "slow-search", "--description", "Read when search is slow.")
-	cmd(dev, "", "draft", "script", "stack", "--description", "Run when you start the stack.")
+	cmd(dev, "", "draft", "script", "start-stack", "--description", "Run when you start the stack.")
 	cmd(dev, "", "draft", "helper", "lib.sh")
 	cmd(app, "", "draft", "skill", "deploy", "--description", "Use when you deploy.")
 	cmd(app, "", "draft", "conventions")

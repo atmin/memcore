@@ -27,7 +27,7 @@ func TestDraftEqualsTheGitStore(t *testing.T) {
 		draftCase("a helper", "dev", "Drafted dev/bin/util.sh.", "helper", "util.sh"),
 		draftCase("a helper with --exec", "dev", "Drafted dev/bin/tool.sh.", "helper", "tool.sh", "--exec"),
 		draftCase("a script", "dev/app", "Drafted dev/app/bin/deploy-all.", "script", "deploy-all", "--description", "Run when you deploy everything."),
-		draftCase("a taken script name", "dev/app", "the script name stack is taken by dev/bin/stack", "script", "stack", "--description", "Run when you start."),
+		draftCase("a taken script name", "dev/app", "the script name start-stack is taken by dev/bin/start-stack", "script", "start-stack", "--description", "Run when you start."),
 		draftCase("conventions", "dev", "Drafted dev/conventions.md.", "conventions"),
 		draftCase("a glossary", "dev/app", "Drafted dev/app/glossary.md.", "glossary"),
 		draftCase("a path that exists", "dev/app", "dev/app/plans/checkout.md exists: memcore revise changes it", "plan", "checkout", "--description", "Read when you check out."),

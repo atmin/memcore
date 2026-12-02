@@ -40,7 +40,7 @@ func TestReviseEqualsTheGitStore(t *testing.T) {
 		reviseCase("a plan", "dev/app/plans/checkout.md", plan, "Revised dev/app/plans/checkout.md."),
 		reviseCase("a skill file", "dev/app/skills/deploy/SKILL.md",
 			"---\nname: deploy\ndescription: Use when you deploy.\n---\n\n# Deploy\n\nRun the stack first.\n", "Revised dev/app/skills/deploy/SKILL.md."),
-		reviseCase("a script that keeps its mode", "dev/bin/stack", "#!/bin/sh\necho start\n", "Revised dev/bin/stack."),
+		reviseCase("a script that keeps its mode", "dev/bin/start-stack", "#!/bin/sh\necho start\n", "Revised dev/bin/start-stack."),
 		reviseCase("a helper", "dev/bin/lib.sh", "# a helper\nhelp() { :; }\n", "Revised dev/bin/lib.sh."),
 		reviseCase("conventions", "dev/app/conventions.md", "# Conventions\n\nTest first.\n", "Revised dev/app/conventions.md."),
 		reviseCase("a new name in the frontmatter", "dev/app/memories/tests-before-code.md",

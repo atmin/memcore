@@ -39,7 +39,7 @@ func TestForgetEqualsTheGitStore(t *testing.T) {
 		forgetCase("a note by path", "dev/notes/slow-search.md", "Forgot dev/notes/slow-search.md."),
 		forgetCase("a skill by its folder", "dev/app/skills/deploy", "Forgot dev/app/skills/deploy."),
 		forgetCase("a skill by its SKILL.md", "dev/app/skills/deploy/SKILL.md", "Forgot dev/app/skills/deploy."),
-		forgetCase("a script", "dev/bin/stack", "Forgot dev/bin/stack."),
+		forgetCase("a script", "dev/bin/start-stack", "Forgot dev/bin/start-stack."),
 		forgetCase("a full topic index", "dev/app/memories/payments/README.md", "holds documents, so forget removed nothing"),
 		forgetCase("a folder", "dev/app/memories/payments", "is a folder"),
 		forgetCase("the last document of a topic", "dev/app/notes/incidents/outage.md", "Forgot dev/app/notes/incidents/outage.md."),
