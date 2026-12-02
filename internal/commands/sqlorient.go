@@ -24,6 +24,7 @@ func storeCommands() []Command {
 		{Name: "remember", Args: "[--new] [--at <dir>] [--topic <topic>]", Does: "Places, checks and stores a memory that it reads from standard input.", More: "It lists near-duplicates and writes nothing, unless --new.", Run: runSQLRemember},
 		{Name: "revise", Args: "<path or name> --reason <text>", Does: "Replaces a document with the one on standard input, checks it, and stores it with the reason.", Run: runSQLRevise},
 		{Name: "forget", Args: "<path or name> --reason <text>", Does: "Forgets a document, or the folder of a skill, with the reason.", Run: runSQLForget},
+		{Name: "move", Args: "<path or name> <new name or path> --reason <text>", Does: "Renames a memory, a note or a plan, or moves it to a topic folder or another level, and rewrites every link to it in the same write.", Run: runSQLMove},
 		{Name: "import", Args: "<dir>", Does: "Reads a tree of Markdown files into the store, and prints a report.", Run: runSQLImport},
 		{Name: "export", Args: "<dir>", Does: "Writes the documents of the store as a tree into an empty folder.", More: "It refuses a store with a conflict.", Run: runSQLExport},
 	}

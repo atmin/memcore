@@ -145,10 +145,10 @@ func TestReviseEndsHeadsAtTwoPaths(t *testing.T) {
 	dir := sqlEnv(t)
 	s := openSQL(t, dir)
 	v := noteSQL(t, s, "n", noteText("n", "One."))
-	writeSQL(t, s, nextSQL(v, noteText("n", "A.")))
+	a := writeSQL(t, s, nextSQL(v, noteText("n", "A.")))
 	moved := nextSQL(v, noteText("n", "B."))
 	moved.Name = "m"
-	writeSQL(t, s, moved)
+	b := writeSQL(t, s, moved)
 	n := versionCount(t, dir)
 
 	for _, arg := range []string{"doc:" + v.Doc, "notes/n.md", "notes/m.md"} {
@@ -159,6 +159,19 @@ func TestReviseEndsHeadsAtTwoPaths(t *testing.T) {
 	}
 	if got := versionCount(t, dir); got != n {
 		t.Errorf("the store holds %d versions, want %d", got, n)
+	}
+
+	out, err := run(t, home, "", "move", "doc:"+v.Doc, "k", "--reason", "One path.")
+
+	if err != nil {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	hs := headsOfDoc(t, s, v.Doc)
+	if len(hs) != 1 || hs[0].Name != "k" || !reflect.DeepEqual(slices.Sorted(slices.Values(hs[0].Parents)), parentIDs(a, b)) {
+		t.Errorf("the heads are %+v, want one head at notes/k.md after both", hs)
+	}
+	if out, err := run(t, home, noteText("k", "Both."), "revise", "doc:"+v.Doc, "--reason", "Merge."); err != nil {
+		t.Errorf("revise after the move: %v\n%s", err, out)
 	}
 }
 

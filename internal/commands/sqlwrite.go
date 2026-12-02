@@ -287,8 +287,21 @@ func applyStore(s *sqlstore.Store, w *workTree, c storeChange) ([]sqlstore.Versi
 		}
 		changes = append(changes, ch)
 	}
+	// A moved document leaves the paths of all its live heads.
+	vacated := append(slices.Clone(c.forgets), slices.Collect(maps.Keys(c.moves))...)
+	for from, to := range c.moves {
+		doc, ok := w.docAt(from)
+		if !ok {
+			continue
+		}
+		for _, h := range w.docs[doc] {
+			if p, err := sqlstore.PathOf(h.Level, h.Kind, h.Name); err == nil && !h.Forgotten && p != to && !slices.Contains(vacated, p) {
+				vacated = append(vacated, p)
+			}
+		}
+	}
 	var gone []string // the paths that hold no live document after the change
-	for _, p := range append(slices.Clone(c.forgets), slices.Collect(maps.Keys(c.moves))...) {
+	for _, p := range vacated {
 		if doc, ok := w.docAt(p); ok && len(w.removed([]string{p}, doc)) > 0 {
 			gone = append(gone, p)
 		}
