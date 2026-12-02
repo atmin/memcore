@@ -640,3 +640,52 @@ func TestSwitchOffKeepsTheGitWrites(t *testing.T) {
 		})
 	}
 }
+
+func TestWritesLeaveAGitRepoUntouched(t *testing.T) {
+	home, repo, _ := newMemory(t)
+	// A command of the git store writes the first line of the use log.
+	if out, err := run(t, home, "", "orient"); err != nil {
+		t.Fatalf("orient with the git store: %v\n%s", err, out)
+	}
+	useLog := filepath.Join(repo, ".git", "memcore", "log.jsonl")
+	if b, err := os.ReadFile(useLog); err != nil || len(b) == 0 {
+		t.Fatalf("the use log holds %q, %v; want a line", b, err)
+	}
+	before := treeBytes(t, repo)
+	sqlEnv(t)
+	importT(t, repo)
+	tmp := emptyTmp(t)
+	marker := markerGit(t)
+
+	note := "---\nname: latency\ndescription: \"Read when the app is slow.\"\n---\n\nSee [the keys](../memories/cache-keys.md).\n"
+	for _, c := range []struct {
+		stdin string
+		args  []string
+	}{
+		{"", []string{"draft", "note", "latency", "--description", "Read when the app is slow."}},
+		{memoryText("cache-keys", "Read when you name a cache key.", "A fact."), []string{"remember"}},
+		{note, []string{"revise", "notes/latency.md", "--reason", "A link."}},
+		{"", []string{"move", "cache-keys", "cache-names", "--reason", "A better name."}},
+		{"", []string{"verify", "."}},
+		{"", []string{"forget", "notes/latency.md", "--reason", "Done."}},
+		{"", []string{"forget", "memories/cache-names.md", "--reason", "Done."}},
+	} {
+		if out, err := run(t, home, c.stdin, c.args...); err != nil {
+			t.Fatalf("%s: %v\n%s", strings.Join(c.args, " "), err, out)
+		}
+	}
+
+	wantNoGit(t, marker, tmp)
+	if after := treeBytes(t, repo); !maps.Equal(after, before) {
+		for p := range maps.Keys(after) {
+			if after[p] != before[p] {
+				t.Errorf("the command changed %s of the git repo", p)
+			}
+		}
+		for p := range maps.Keys(before) {
+			if _, ok := after[p]; !ok {
+				t.Errorf("the command removed %s of the git repo", p)
+			}
+		}
+	}
+}

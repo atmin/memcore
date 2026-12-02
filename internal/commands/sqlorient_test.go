@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -87,22 +88,8 @@ func TestOrientListsTheCommandsOfTheStore(t *testing.T) {
 	if !strings.Contains(first, tilde(dir)) {
 		t.Errorf("the first line %q does not name the folder of the store %s", first, tilde(dir))
 	}
-	help, err := run(t, home, "", "help")
-	if err != nil {
-		t.Fatalf("help: %v\n%s", err, help)
-	}
-	for _, print := range []string{out, help} {
-		var listed []string
-		for _, line := range strings.Split(print, "\n") {
-			if rest, ok := strings.CutPrefix(line, "  memcore "); ok {
-				name, _, _ := strings.Cut(rest, " ")
-				listed = append(listed, name)
-			}
-		}
-		if strings.Join(listed, ",") != strings.Join(storeCommandNames, ",") {
-			t.Errorf("the print lists the commands %v, want %v:\n%s", listed, storeCommandNames, print)
-		}
-	}
+	header, _, _ := strings.Cut(out, "Follow the voice skill")
+	wantStoreCommands(t, header)
 	if strings.Contains(out, "[unreviewed]") {
 		t.Errorf("orient prints the label [unreviewed]:\n%s", out)
 	}
@@ -116,6 +103,73 @@ func TestOrientListsTheCommandsOfTheStore(t *testing.T) {
 		if err != nil || !strings.HasPrefix(h, "memcore "+name) {
 			t.Errorf("help %s prints %q, %v; want the help of the command", name, h, err)
 		}
+	}
+}
+
+// wantStoreCommands checks that print lists the eleven commands of the store, in order, and that no line names a
+// command of the git store alone, such as push or a command that only the person runs.
+func wantStoreCommands(t *testing.T, print string) {
+	t.Helper()
+	var listed []string
+	for _, line := range strings.Split(print, "\n") {
+		if rest, ok := strings.CutPrefix(line, "  memcore "); ok {
+			name, _, _ := strings.Cut(rest, " ")
+			listed = append(listed, name)
+		}
+	}
+	if len(storeCommandNames) != 11 || strings.Join(listed, ",") != strings.Join(storeCommandNames, ",") {
+		t.Errorf("the print lists the commands %v, want the eleven %v:\n%s", listed, storeCommandNames, print)
+	}
+	gitOnly := regexp.MustCompile(`\b(push|recover|drop|ui|init)\b`)
+	for _, line := range strings.Split(print, "\n") {
+		if gitOnly.MatchString(line) {
+			t.Errorf("a line names a command of the git store alone: %q", line)
+		}
+	}
+}
+
+func TestHelpListsTheCommandsOfTheStore(t *testing.T) {
+	home := newHome(t)
+	sqlEnv(t)
+
+	out, err := run(t, home, "", "help")
+
+	if err != nil {
+		t.Fatalf("help: %v\n%s", err, out)
+	}
+	wantStoreCommands(t, out)
+}
+
+func TestHelpOfAWriteCommandIsTheLongText(t *testing.T) {
+	home := newHome(t)
+	writes := []string{"remember", "revise", "forget", "move", "draft", "verify"}
+	long := map[string]string{}
+	for _, name := range writes {
+		out, err := run(t, home, "", "help", name)
+		if err != nil {
+			t.Fatalf("help %s with the git store: %v\n%s", name, err, out)
+		}
+		long[name] = out
+	}
+	sqlEnv(t)
+
+	for _, name := range writes {
+		for _, args := range [][]string{{"help", name}, {name, "--help"}, {name, "-h"}} {
+			if out, err := run(t, home, "", args...); err != nil || out != long[name] {
+				t.Errorf("%s prints %q, %v; want the long text %q", strings.Join(args, " "), out, err, long[name])
+			}
+		}
+		// An input that no command accepts: an argument too many, or too few.
+		args := []string{name, "x"}
+		if name == "draft" || name == "verify" {
+			args = []string{name}
+		}
+		if _, err := run(t, home, "", args...); err == nil || !strings.HasSuffix(err.Error(), "; memcore help "+name+" shows the input") {
+			t.Errorf("%s returns %v, want the pointer to the help", strings.Join(args, " "), err)
+		}
+	}
+	if _, err := os.Stat(os.Getenv("MEMCORE_HOME")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the help opened the store, or the check failed: %v", err)
 	}
 }
 

@@ -8,11 +8,16 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
+
+// writeCommands names the commands of the SQLite store that take the input of the git store: the five writes and
+// verify, in the order of storeCommands.
+var writeCommands = []string{"remember", "revise", "forget", "move", "draft", "verify"}
 
 // storeCommands returns the commands that work on the SQLite store, in the order that orient and help print
 // them. The switch MEMCORE_STORE=sqlite turns them on.
@@ -32,18 +37,24 @@ func storeCommands() []Command {
 	}
 }
 
-// runSQLHelp lists the commands of the SQLite store, or prints the help of one. For a command of the git store,
-// it prints the help of the git store.
+// runSQLHelp lists the commands of the SQLite store, or prints the help of one. A write command takes the input of
+// the git store, so it prints the long text of the git store. For a command of the git store alone, it prints the
+// help of the git store.
 func runSQLHelp(env Env, args []string) error {
 	if len(args) > 1 {
 		return usageErr("usage: memcore help [<command>]")
 	}
 	if len(args) == 1 {
 		for _, c := range storeCommands() {
-			if c.Name == args[0] {
-				_, err := fmt.Fprintf(env.Out, "memcore %s\n\n%s\n", strings.TrimSpace(c.Name+" "+c.Args), c.Text())
-				return err
+			if c.Name != args[0] {
+				continue
 			}
+			text := fmt.Sprintf("memcore %s\n\n%s\n", strings.TrimSpace(c.Name+" "+c.Args), c.Text())
+			if slices.Contains(writeCommands, c.Name) {
+				text = help(c)
+			}
+			_, err := io.WriteString(env.Out, text)
+			return err
 		}
 		return runHelp(env, args)
 	}
@@ -104,14 +115,7 @@ func sqlOrientation(s *sqlstore.Store, cwd string) (orientText, error) {
 	for _, c := range storeCommands() {
 		fmt.Fprintf(&w, "  memcore %-20s %s\n", strings.TrimSpace(c.Name+" "+c.Args), c.Does)
 	}
-	var yours []string
-	for _, c := range Table() {
-		if c.Yours && !c.Hidden && !c.Rare {
-			yours = append(yours, c.Name)
-		}
-	}
-	fmt.Fprintf(&w, "\nOnly the person runs %s, and a reflect pass.\n", series(yours))
-	fmt.Fprintln(&w, "Run push only when the person asks. An agent's push sends only memories, notes, plans and indexes.")
+	fmt.Fprintln(&w)
 	fmt.Fprintln(&w, "Before you first use a command, run memcore help <command>: it shows the input, with an example.")
 	fmt.Fprintln(&w)
 	fmt.Fprintln(&w, "When the person settles a choice that future sessions will need, check where it belongs. If the config or spec already records it, use that source. Otherwise, save one scoped memory with memcore remember.")
