@@ -44,6 +44,10 @@ func filterEnv(environ []string) []string {
 	return env
 }
 
+// fixtureLog receives the error of a failed build of the fixture. TestBuildFixtureFailure replaces it, so its
+// fake failure stays out of the output of the run.
+var fixtureLog io.Writer = os.Stderr
+
 // fixtureEnv is the environment that decides what init makes.
 func fixtureEnv() []string {
 	return filterEnv(os.Environ())
@@ -64,7 +68,7 @@ func buildFixture(build func(home, remote string) error) {
 	}
 	dir, err := makeFixture(build)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "build the fixture of newMemory: %v\n", err)
+		fmt.Fprintf(fixtureLog, "build the fixture of newMemory: %v\n", err)
 		os.Setenv("MEMCORE_TEST_FIXTURE", "off")
 		return
 	}
@@ -400,8 +404,10 @@ func TestFixtureCopiesApart(t *testing.T) {
 }
 
 func TestBuildFixtureFailure(t *testing.T) {
-	saved := fixture
-	t.Cleanup(func() { fixture = saved })
+	saved, savedLog := fixture, fixtureLog
+	var log bytes.Buffer
+	fixtureLog = &log
+	t.Cleanup(func() { fixture, fixtureLog = saved, savedLog })
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
 	t.Setenv("MEMCORE_TEST_FIXTURE", "")
@@ -416,6 +422,10 @@ func TestBuildFixtureFailure(t *testing.T) {
 	}
 	if got := os.Getenv("MEMCORE_TEST_FIXTURE"); got != "off" {
 		t.Errorf("MEMCORE_TEST_FIXTURE = %q, want off", got)
+	}
+	// The fake failure goes to fixtureLog, not to the output of the run, where it would read as a real one.
+	if got, want := log.String(), "build the fixture of newMemory: init failed\n"; got != want {
+		t.Errorf("the failed build logged %q, want %q", got, want)
 	}
 	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
 		t.Errorf("the temporary folder holds %v, %v after a failed build, want nothing", entries, err)
