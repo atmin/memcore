@@ -122,7 +122,7 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{dir: dir, db: db}
-	if _, err := db.Exec(schema + metaSchema); err != nil {
+	if _, err := db.Exec(schema + metaSchema + syncSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("create the schema of the store: %w", err)
 	}
@@ -280,19 +280,25 @@ func insertVersion(db execer, v Version) error {
 	return nil
 }
 
-// insertBody inserts a stored body under its hash, and its description under its hash and kind.
-func insertBody(db execer, body []byte, kind, description string) error {
+// insertBody inserts a stored body under its hash, and its description under its hash and kind. It reports
+// whether the body is new.
+func insertBody(db execer, body []byte, kind, description string) (bool, error) {
 	hash := BodyHash(body)
 	if body == nil {
 		body = []byte{} // the column is NOT NULL
 	}
-	if _, err := db.Exec(`INSERT OR IGNORE INTO content (hash, bytes) VALUES (?, ?)`, hash, body); err != nil {
-		return fmt.Errorf("insert the body %s: %w", hash, err)
+	res, err := db.Exec(`INSERT OR IGNORE INTO content (hash, bytes) VALUES (?, ?)`, hash, body)
+	if err != nil {
+		return false, fmt.Errorf("insert the body %s: %w", hash, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("insert the body %s: %w", hash, err)
 	}
 	if _, err := db.Exec(`INSERT OR IGNORE INTO summary (hash, kind, description) VALUES (?, ?, ?)`, hash, kind, description); err != nil {
-		return fmt.Errorf("insert the summary of %s: %w", hash, err)
+		return false, fmt.Errorf("insert the summary of %s: %w", hash, err)
 	}
-	return nil
+	return n > 0, nil
 }
 
 // nullable returns nil for an empty text, which the table stores as NULL.
@@ -343,7 +349,8 @@ func (s *Store) WriteAll(changes []Change) ([]Version, error) {
 	return out, nil
 }
 
-// write stores c inside the transaction tx, and adds its sessions. It is Write without the context of its error.
+// write stores c inside the transaction tx, and adds its sessions. It marks each row that it adds as undelivered.
+// It is Write without the context of its error.
 func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 	if err := check(c); err != nil {
 		return Version{}, err
@@ -358,6 +365,9 @@ func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 	var body []byte
 	if !c.Forgotten {
 		body = storedBody(c.Kind, c.Body)
+		if err := checkBody(body); err != nil {
+			return Version{}, err
+		}
 		v.Body = BodyHash(body)
 	}
 
@@ -384,7 +394,10 @@ func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 		return Version{}, err
 	}
 	if ok {
-		return stored, addSessions(tx, stored.Doc, c.Sessions)
+		return stored, addSessions(tx, stored.Doc, c.Sessions, true)
+	}
+	if err := checkVersionRecord(v); err != nil {
+		return Version{}, err
 	}
 	if len(v.Parents) == 0 {
 		exists, err := docExists(tx, v.Doc)
@@ -396,14 +409,23 @@ func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 		}
 	}
 	if !c.Forgotten {
-		if err := insertBody(tx, body, c.Kind, describe(c.Kind, body)); err != nil {
+		added, err := insertBody(tx, body, c.Kind, describe(c.Kind, body))
+		if err != nil {
 			return Version{}, err
+		}
+		if added {
+			if err := markRow(tx, "content", v.Body); err != nil {
+				return Version{}, err
+			}
 		}
 	}
 	if err := insertVersion(tx, v); err != nil {
 		return Version{}, err
 	}
-	return v, addSessions(tx, v.Doc, c.Sessions)
+	if err := markRow(tx, "version", v.ID); err != nil {
+		return Version{}, err
+	}
+	return v, addSessions(tx, v.Doc, c.Sessions, true)
 }
 
 // Rebuild makes the derived tables parent and head again from the table version, in one transaction. It

@@ -67,7 +67,7 @@ func fetched(t *testing.T, s *Store, versions []Version, bodies ...string) {
 	t.Helper()
 	insertAll(t, s, versions...)
 	for _, b := range bodies {
-		if err := insertBody(s.db, []byte(b), "memory", ""); err != nil {
+		if _, err := insertBody(s.db, []byte(b), "memory", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -104,6 +104,12 @@ func TestOpenCreatesTheSchema(t *testing.T) {
 		"meta":       {"key", "value"},
 		"parent":     {"child", "parent"},
 		"head":       {"version", "doc", "level", "kind", "name", "forgotten"},
+		// The local tables of the sync.
+		"undelivered":   {"tbl", "key"},
+		"outgoing":      {"name", "bytes"},
+		"outgoing_row":  {"name", "tbl", "key"},
+		"ingested":      {"name"},
+		"ingested_body": {"name", "hash"},
 	}
 	for table, columns := range want {
 		rows, err := db.Query("SELECT name FROM pragma_table_info(?) ORDER BY cid", table)

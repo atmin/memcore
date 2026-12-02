@@ -41,7 +41,7 @@ func benchStore(b *testing.B) (*Store, []Version) {
 		var v Version
 		for n := range benchVersions {
 			body := fmt.Appendf(nil, "---\ndescription: Read when you need fact %d.\ntype: project\n---\n\nVersion %d of fact %d.\n", d, n, d)
-			if err := insertBody(tx, body, "memory", describe("memory", body)); err != nil {
+			if _, err := insertBody(tx, body, "memory", describe("memory", body)); err != nil {
 				b.Fatal(err)
 			}
 			v = Version{Fields: Fields{Doc: doc, Parents: parents, Level: level, Kind: "memory", Name: fmt.Sprintf("fact-%d", d), Body: BodyHash(body)},

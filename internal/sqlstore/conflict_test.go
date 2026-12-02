@@ -372,7 +372,7 @@ func TestPurgedHashHidesBodyAndSummary(t *testing.T) {
 			v = Version{Fields: Fields{Doc: refDoc, Kind: "script", Name: "leak", Body: hash}, Machine: "m", Time: 1}
 			v.ID = VersionID(v.Fields)
 			fetched(t, s, []Version{v})
-			if err := insertBody(s.db, []byte(secret), "script", describe("script", []byte(secret))); err != nil {
+			if _, err := insertBody(s.db, []byte(secret), "script", describe("script", []byte(secret))); err != nil {
 				t.Fatal(err)
 			}
 		}
