@@ -21,6 +21,7 @@ func storeCommands() []Command {
 		{Name: "orient", Does: "Shows these commands, the voice and the indexes from the working directory up to the root.", Run: runSQLOrient},
 		{Name: "show", Args: "<path>[@<version>] | doc:<id>[@<version>]", Does: "Prints a document, an index, or an old version of a document from the store.", More: "It prints each head of a document in conflict.", Run: runSQLShow},
 		{Name: "history", Args: "<path> [<version>] | doc:<id> [<version>]", Does: "Lists the versions of a document, the newest first, with what each changed.", More: "With a version, it prints the changed lines of that version.", Run: runSQLHistory},
+		{Name: "remember", Args: "[--new] [--at <dir>] [--topic <topic>]", Does: "Places, checks and stores a memory that it reads from standard input.", More: "It lists near-duplicates and writes nothing, unless --new.", Run: runSQLRemember},
 		{Name: "import", Args: "<dir>", Does: "Reads a tree of Markdown files into the store, and prints a report.", Run: runSQLImport},
 		{Name: "export", Args: "<dir>", Does: "Writes the documents of the store as a tree into an empty folder.", More: "It refuses a store with a conflict.", Run: runSQLExport},
 	}
@@ -58,26 +59,38 @@ func runSQLOrient(env Env, args []string) error {
 	if len(args) != 0 {
 		return usageErr("usage: memcore orient, with " + storeSwitch + "=sqlite")
 	}
-	dir, err := storeDir()
-	if err != nil {
-		return err
-	}
-	s, err := sqlstore.Open(dir)
+	s, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	h, err := home()
+	o, err := sqlOrientation(s, env.Dir)
 	if err != nil {
 		return err
 	}
+	text, _, _ := o.full()
+	_, err = io.WriteString(env.Out, text)
+	return err
+}
+
+// sqlOrientation returns the text of orient of the SQLite store in the working directory cwd: the header, the
+// voice skill and the indexes from cwd to the root. orient prints it, and remember measures it.
+func sqlOrientation(s *sqlstore.Store, cwd string) (orientText, error) {
+	dir, err := storeDir()
+	if err != nil {
+		return orientText{}, err
+	}
+	h, err := home()
+	if err != nil {
+		return orientText{}, err
+	}
 	levels := []string{""}
-	level, err := levelOf(env.Dir, h)
+	level, err := levelOf(cwd, h)
 	switch {
 	case err == nil:
 		levels = store.Path(level)
 	case !errors.Is(err, store.ErrOutsideHome):
-		return err
+		return orientText{}, err
 	}
 
 	var w strings.Builder
@@ -99,19 +112,19 @@ func runSQLOrient(env Env, args []string) error {
 	fmt.Fprintln(&w, "When the person settles a choice that future sessions will need, check where it belongs. If the config or spec already records it, use that source. Otherwise, save one scoped memory with memcore remember.")
 	fmt.Fprintln(&w)
 	if err := writeVoice(&w, s); err != nil {
-		return err
+		return orientText{}, err
 	}
 	fmt.Fprintln(&w, "\nThe indexes, from the working directory to the root. Each line says when to read a document, and memcore show <path> prints it.")
 
 	o := orientText{header: w.String()}
 	counts, err := docCounts(s, levels)
 	if err != nil {
-		return err
+		return orientText{}, err
 	}
 	for _, l := range levels {
 		ix, err := s.Index(l)
 		if err != nil {
-			return err
+			return orientText{}, err
 		}
 		part := levelPart{title: title(l)}
 		for _, kind := range []string{store.KindMemories, store.KindSkills, store.KindScripts, store.KindConventions, store.KindGlossary} {
@@ -130,9 +143,7 @@ func runSQLOrient(env Env, args []string) error {
 		}
 		o.levels = append(o.levels, part)
 	}
-	text, _, _ := o.full()
-	_, err = io.WriteString(env.Out, text)
-	return err
+	return o, nil
 }
 
 // writeVoice writes the parts Always and Talking of the head of the voice skill, as orient of the git store

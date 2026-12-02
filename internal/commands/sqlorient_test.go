@@ -99,8 +99,8 @@ func TestOrientListsTheCommandsOfTheStore(t *testing.T) {
 				listed = append(listed, name)
 			}
 		}
-		if strings.Join(listed, ",") != "orient,show,history,import,export" {
-			t.Errorf("the print lists the commands %v, want orient, show, history, import and export:\n%s", listed, print)
+		if strings.Join(listed, ",") != strings.Join(storeCommandNames, ",") {
+			t.Errorf("the print lists the commands %v, want %v:\n%s", listed, storeCommandNames, print)
 		}
 	}
 	if strings.Contains(out, "[unreviewed]") {
