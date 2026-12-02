@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -430,5 +431,41 @@ func TestTopicIndex(t *testing.T) {
 		if got := Topics(tt.path); !slices.Equal(got, tt.want) {
 			t.Errorf("Topics(%q) = %q, want %q", tt.path, got, tt.want)
 		}
+	}
+}
+
+func TestRenderTopicFromBytes(t *testing.T) {
+	ix := Index{Level: "dev", Topic: "dev/memories/stedo", Lines: []Line{
+		{Kind: KindTopics, Name: "cost/", Path: "dev/memories/stedo/cost/README.md", Text: "Read when you measure a query."},
+		{Kind: KindMemories, Name: "b", Path: "dev/memories/stedo/b.md", Text: "Read when you test b."},
+	}}
+	const want = "---\nname: stedo\ndescription: Read when you query Stedo.\n---\n\n# memories/stedo in ~/dev\n\n## Topics\n\n" +
+		"- [cost/](cost/README.md): Read when you measure a query.\n" +
+		"\n## Memories\n\n- [b](b.md): Read when you test b.\n"
+	tests := []struct {
+		name, readme, want string
+	}{
+		{"a frontmatter in another form", topicDoc("stedo", "Read when you query Stedo."), want},
+		{"no frontmatter", "No frontmatter.\n", strings.SplitN(want, "\n\n", 2)[1]},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := RenderTopicFrom([]byte(tt.readme), ix)
+			if err != nil || got != tt.want {
+				t.Errorf("RenderTopicFrom = %q, %v; want %q", got, err, tt.want)
+			}
+			// RenderTopic prints the same from the file of a tree.
+			repo := t.TempDir()
+			writeT(t, repo, "dev/memories/stedo/README.md", tt.readme, 0o644)
+			if got, err := RenderTopic(repo, ix); err != nil || got != tt.want {
+				t.Errorf("RenderTopic = %q, %v; want %q", got, err, tt.want)
+			}
+		})
+	}
+	if _, err := RenderTopicFrom([]byte("---\nname: bad\ndescription: [unclosed\n---\n"), ix); err == nil {
+		t.Error("RenderTopicFrom of a malformed frontmatter: no error, want one")
+	}
+	if _, err := RenderTopic(t.TempDir(), ix); err == nil {
+		t.Error("RenderTopic without the file: no error, want one")
 	}
 }

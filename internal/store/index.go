@@ -157,7 +157,7 @@ func LinesIn(t Tree, level string) (Index, error) {
 				return ix, fmt.Errorf("index %s: %w", rel(p), err)
 			}
 			if d == "" {
-				d = noDescription(rel(p))
+				d = NoDescription(rel(p))
 			}
 			add(k.kind, strings.TrimSuffix(n, ".md"), p, d)
 		}
@@ -187,7 +187,7 @@ func LinesIn(t Tree, level string) (Index, error) {
 			return ix, fmt.Errorf("index %s: %w", rel(p), err)
 		}
 		if d == "" {
-			d = noDescription(rel(p))
+			d = NoDescription(rel(p))
 		}
 		add(KindSkills, n, p, d)
 	}
@@ -210,14 +210,14 @@ func LinesIn(t Tree, level string) (Index, error) {
 			return ix, fmt.Errorf("index %s: %w", rel(p), err)
 		}
 		if d == "" {
-			d = "No comment line says when to run it."
+			d = NoCommentLine
 		}
 		add(KindScripts, n, p, d)
 	}
 
 	for _, f := range []struct{ kind, file, text string }{
-		{KindConventions, "conventions.md", "Read before you change anything in this repo."},
-		{KindGlossary, "glossary.md", "Read before you name anything at this level."},
+		{KindConventions, "conventions.md", ConventionsText},
+		{KindGlossary, "glossary.md", GlossaryText},
 	} {
 		if t.Exists(rel(f.file)) {
 			add(f.kind, strings.TrimSuffix(f.file, ".md"), f.file, f.text)
@@ -239,16 +239,21 @@ func LinesIn(t Tree, level string) (Index, error) {
 		if t.onlyIgnored(rel(c.Name())) {
 			continue // a folder that holds only ignored files is no level
 		}
-		add(KindLevels, child, c.Name()+"/README.md", "Read when you work under ~/"+path.Join(level, child)+".")
+		add(KindLevels, child, c.Name()+"/README.md", LevelText(path.Join(level, child)))
 	}
 
-	slices.SortStableFunc(ix.Lines, func(a, b Line) int {
+	SortLines(ix.Lines)
+	return ix, nil
+}
+
+// SortLines orders the lines of the index of a level: by the order of Kinds, then by name.
+func SortLines(lines []Line) {
+	slices.SortStableFunc(lines, func(a, b Line) int {
 		if d := slices.Index(Kinds, a.Kind) - slices.Index(Kinds, b.Kind); d != 0 {
 			return d
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
-	return ix, nil
 }
 
 // topicLines returns one line for each topic folder directly inside the folder sub of prefix: a subfolder with
@@ -270,7 +275,7 @@ func topicLines(t Tree, prefix, sub string) ([]Line, error) {
 			return nil, fmt.Errorf("index %s: %w", p, err)
 		}
 		if d == "" {
-			d = noDescription(path.Join(prefix, p))
+			d = NoDescription(path.Join(prefix, p))
 		}
 		lines = append(lines, Line{Name: n + "/", Path: p, Text: d})
 	}
@@ -320,11 +325,18 @@ func TopicIndexIn(t Tree, folder string) (Index, error) {
 			return ix, fmt.Errorf("index %s: %w", rel(n), err)
 		}
 		if d == "" {
-			d = noDescription(rel(n))
+			d = NoDescription(rel(n))
 		}
 		ix.Lines = append(ix.Lines, Line{Kind: kind, Name: strings.TrimSuffix(n, ".md"), Path: rel(n), Text: d})
 	}
-	slices.SortStableFunc(ix.Lines, func(a, b Line) int {
+	SortTopicLines(ix.Lines)
+	return ix, nil
+}
+
+// SortTopicLines orders the lines of the index of a topic folder: its topic folders first, then its documents,
+// each by name.
+func SortTopicLines(lines []Line) {
+	slices.SortStableFunc(lines, func(a, b Line) int {
 		if a.Kind != b.Kind {
 			if a.Kind == KindTopics {
 				return -1
@@ -333,17 +345,22 @@ func TopicIndexIn(t Tree, folder string) (Index, error) {
 		}
 		return strings.Compare(a.Name, b.Name)
 	})
-	return ix, nil
 }
 
 // RenderTopic returns the index of a topic folder as the text of its README.md. It keeps the frontmatter of
 // the README.md on disk, in its canonical form, and generates the body.
 func RenderTopic(repo string, ix Index) (string, error) {
-	var b strings.Builder
 	have, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(ix.Topic), "README.md"))
 	if err != nil {
 		return "", fmt.Errorf("read the index of %s: %w", ix.Topic, err)
 	}
+	return RenderTopicFrom(have, ix)
+}
+
+// RenderTopicFrom returns the index of a topic folder as RenderTopic does, with the frontmatter of have, the
+// text of its README.md.
+func RenderTopicFrom(have []byte, ix Index) (string, error) {
+	var b strings.Builder
 	if HasFrontmatter(string(have)) {
 		fm, _, err := ParseFrontmatter(strings.NewReader(string(have)))
 		if err != nil {
@@ -432,7 +449,7 @@ func Memories(repo, level string) ([]Line, error) {
 			return fmt.Errorf("index %s: %w", p, err)
 		}
 		if text == "" {
-			text = noDescription(p)
+			text = NoDescription(p)
 		}
 		lines = append(lines, Line{Kind: KindMemories, Name: strings.TrimSuffix(path.Base(p), ".md"), Path: p, Text: text})
 		return nil
@@ -500,9 +517,21 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
-// noDescription is the index line of a document without a description.
-func noDescription(p string) string {
+// NoDescription is the text of the index line of a document without a description, at the path p in the repo.
+func NoDescription(p string) string {
 	return "No description. Run memcore verify " + p + "."
+}
+
+// The fixed texts of index lines.
+const (
+	NoCommentLine   = "No comment line says when to run it."          // a script without a comment line
+	ConventionsText = "Read before you change anything in this repo." // the conventions of a level
+	GlossaryText    = "Read before you name anything at this level."  // the glossary of a level
+)
+
+// LevelText is the text of the index line of the level, in the index of the level above it.
+func LevelText(level string) string {
+	return "Read when you work under ~/" + level + "."
 }
 
 // scriptLine reads the first comment line of a script, after its shebang, or "" when it has none.

@@ -653,9 +653,9 @@ func describe(kind string, body []byte) string {
 	case "script":
 		return commentLine(body)
 	case "conventions":
-		return "Read before you change anything in this repo."
+		return store.ConventionsText
 	case "glossary":
-		return "Read before you name anything at this level."
+		return store.GlossaryText
 	}
 	fm, _, err := store.ParseFrontmatter(bytes.NewReader(body))
 	if err != nil {
