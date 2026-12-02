@@ -108,11 +108,12 @@ func TestOpenCreatesTheSchema(t *testing.T) {
 	}
 	db := outbox(t, s)
 	want := map[string][]string{
-		"version": {"id", "doc", "parents", "level", "kind", "name", "exec", "forgotten", "body", "reason", "machine", "session", "time"},
-		"content": {"hash", "bytes"},
-		"summary": {"hash", "kind", "description"},
-		"purged":  {"hash", "time"},
-		"meta":    {"key", "value"},
+		"version":    {"id", "doc", "parents", "level", "kind", "name", "exec", "forgotten", "body", "reason", "machine", "session", "time"},
+		"content":    {"hash", "bytes"},
+		"summary":    {"hash", "kind", "description"},
+		"purged":     {"hash", "time"},
+		"provenance": {"doc", "session"},
+		"meta":       {"key", "value"},
 	}
 	for table, columns := range want {
 		rows, err := db.Query("SELECT name FROM pragma_table_info(?) ORDER BY cid", table)
@@ -506,5 +507,83 @@ func TestWriteRefusesASecondFirstVersion(t *testing.T) {
 	}
 	if n := count(t, outbox(t, other), "version"); n != 0 {
 		t.Errorf("the outbox holds %d versions, want 0", n)
+	}
+}
+
+// sessionsOf returns the sessions of doc, and fails the test on an error.
+func sessionsOf(t *testing.T, s *Store, doc string) []string {
+	t.Helper()
+	got, err := s.Sessions(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestSessionsOfADocument(t *testing.T) {
+	s := newStore(t)
+	doc, other := NewDocID(), NewDocID()
+	if got := sessionsOf(t, s, doc); len(got) != 0 {
+		t.Errorf("a new document has the sessions %v, want none", got)
+	}
+	if err := s.AddSessions(doc, []string{"claude:2", "codex:1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddSessions(doc, []string{"claude:1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddSessions(other, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := sessionsOf(t, s, doc), []string{"claude:2", "codex:1", "claude:1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the sessions are %v, want %v in the order of their adds", got, want)
+	}
+	if got := sessionsOf(t, s, other); len(got) != 0 {
+		t.Errorf("the other document has the sessions %v, want none", got)
+	}
+	for _, bad := range []struct {
+		doc      string
+		sessions []string
+	}{
+		{"not-an-id", []string{"claude:1"}},
+		{doc, []string{""}},
+	} {
+		if err := s.AddSessions(bad.doc, bad.sessions); !errors.Is(err, ErrRefused) {
+			t.Errorf("AddSessions(%q, %q) = %v, want ErrRefused", bad.doc, bad.sessions, err)
+		}
+	}
+}
+
+func TestAddSessionsTwiceKeepsOneRow(t *testing.T) {
+	s := newStore(t)
+	doc := NewDocID()
+	for range 2 {
+		if err := s.AddSessions(doc, []string{"claude:1", "codex:1", "claude:1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := count(t, outbox(t, s), "provenance WHERE doc = ?", doc); n != 2 {
+		t.Errorf("provenance holds %d rows of the document, want 2", n)
+	}
+	if got, want := sessionsOf(t, s, doc), []string{"claude:1", "codex:1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the sessions are %v, want %v", got, want)
+	}
+}
+
+func TestStoredHashEqualsTheBodyOfAWrite(t *testing.T) {
+	s := newStore(t)
+	for _, c := range []struct{ kind, name, body string }{
+		{"memory", "greet", "---\nname: greet\ndescription: Read when you greet.\nsessions:\n  - claude:1\n---\n\nhello\n"},
+		{"note", "spike", "---\nname: spike\ndescription: Read when you measure.\nsessions: []\n---\n\n# Spike\n"},
+		{"plan", "release", "no frontmatter\n"},
+		{"topic", "memories/payments", "---\nname: payments\ndescription: Read when you pay.\nsessions: [a]\n---\n"},
+		{"script", "stack", "#!/bin/sh\n# Run when you start the stack.\n"},
+		{"skill", "voice/SKILL.md", "---\nname: voice\nsessions: [a]\n---\n"},
+		{"glossary", "", "# Glossary\n"},
+	} {
+		v := write(t, s, first(c.kind, c.name, c.body))
+		if got := StoredHash(c.kind, []byte(c.body)); got != v.Body {
+			t.Errorf("StoredHash(%s, %q) = %s, want the body %s of the write", c.kind, c.body, got, v.Body)
+		}
 	}
 }

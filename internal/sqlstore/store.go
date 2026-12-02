@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS version (
 CREATE TABLE IF NOT EXISTS content (hash TEXT PRIMARY KEY NOT NULL, bytes BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS summary (hash TEXT NOT NULL, kind TEXT NOT NULL, description TEXT NOT NULL, PRIMARY KEY (hash, kind));
 CREATE TABLE IF NOT EXISTS purged (hash TEXT PRIMARY KEY NOT NULL, time INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS provenance (doc TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY (doc, session));
 `
 
 // metaSchema creates the table of the outbox that holds the machine id.
@@ -534,6 +535,12 @@ func queryOne(q querier, table string, dest any, query string, args ...any) (boo
 		return false, err
 	}
 	return true, rows.Close()
+}
+
+// StoredHash returns the hash of body as a write of a document of kind stores it, without the keys that
+// storedBody removes. So a caller can compare a file with the body of a head.
+func StoredHash(kind string, body []byte) string {
+	return BodyHash(storedBody(kind, body))
 }
 
 // storedBody returns the body that a write stores. For a memory, a plan and a note with a frontmatter, it
