@@ -73,6 +73,20 @@ func TestUIStartsServer(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { startBackground = prev })
+	// Under load, the checks of ui.json can take longer than a short start period, and the server removes
+	// ui.json when it stops. So only quit stops this server, after the checks. TestLifetime of internal/ui
+	// covers the start period.
+	uiStart = time.Minute
+	quit := make(chan struct{})
+	var once sync.Once
+	stop := func() {
+		once.Do(func() { close(quit) })
+		served.Wait()
+	}
+	t.Cleanup(stop)
+	uiHost = func(serve func(func(string) (func(), error), <-chan struct{}, <-chan struct{}) error) error {
+		return serve(func(u string) (func(), error) { return uiWindow(u) }, quit, nil)
+	}
 
 	out, err := run(t, home, "", "ui")
 	if err != nil {
@@ -91,7 +105,7 @@ func TestUIStartsServer(t *testing.T) {
 	if err := json.Unmarshal(data, &s); err != nil || len(s.Token) != 64 || !strings.Contains(out, s.url()) {
 		t.Errorf("ui.json = %s, output %q", data, out)
 	}
-	served.Wait() // no event stream opens, so the server stops after its start period
+	stop()
 	if opened.Load() != 1 {
 		t.Errorf("the server opened %d windows, want 1", opened.Load())
 	}
