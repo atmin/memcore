@@ -115,6 +115,44 @@ func TestPagesWorkflow(t *testing.T) {
 	}
 }
 
+// fullChecks returns the step "Full checks" of a workflow: its name line and the lines indented below it.
+func fullChecks(t *testing.T, name, text string) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^      - name: Full checks\n(?:^        .*\n)*`).FindString(text)
+	if m == "" {
+		t.Fatalf("%s has no step Full checks", name)
+	}
+	return m
+}
+
+// TestTestWorkflow checks that a push to main and a pull request run the same full checks as a release.
+func TestTestWorkflow(t *testing.T) {
+	text := workflow(t, "test.yml")
+	for _, pattern := range []string{
+		`(?m)^  push:\n    branches: \[main\]\s*$`,
+		`(?m)^  pull_request:\s*$`,
+		`(?m)^permissions:\n  contents: read\s*$`,
+		`(?m)^          go-version-file: go\.mod\s*$`,
+	} {
+		if !regexp.MustCompile(pattern).MatchString(text) {
+			t.Errorf("test.yml does not match %s", pattern)
+		}
+	}
+	if strings.Contains(text, "secrets.") {
+		t.Error("test.yml reads a secret")
+	}
+	release := workflow(t, "release.yml")
+	for _, action := range []string{"actions/checkout@", "actions/setup-go@"} {
+		want := regexp.MustCompile(regexp.QuoteMeta(action) + `\S+`).FindString(release)
+		if want == "" || !strings.Contains(text, want) {
+			t.Errorf("test.yml does not pin %q as release.yml does", want)
+		}
+	}
+	if got, want := fullChecks(t, "test.yml", text), fullChecks(t, "release.yml", release); got != want {
+		t.Errorf("the full checks of test.yml differ from release.yml:\n%s\nwant\n%s", got, want)
+	}
+}
+
 const homebrewScript = "../../.github/scripts/homebrew-formula"
 
 // homebrewTargets are the executables of the formula, with the Homebrew selectors of each.

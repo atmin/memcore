@@ -49,6 +49,7 @@ Several sessions and worktrees can call memcore at the same time. Reads take no 
 
 ## Release
 
+- A push to `main` and each pull request run the full checks on GitHub Actions, in the workflow `test`. It only reads the repo.
 - A push of a `v*` tag runs the full checks on GitHub Actions. Then it builds memcore for darwin and linux, each on arm64 and amd64, with `CGO_ENABLED=0`.
 - The workflow makes a GitHub Release of the tag with six executables and `SHA256SUMS`. macOS gets one build for each processor, `memcore-darwin-<processor>`.
 - Linux gets two builds for each processor: the glibc build, `memcore-linux-<processor>-glibc`, and the static build, `memcore-linux-<processor>-static`, built with `-tags nonative`. The install script picks the glibc build only where the glibc loader exists.
