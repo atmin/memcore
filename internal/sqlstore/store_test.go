@@ -40,10 +40,10 @@ func first(kind, name, body string) Change {
 	return Change{Doc: NewDocID(), Kind: kind, Name: name, Body: []byte(body)}
 }
 
-// outbox opens the outbox of s for a test to read with SQL.
-func outbox(t *testing.T, s *Store) *sql.DB {
+// dbOf opens the file of s for a test to read with SQL.
+func dbOf(t *testing.T, s *Store) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(s.dir, outboxFile))
+	db, err := sql.Open("sqlite", filepath.Join(s.dir, storeFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,31 +61,13 @@ func count(t *testing.T, db *sql.DB, query string, args ...any) int {
 	return n
 }
 
-// fillCopy creates the copy of s, shared.db, with the schema and the given versions and bodies.
-// The bodies are stored under their hashes, with an empty description of the kind memory.
-func fillCopy(t *testing.T, s *Store, versions []Version, bodies ...string) {
+// fetched inserts versions and bodies into s as a fetch inserts the rows of another machine. The bodies are
+// stored under their hashes, with an empty description of the kind memory.
+func fetched(t *testing.T, s *Store, versions []Version, bodies ...string) {
 	t.Helper()
-	makeCopy(t, filepath.Join(s.dir, copyFile), versions, bodies...)
-}
-
-// makeCopy creates a database at path, as fillCopy does.
-func makeCopy(t *testing.T, path string, versions []Version, bodies ...string) {
-	t.Helper()
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, err := db.Exec(schema); err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range versions {
-		if err := insertVersion(db, v); err != nil {
-			t.Fatal(err)
-		}
-	}
+	insertAll(t, s, versions...)
 	for _, b := range bodies {
-		if err := insertBody(db, []byte(b), "memory", ""); err != nil {
+		if err := insertBody(s.db, []byte(b), "memory", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -100,13 +82,19 @@ func TestOpenCreatesTheSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if _, err := os.Stat(filepath.Join(dir, outboxFile)); err != nil {
-		t.Fatalf("Open made no outbox: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "memory.db")); err != nil {
+		t.Fatalf("Open made no file memory.db: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, copyFile)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("Open made a copy, or failed to look: %v", err)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	db := outbox(t, s)
+	for _, e := range entries {
+		if name := strings.TrimSuffix(strings.TrimSuffix(e.Name(), "-wal"), "-shm"); name != "memory.db" {
+			t.Errorf("the store folder holds %s, want only memory.db", e.Name())
+		}
+	}
+	db := dbOf(t, s)
 	want := map[string][]string{
 		"version":    {"id", "doc", "parents", "level", "kind", "name", "exec", "forgotten", "body", "reason", "machine", "session", "time"},
 		"content":    {"hash", "bytes"},
@@ -114,6 +102,8 @@ func TestOpenCreatesTheSchema(t *testing.T) {
 		"purged":     {"hash", "time"},
 		"provenance": {"doc", "session"},
 		"meta":       {"key", "value"},
+		"parent":     {"child", "parent"},
+		"head":       {"version", "doc", "level", "kind", "name", "forgotten"},
 	}
 	for table, columns := range want {
 		rows, err := db.Query("SELECT name FROM pragma_table_info(?) ORDER BY cid", table)
@@ -134,7 +124,7 @@ func TestOpenCreatesTheSchema(t *testing.T) {
 		}
 	}
 	if n := count(t, db, "sqlite_master WHERE type = 'table'"); n != len(want) {
-		t.Errorf("the outbox has %d tables, want %d", n, len(want))
+		t.Errorf("the store has %d tables, want %d", n, len(want))
 	}
 }
 
@@ -146,7 +136,7 @@ func TestOpenTwiceKeepsTheMachineID(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer s.Close()
-		db := outbox(t, s)
+		db := dbOf(t, s)
 		var schemaText, meta string
 		if err := db.QueryRow("SELECT group_concat(sql, ';') FROM (SELECT sql FROM sqlite_master ORDER BY name)").Scan(&schemaText); err != nil {
 			t.Fatal(err)
@@ -185,7 +175,7 @@ func TestWriteStoresVersionBodyAndSummary(t *testing.T) {
 		t.Errorf("Write returned %+v, want the fields %+v and the id %s", v, want, VersionID(want))
 	}
 
-	db := outbox(t, s)
+	db := dbOf(t, s)
 	var got Version
 	var parents string
 	var exec, forgotten int
@@ -258,23 +248,23 @@ func TestSameVersionTwiceIsStoredOnce(t *testing.T) {
 	if v1.ID != refV1 || !reflect.DeepEqual(v2, v1) {
 		t.Errorf("the second write returned %+v, want the first row %+v with the id %s", v2, v1, refV1)
 	}
-	db := outbox(t, s)
+	db := dbOf(t, s)
 	for _, table := range []string{"version", "content", "summary"} {
 		if n := count(t, db, table); n != 1 {
 			t.Errorf("the table %s has %d rows, want 1", table, n)
 		}
 	}
 
-	// A version that the copy holds already is not written to the outbox again.
+	// A version that a fetch inserted already is not written again.
 	other := newStore(t)
-	shared := Version{ID: refV1, Fields: Fields{Doc: refDoc, Kind: "memory", Name: "atanas", Body: helloHash}, Machine: "elsewhere", Time: 1}
-	fillCopy(t, other, []Version{shared}, "hello\n")
+	fetchedRow := Version{ID: refV1, Fields: Fields{Doc: refDoc, Kind: "memory", Name: "atanas", Body: helloHash}, Machine: "elsewhere", Time: 1}
+	fetched(t, other, []Version{fetchedRow}, "hello\n")
 	got := write(t, other, c)
-	if !reflect.DeepEqual(got, shared) {
-		t.Errorf("a write of a version in the copy returned %+v, want the row of the copy %+v", got, shared)
+	if !reflect.DeepEqual(got, fetchedRow) {
+		t.Errorf("a write of a fetched version returned %+v, want the fetched row %+v", got, fetchedRow)
 	}
-	if n := count(t, outbox(t, other), "version"); n != 0 {
-		t.Errorf("the outbox holds %d versions, want 0", n)
+	if n := count(t, dbOf(t, other), "version"); n != 1 {
+		t.Errorf("the store holds %d versions, want 1", n)
 	}
 }
 
@@ -285,8 +275,8 @@ func TestWriteRefusesUnknownParent(t *testing.T) {
 	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), refOther) {
 		t.Errorf("a write with an unknown parent returned %v, want ErrNotFound that names %s", err, refOther)
 	}
-	if n := count(t, outbox(t, s), "version"); n != 1 {
-		t.Errorf("the outbox holds %d versions, want 1", n)
+	if n := count(t, dbOf(t, s), "version"); n != 1 {
+		t.Errorf("the store holds %d versions, want 1", n)
 	}
 }
 
@@ -304,8 +294,8 @@ func TestWriteRefusesParentsOfTwoDocuments(t *testing.T) {
 	if !errors.Is(err, ErrRefused) {
 		t.Errorf("a write that names another document than its parent returned %v, want ErrRefused", err)
 	}
-	if n := count(t, outbox(t, s), "version"); n != 2 {
-		t.Errorf("the outbox holds %d versions, want 2", n)
+	if n := count(t, dbOf(t, s), "version"); n != 2 {
+		t.Errorf("the store holds %d versions, want 2", n)
 	}
 }
 
@@ -327,8 +317,8 @@ func TestWriteRefusesInvalidChanges(t *testing.T) {
 			t.Errorf("%s: Write returned %v, want ErrRefused", tt.name, err)
 		}
 	}
-	if n := count(t, outbox(t, s), "version"); n != 1 {
-		t.Errorf("the outbox holds %d versions, want 1", n)
+	if n := count(t, dbOf(t, s), "version"); n != 1 {
+		t.Errorf("the store holds %d versions, want 1", n)
 	}
 }
 
@@ -353,7 +343,7 @@ func TestNameAndSessionsLeaveTheBody(t *testing.T) {
 			t.Errorf("%s %q: the body hash is %s, want the hash of %q", tt.kind, tt.body, v.Body, want)
 		}
 	}
-	db := outbox(t, s)
+	db := dbOf(t, s)
 	if n := count(t, db, "content"); n != 1 {
 		t.Errorf("content holds %d bodies, want 1", n)
 	}
@@ -382,7 +372,7 @@ func TestScriptBodyIsStoredByteForByte(t *testing.T) {
 		{"note", "empty", ""},
 	}
 	s := newStore(t)
-	db := outbox(t, s)
+	db := dbOf(t, s)
 	for _, tt := range tests {
 		v := write(t, s, first(tt.kind, tt.name, tt.body))
 		var stored []byte
@@ -420,7 +410,7 @@ func TestDescriptionOfEachKind(t *testing.T) {
 		{"glossary", "# Glossary\n", "Read before you name anything at this level."},
 	}
 	s := newStore(t)
-	db := outbox(t, s)
+	db := dbOf(t, s)
 	for _, tt := range tests {
 		v := write(t, s, first(tt.kind, "x", tt.body))
 		var got string
@@ -442,7 +432,7 @@ func TestSameBytesTwoKindsTwoSummaries(t *testing.T) {
 		if a.Body != b.Body {
 			t.Fatalf("%v: the body hashes differ: %s and %s", kinds, a.Body, b.Body)
 		}
-		db := outbox(t, s)
+		db := dbOf(t, s)
 		if n := count(t, db, "content"); n != 1 {
 			t.Errorf("%v: content holds %d bodies, want 1", kinds, n)
 		}
@@ -479,8 +469,8 @@ func TestRepeatedFirstWriteIsOneVersion(t *testing.T) {
 	if v1.ID != v2.ID || v1.Doc != doc {
 		t.Errorf("the writes gave the versions %s and %s of the document %s, want one version of %s", v1.ID, v2.ID, v1.Doc, doc)
 	}
-	if n := count(t, outbox(t, s), "version"); n != 1 {
-		t.Errorf("the outbox holds %d versions, want 1", n)
+	if n := count(t, dbOf(t, s), "version"); n != 1 {
+		t.Errorf("the store holds %d versions, want 1", n)
 	}
 }
 
@@ -495,18 +485,18 @@ func TestWriteRefusesASecondFirstVersion(t *testing.T) {
 			t.Errorf("a second first version of %s %s returned %v, want ErrRefused that names the document", c.Kind, c.Name, err)
 		}
 	}
-	if n := count(t, outbox(t, s), "version"); n != 1 {
-		t.Errorf("the outbox holds %d versions, want 1", n)
+	if n := count(t, dbOf(t, s), "version"); n != 1 {
+		t.Errorf("the store holds %d versions, want 1", n)
 	}
 
-	// The copy holds the document.
+	// A fetch inserted the document.
 	other := newStore(t)
-	fillCopy(t, other, []Version{v}, "hello\n")
+	fetched(t, other, []Version{v}, "hello\n")
 	if _, err := other.Write(Change{Doc: refDoc, Kind: "memory", Name: "atanas", Body: []byte("bye\n")}); !errors.Is(err, ErrRefused) {
-		t.Errorf("a second first version of a document in the copy returned %v, want ErrRefused", err)
+		t.Errorf("a second first version of a fetched document returned %v, want ErrRefused", err)
 	}
-	if n := count(t, outbox(t, other), "version"); n != 0 {
-		t.Errorf("the outbox holds %d versions, want 0", n)
+	if n := count(t, dbOf(t, other), "version"); n != 1 {
+		t.Errorf("the store holds %d versions, want 1", n)
 	}
 }
 
@@ -562,7 +552,7 @@ func TestAddSessionsTwiceKeepsOneRow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := count(t, outbox(t, s), "provenance WHERE doc = ?", doc); n != 2 {
+	if n := count(t, dbOf(t, s), "provenance WHERE doc = ?", doc); n != 2 {
 		t.Errorf("provenance holds %d rows of the document, want 2", n)
 	}
 	if got, want := sessionsOf(t, s, doc), []string{"claude:1", "codex:1"}; !reflect.DeepEqual(got, want) {

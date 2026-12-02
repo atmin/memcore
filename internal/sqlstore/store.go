@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,12 +19,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const (
-	outboxFile = "outbox.db" // the local file that takes each write, and that is never replicated
-	copyFile   = "shared.db" // the local copy of the shared database, which a read opens read-only
-)
+// storeFile is the one SQLite file of the store, in the folder of the store. It holds every row of every machine.
+const storeFile = "memory.db"
 
-// schema creates the tables of the outbox and of the copy. It is idempotent.
+// schema creates the tables of the store. It is idempotent. The tables parent and head derive from the table
+// version: parent holds one row for each parent of each version, and head holds each version that no stored
+// version names as a parent.
 const schema = `
 CREATE TABLE IF NOT EXISTS version (
   id TEXT PRIMARY KEY NOT NULL,
@@ -43,9 +42,15 @@ CREATE TABLE IF NOT EXISTS content (hash TEXT PRIMARY KEY NOT NULL, bytes BLOB N
 CREATE TABLE IF NOT EXISTS summary (hash TEXT NOT NULL, kind TEXT NOT NULL, description TEXT NOT NULL, PRIMARY KEY (hash, kind));
 CREATE TABLE IF NOT EXISTS purged (hash TEXT PRIMARY KEY NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS provenance (doc TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY (doc, session));
+CREATE TABLE IF NOT EXISTS parent (child TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (child, parent));
+CREATE TABLE IF NOT EXISTS head (version TEXT PRIMARY KEY NOT NULL, doc TEXT NOT NULL, level TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, forgotten INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS version_doc ON version (doc);
+CREATE INDEX IF NOT EXISTS parent_parent ON parent (parent);
+CREATE INDEX IF NOT EXISTS head_doc ON head (doc);
+CREATE INDEX IF NOT EXISTS head_path ON head (level, kind, name);
 `
 
-// metaSchema creates the table of the outbox that holds the machine id.
+// metaSchema creates the table that holds the machine id.
 const metaSchema = `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);`
 
 // Kinds are the kinds of a document.
@@ -62,10 +67,10 @@ var (
 
 var docIDRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// Store holds the outbox of one machine, and reads the copy of the shared database beside it.
+// Store holds the one file of the store of one machine.
 type Store struct {
 	dir     string
-	db      *sql.DB // the outbox
+	db      *sql.DB
 	machine string
 }
 
@@ -105,20 +110,20 @@ func randomID() string {
 	return hex.EncodeToString(b)
 }
 
-// Open opens the store in dir. It creates dir, the outbox and its schema, and the machine id, when they are
-// missing. It never creates the copy.
+// Open opens the store in dir. It creates dir, the file and its schema, and the machine id, when they are
+// missing.
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create the store folder: %w", err)
 	}
-	db, err := openFile(filepath.Join(dir, outboxFile), false)
+	db, err := openFile(filepath.Join(dir, storeFile))
 	if err != nil {
 		return nil, err
 	}
 	s := &Store{dir: dir, db: db}
 	if _, err := db.Exec(schema + metaSchema); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("create the schema of the outbox: %w", err)
+		return nil, fmt.Errorf("create the schema of the store: %w", err)
 	}
 	if _, err := db.Exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('machine', ?)`, randomID()); err != nil {
 		db.Close()
@@ -131,7 +136,7 @@ func Open(dir string) (*Store, error) {
 	return s, nil
 }
 
-// Close closes the outbox.
+// Close closes the file of the store.
 func (s *Store) Close() error {
 	return s.db.Close()
 }
@@ -141,34 +146,17 @@ func (s *Store) Machine() string {
 	return s.machine
 }
 
-// openFile opens the SQLite file at path, with no network. The outbox takes a write lock at the start of
-// each transaction, so a busy file waits instead of failing. A read-only file is mapped into memory: each read
-// opens the copy with an empty cache, and the map saves a system call for each page.
-func openFile(path string, readOnly bool) (*sql.DB, error) {
+// openFile opens the SQLite file at path, with no network. It takes a write lock at the start of each
+// transaction, so a busy file waits instead of failing. The file is mapped into memory, which saves a system
+// call for each page that a read reads.
+func openFile(path string) (*sql.DB, error) {
 	// A file URI with an escaped path: SQLite reads ?, # and % of a bare path as URI syntax.
-	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=busy_timeout(5000)"
-	if readOnly {
-		dsn += "&mode=ro&_pragma=mmap_size(1073741824)"
-	} else {
-		dsn += "&_pragma=journal_mode(WAL)&_txlock=immediate"
-	}
+	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=mmap_size(1073741824)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 	return db, nil
-}
-
-// openCopy opens the copy read-only, or returns nil when it does not exist. The caller closes it after its
-// read, so a later part can replace the file between two reads.
-func (s *Store) openCopy() (*sql.DB, error) {
-	path := filepath.Join(s.dir, copyFile)
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	} else if err != nil {
-		return nil, fmt.Errorf("find the copy: %w", err)
-	}
-	return openFile(path, true)
 }
 
 // querier is a *sql.DB or a *sql.Tx.
@@ -181,31 +169,51 @@ type execer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
 
-// versionColumns are the columns of a Version, in the order of queryVersions.
-const versionColumns = `id, doc, parents, level, kind, name, exec, forgotten, body, coalesce(reason, ''), machine, coalesce(session, ''), time`
+// versionColumns are the columns of a Version, in the order of queryVersions. The three hashes form one column,
+// and the two flags another: each column of a row costs a read of the driver, and Heads reads every head.
+const versionColumns = `version.id || version.doc || version.body, version.parents, version.level, version.kind, version.name,
+	version.exec + 2 * version.forgotten, coalesce(version.reason, ''), version.machine, coalesce(version.session, ''), version.time`
 
 // insertColumns are the columns of the table version, in the order of insertVersion.
 const insertColumns = `id, doc, parents, level, kind, name, exec, forgotten, body, reason, machine, session, time`
 
-// queryVersions runs query, which selects versionColumns from the table version, and returns its rows.
-// A file without the table version holds no version: a copy that s3lite restored from an empty bucket.
+// The lengths of the ids and the hashes in hex.
+const (
+	versionIDLen = 64
+	docIDLen     = 32
+	bodyHashLen  = 64
+)
+
+// queryVersions runs query, which selects versionColumns from the table version, and returns its rows. A row
+// whose ids do not have their lengths is an error.
 func queryVersions(q querier, query string, args ...any) ([]Version, error) {
+	return queryVersionsCap(q, 0, query, args...)
+}
+
+// queryVersionsCap is queryVersions with room for n rows.
+func queryVersionsCap(q querier, n int, query string, args ...any) ([]Version, error) {
 	rows, err := q.Query(query, args...)
 	if err != nil {
-		if strings.Contains(err.Error(), "no such table: version") {
-			return nil, nil
-		}
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Version
+	out := make([]Version, 0, n)
 	for rows.Next() {
 		var v Version
-		var parents string
-		if err := rows.Scan(&v.ID, &v.Doc, &parents, &v.Level, &v.Kind, &v.Name, &v.Exec, &v.Forgotten, &v.Body,
-			&v.Reason, &v.Machine, &v.Session, &v.Time); err != nil {
+		var hashes, parents string
+		var flags int64
+		if err := rows.Scan(&hashes, &parents, &v.Level, &v.Kind, &v.Name, &flags, &v.Reason, &v.Machine, &v.Session, &v.Time); err != nil {
 			return nil, err
 		}
+		v.Exec, v.Forgotten = flags&1 != 0, flags&2 != 0
+		body := bodyHashLen
+		if v.Forgotten {
+			body = 0
+		}
+		if len(hashes) != versionIDLen+docIDLen+body {
+			return nil, fmt.Errorf("a version row holds the ids %q, which do not have the lengths of a version id, a document id and a body hash", hashes)
+		}
+		v.ID, v.Doc, v.Body = hashes[:versionIDLen], hashes[versionIDLen:versionIDLen+docIDLen], hashes[versionIDLen+docIDLen:]
 		if parents != "" {
 			v.Parents = strings.Split(parents, " ")
 		}
@@ -214,52 +222,59 @@ func queryVersions(q querier, query string, args ...any) ([]Version, error) {
 	return out, rows.Err()
 }
 
-// versionByID returns the version with id, from the copy when it holds the id, else from the outbox.
-// The copy may be nil.
-func versionByID(outbox querier, cp *sql.DB, id string) (Version, bool, error) {
-	files := []querier{outbox}
-	if cp != nil {
-		files = []querier{cp, outbox}
+// versionByID returns the version with id, and false when the store holds none.
+func versionByID(q querier, id string) (Version, bool, error) {
+	vs, err := queryVersions(q, `SELECT `+versionColumns+` FROM version WHERE id = ?`, id)
+	if err != nil {
+		return Version{}, false, fmt.Errorf("find the version %s: %w", id, err)
 	}
-	for _, q := range files {
-		vs, err := queryVersions(q, `SELECT `+versionColumns+` FROM version WHERE id = ?`, id)
-		if err != nil {
-			return Version{}, false, fmt.Errorf("find the version %s: %w", id, err)
-		}
-		if len(vs) > 0 {
-			return vs[0], true, nil
-		}
+	if len(vs) == 0 {
+		return Version{}, false, nil
 	}
-	return Version{}, false, nil
+	return vs[0], true, nil
 }
 
-// docExists reports whether the outbox or the copy, which may be nil, holds a version of doc.
-func docExists(outbox querier, cp *sql.DB, doc string) (bool, error) {
-	files := []querier{outbox}
-	if cp != nil {
-		files = append(files, cp)
+// docExists reports whether the store holds a version of doc.
+func docExists(q querier, doc string) (bool, error) {
+	var one int
+	found, err := queryOne(q, &one, `SELECT 1 FROM version WHERE doc = ? LIMIT 1`, doc)
+	if err != nil {
+		return false, fmt.Errorf("find the document %s: %w", doc, err)
 	}
-	for _, q := range files {
-		vs, err := queryVersions(q, `SELECT `+versionColumns+` FROM version WHERE doc = ? LIMIT 1`, doc)
-		if err != nil {
-			return false, fmt.Errorf("find the document %s: %w", doc, err)
-		}
-		if len(vs) > 0 {
-			return true, nil
-		}
-	}
-	return false, nil
+	return found, nil
 }
 
-// insertVersion inserts v, and ignores it when its id is there already.
+// insertVersion inserts v, and ignores it when its id is there already. With a new row, it keeps the derived
+// tables right: it adds a row of parent for each parent, removes the parents from head, and adds v to head
+// when no stored version names it as a parent. So the tables are right when a child arrives before its
+// parent. Call it inside a transaction.
 func insertVersion(db execer, v Version) error {
 	parents := slices.Clone(v.Parents)
 	slices.Sort(parents)
-	_, err := db.Exec(`INSERT OR IGNORE INTO version (`+insertColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	parents = slices.Compact(parents)
+	res, err := db.Exec(`INSERT OR IGNORE INTO version (`+insertColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		v.ID, v.Doc, strings.Join(parents, " "), v.Level, v.Kind, v.Name, v.Exec, v.Forgotten, v.Body,
 		nullable(v.Reason), v.Machine, nullable(v.Session), v.Time)
 	if err != nil {
 		return fmt.Errorf("insert the version %s: %w", v.ID, err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("insert the version %s: %w", v.ID, err)
+	} else if n == 0 {
+		return nil // the store holds the version, and its rows of parent and head
+	}
+	for _, p := range parents {
+		if _, err := db.Exec(`INSERT OR IGNORE INTO parent (child, parent) VALUES (?, ?)`, v.ID, p); err != nil {
+			return fmt.Errorf("insert the parent %s of %s: %w", p, v.ID, err)
+		}
+		if _, err := db.Exec(`DELETE FROM head WHERE version = ?`, p); err != nil {
+			return fmt.Errorf("remove the head %s: %w", p, err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO head (version, doc, level, kind, name, forgotten)
+		SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM parent WHERE parent = ?)`,
+		v.ID, v.Doc, v.Level, v.Kind, v.Name, v.Forgotten, v.ID); err != nil {
+		return fmt.Errorf("add the head %s: %w", v.ID, err)
 	}
 	return nil
 }
@@ -287,7 +302,7 @@ func nullable(s string) any {
 	return s
 }
 
-// Write stores c as a new version in the outbox, in one transaction with its body and its summary.
+// Write stores c as a new version, in one transaction with its body and its summary.
 // A change without parents starts or returns a document by the rules of resolveFirst. A later version names
 // its parents, which must exist and belong to one document, and Write derives the document from them. A version
 // that the store holds already is not written again, and Write returns the stored row.
@@ -317,13 +332,6 @@ func (s *Store) write(c Change) (Version, error) {
 		v.Body = BodyHash(body)
 	}
 
-	cp, err := s.openCopy()
-	if err != nil {
-		return Version{}, err
-	}
-	if cp != nil {
-		defer cp.Close()
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return Version{}, fmt.Errorf("begin: %w", err)
@@ -331,7 +339,7 @@ func (s *Store) write(c Change) (Version, error) {
 	defer tx.Rollback()
 
 	if !c.Forgotten {
-		purged, err := isPurged(tx, cp, v.Body)
+		purged, err := isPurged(tx, v.Body)
 		if err != nil {
 			return Version{}, err
 		}
@@ -340,14 +348,14 @@ func (s *Store) write(c Change) (Version, error) {
 		}
 	}
 	if len(c.Parents) > 0 {
-		if v.Doc, v.Parents, err = resolveParents(tx, cp, c); err != nil {
+		if v.Doc, v.Parents, err = resolveParents(tx, c); err != nil {
 			return Version{}, err
 		}
-	} else if v.Doc, v.Parents, err = resolveFirst(tx, cp, c); err != nil {
+	} else if v.Doc, v.Parents, err = resolveFirst(tx, c); err != nil {
 		return Version{}, err
 	}
 	v.ID = VersionID(v.Fields)
-	stored, ok, err := versionByID(tx, cp, v.ID)
+	stored, ok, err := versionByID(tx, v.ID)
 	if err != nil {
 		return Version{}, err
 	}
@@ -355,7 +363,7 @@ func (s *Store) write(c Change) (Version, error) {
 		return stored, nil
 	}
 	if len(v.Parents) == 0 {
-		exists, err := docExists(tx, cp, v.Doc)
+		exists, err := docExists(tx, v.Doc)
 		if err != nil {
 			return Version{}, err
 		}
@@ -377,6 +385,68 @@ func (s *Store) write(c Change) (Version, error) {
 	return v, nil
 }
 
+// Rebuild makes the derived tables parent and head again from the table version, in one transaction. It
+// makes the table summary again for each pair of a body and a kind that a version holds, because the
+// description of a body depends on its kind. It makes no summary for a purged body.
+func (s *Store) Rebuild() error {
+	if err := s.rebuild(); err != nil {
+		return fmt.Errorf("rebuild the derived tables: %w", err)
+	}
+	return nil
+}
+
+// rebuild is Rebuild without the context of its error.
+func (s *Store) rebuild() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback()
+	for _, table := range []string{"parent", "head", "summary"} {
+		if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
+			return fmt.Errorf("empty the table %s: %w", table, err)
+		}
+	}
+	all, err := queryVersions(tx, `SELECT `+versionColumns+` FROM version`)
+	if err != nil {
+		return fmt.Errorf("read the versions: %w", err)
+	}
+	for _, v := range all {
+		for _, p := range v.Parents {
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO parent (child, parent) VALUES (?, ?)`, v.ID, p); err != nil {
+				return fmt.Errorf("insert the parent %s of %s: %w", p, v.ID, err)
+			}
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO head (version, doc, level, kind, name, forgotten)
+		SELECT id, doc, level, kind, name, forgotten FROM version WHERE id NOT IN (SELECT parent FROM parent)`); err != nil {
+		return fmt.Errorf("insert the heads: %w", err)
+	}
+	type pair struct{ hash, kind string }
+	var pairs []pair
+	for _, v := range all {
+		if p := (pair{v.Body, v.Kind}); v.Body != "" && !slices.Contains(pairs, p) {
+			pairs = append(pairs, p)
+		}
+	}
+	for _, p := range pairs {
+		b, err := body(tx, p.hash)
+		if errors.Is(err, ErrPurged) || errors.Is(err, ErrNotFound) {
+			continue // a purged body has no summary, and a missing body has nothing to describe
+		}
+		if err != nil {
+			return fmt.Errorf("read the body %s: %w", p.hash, err)
+		}
+		if _, err := tx.Exec(`INSERT INTO summary (hash, kind, description) VALUES (?, ?, ?)`, p.hash, p.kind, describe(p.kind, b)); err != nil {
+			return fmt.Errorf("insert the summary of %s: %w", p.hash, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
 // check refuses a change that breaks a rule of the store, before any read.
 func check(c Change) error {
 	switch {
@@ -394,17 +464,17 @@ func check(c Change) error {
 	return nil
 }
 
-// resolveParents finds the parents of c in the outbox and the copy, and returns their document and the sorted
+// resolveParents finds the parents of c, and returns their document and the sorted
 // parents without duplicates. It refuses a parent that does not exist, and parents of two documents. It refuses
 // the return of a forgotten document to a path that another document holds.
-func resolveParents(outbox querier, cp *sql.DB, c Change) (string, []string, error) {
+func resolveParents(q querier, c Change) (string, []string, error) {
 	parents := slices.Clone(c.Parents)
 	slices.Sort(parents)
 	parents = slices.Compact(parents)
 	var docs []string
 	forgets := true // every parent is a forget, so a version that is not a forget returns the document
 	for _, id := range parents {
-		p, ok, err := versionByID(outbox, cp, id)
+		p, ok, err := versionByID(q, id)
 		if err != nil {
 			return "", nil, err
 		}
@@ -425,7 +495,7 @@ func resolveParents(outbox querier, cp *sql.DB, c Change) (string, []string, err
 		return "", nil, fmt.Errorf("the document %s is not the document %s of the parents: %w", c.Doc, doc, ErrRefused)
 	}
 	if forgets && !c.Forgotten {
-		held, err := docsAt(outbox, cp, c.Level, c.Kind, c.Name)
+		held, err := docsAt(q, c.Level, c.Kind, c.Name)
 		if err != nil {
 			return "", nil, err
 		}
@@ -444,10 +514,10 @@ func resolveParents(outbox querier, cp *sql.DB, c Change) (string, []string, err
 //   - A change that names a document with no version starts that document, also at the path of a forgotten one.
 //   - A change that names a forgotten document returns it after its forget, unless a live document holds the path.
 //   - A repeated first write returns its stored version.
-func resolveFirst(outbox querier, cp *sql.DB, c Change) (string, []string, error) {
+func resolveFirst(q querier, c Change) (string, []string, error) {
 	path := where(c.Level, c.Kind, c.Name)
 	if c.Doc == "" {
-		docs, err := docsAt(outbox, cp, c.Level, c.Kind, c.Name)
+		docs, err := docsAt(q, c.Level, c.Kind, c.Name)
 		if err != nil {
 			return "", nil, err
 		}
@@ -464,20 +534,19 @@ func resolveFirst(outbox querier, cp *sql.DB, c Change) (string, []string, error
 	}
 
 	first := Fields{Doc: c.Doc, Level: c.Level, Kind: c.Kind, Name: c.Name, Exec: c.Exec, Body: BodyHash(storedBody(c.Kind, c.Body))}
-	if _, ok, err := versionByID(outbox, cp, VersionID(first)); err != nil {
+	if _, ok, err := versionByID(q, VersionID(first)); err != nil {
 		return "", nil, err
 	} else if ok {
 		return c.Doc, nil, nil // a repeated first write
 	}
-	versions, err := joinVersions(outbox, cp, `doc = ?`, c.Doc)
+	hs, err := headsOfDoc(q, c.Doc)
 	if err != nil {
 		return "", nil, err
 	}
-	hs := heads(versions)
 	if len(hs) == 0 || slices.ContainsFunc(hs, func(h Version) bool { return !h.Forgotten }) {
 		return c.Doc, nil, nil // a new document, or a refusal after the check of its id
 	}
-	docs, err := docsAt(outbox, cp, c.Level, c.Kind, c.Name)
+	docs, err := docsAt(q, c.Level, c.Kind, c.Name)
 	if err != nil {
 		return "", nil, err
 	}
@@ -497,34 +566,20 @@ func versionIDs(versions []Version) []string {
 	return out
 }
 
-// isPurged reports whether the outbox or the copy, which may be nil, marks hash as purged.
-// A file without the table purged marks nothing.
-func isPurged(outbox querier, cp *sql.DB, hash string) (bool, error) {
-	files := []querier{outbox}
-	if cp != nil {
-		files = append(files, cp)
+// isPurged reports whether the store marks hash as purged.
+func isPurged(q querier, hash string) (bool, error) {
+	var one int
+	found, err := queryOne(q, &one, `SELECT 1 FROM purged WHERE hash = ?`, hash)
+	if err != nil {
+		return false, fmt.Errorf("find the purge of %s: %w", hash, err)
 	}
-	for _, q := range files {
-		var one int
-		found, err := queryOne(q, "purged", &one, `SELECT 1 FROM purged WHERE hash = ?`, hash)
-		if err != nil {
-			return false, fmt.Errorf("find the purge of %s: %w", hash, err)
-		}
-		if found {
-			return true, nil
-		}
-	}
-	return false, nil
+	return found, nil
 }
 
-// queryOne runs query, and scans its first row into dest. It reports whether a row exists. A file without
-// the table that query reads has no row.
-func queryOne(q querier, table string, dest any, query string, args ...any) (bool, error) {
+// queryOne runs query, and scans its first row into dest. It reports whether a row exists.
+func queryOne(q querier, dest any, query string, args ...any) (bool, error) {
 	rows, err := q.Query(query, args...)
 	if err != nil {
-		if strings.Contains(err.Error(), "no such table: "+table) {
-			return false, nil
-		}
 		return false, err
 	}
 	defer rows.Close()

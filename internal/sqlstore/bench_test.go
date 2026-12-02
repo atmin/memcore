@@ -1,20 +1,24 @@
 package sqlstore
 
 import (
-	"database/sql"
 	"fmt"
 	"path/filepath"
 	"testing"
 )
 
 // benchDocs and benchVersions give the size of the store of the benchmarks: 5,000 documents with 3 versions each.
+// The first benchSmall documents lie in the 3 levels of benchLevels, and the others in dev/app.
 const (
 	benchDocs     = 5000
 	benchVersions = 3
+	benchSmall    = 100
 )
 
-// benchStore opens a store whose copy holds benchDocs documents with benchVersions versions each, in a chain.
-// The copy holds them, because the copy holds most versions of a machine. It returns the head of each document.
+// benchLevels are the levels that BenchmarkHeadsAt reads.
+var benchLevels = []string{"dev/small0", "dev/small1", "dev/small2"}
+
+// benchStore opens a store that holds benchDocs documents with benchVersions versions each, in a chain, as
+// a fetch inserts them. It returns the head of each document.
 func benchStore(b *testing.B) (*Store, []Version) {
 	b.Helper()
 	s, err := Open(filepath.Join(b.TempDir(), "memcore"))
@@ -22,21 +26,17 @@ func benchStore(b *testing.B) (*Store, []Version) {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { s.Close() })
-	db, err := sql.Open("sqlite", filepath.Join(s.dir, copyFile))
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer db.Close()
-	if _, err := db.Exec(schema); err != nil {
-		b.Fatal(err)
-	}
-	tx, err := db.Begin()
+	tx, err := s.db.Begin()
 	if err != nil {
 		b.Fatal(err)
 	}
 	heads := make([]Version, 0, benchDocs)
 	for d := range benchDocs {
 		doc := NewDocID()
+		level := "dev/app"
+		if d < benchSmall {
+			level = benchLevels[d%len(benchLevels)]
+		}
 		var parents []string
 		var v Version
 		for n := range benchVersions {
@@ -44,7 +44,7 @@ func benchStore(b *testing.B) (*Store, []Version) {
 			if err := insertBody(tx, body, "memory", describe("memory", body)); err != nil {
 				b.Fatal(err)
 			}
-			v = Version{Fields: Fields{Doc: doc, Parents: parents, Level: "dev/app", Kind: "memory", Name: fmt.Sprintf("fact-%d", d), Body: BodyHash(body)},
+			v = Version{Fields: Fields{Doc: doc, Parents: parents, Level: level, Kind: "memory", Name: fmt.Sprintf("fact-%d", d), Body: BodyHash(body)},
 				Machine: "elsewhere", Time: int64(d*benchVersions + n)}
 			v.ID = VersionID(v.Fields)
 			if err := insertVersion(tx, v); err != nil {
@@ -69,6 +69,19 @@ func BenchmarkHeads(b *testing.B) {
 		}
 		if len(hs) != benchDocs {
 			b.Fatalf("Heads returned %d heads, want %d", len(hs), benchDocs)
+		}
+	}
+}
+
+func BenchmarkHeadsAt(b *testing.B) {
+	s, _ := benchStore(b)
+	for b.Loop() {
+		hs, err := s.HeadsAt(benchLevels)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(hs) != benchSmall {
+			b.Fatalf("HeadsAt returned %d heads, want %d", len(hs), benchSmall)
 		}
 	}
 }

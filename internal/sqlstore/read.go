@@ -2,7 +2,6 @@ package sqlstore
 
 import (
 	"cmp"
-	"database/sql"
 	"fmt"
 	"path"
 	"regexp"
@@ -11,89 +10,76 @@ import (
 	"strings"
 )
 
-// versions reads the versions that where selects from the copy and the outbox, and joins them by id.
-// For an id in both files, it keeps the row of the copy. It opens the copy for this read only.
+// versions reads the versions that where selects.
 func (s *Store) versions(where string, args ...any) ([]Version, error) {
-	cp, err := s.openCopy()
-	if err != nil {
-		return nil, err
-	}
-	if cp != nil {
-		defer cp.Close()
-	}
-	return joinVersions(s.db, cp, where, args...)
+	return queryVersions(s.db, `SELECT `+versionColumns+` FROM version WHERE `+where, args...)
 }
 
-// joinVersions reads the versions that where selects from the outbox and the copy, which may be nil.
-// For an id in both files, it keeps the row of the copy.
-func joinVersions(outbox querier, cp *sql.DB, where string, args ...any) ([]Version, error) {
-	query := `SELECT ` + versionColumns + ` FROM version WHERE ` + where
-	local, err := queryVersions(outbox, query, args...)
+// headsOfDoc returns the heads of the document doc, from the table head.
+func headsOfDoc(q querier, doc string) ([]Version, error) {
+	hs, err := queryVersions(q, headsQuery+`head.doc = ?`, doc)
 	if err != nil {
-		return nil, fmt.Errorf("read the outbox: %w", err)
+		return nil, fmt.Errorf("read the heads of %s: %w", doc, err)
 	}
-	if cp == nil {
-		return local, nil
-	}
-	shared, err := queryVersions(cp, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("read the copy: %w", err)
-	}
-	if len(local) == 0 {
-		return shared, nil
-	}
-	ids := make(map[string]bool, len(local))
-	for _, v := range local {
-		ids[v.ID] = true
-	}
-	for _, v := range shared {
-		delete(ids, v.ID) // the copy holds it too
-	}
-	for _, v := range local {
-		if ids[v.ID] {
-			shared = append(shared, v)
-		}
-	}
-	return shared, nil
+	slices.SortFunc(hs, comparePaths)
+	return hs, nil
 }
 
-// heads returns the versions of all that no version of all names as a parent.
-func heads(all []Version) []Version {
-	named := make(map[string]bool, len(all))
-	for _, v := range all {
-		for _, p := range v.Parents {
-			named[p] = true
-		}
-	}
-	var out []Version
-	for _, v := range all {
-		if !named[v.ID] {
-			out = append(out, v)
-		}
-	}
-	slices.SortFunc(out, comparePaths)
-	return out
-}
-
-// comparePaths orders versions by level, kind and name, then the newest first, then by id.
+// comparePaths orders versions by level, kind and name, then the newest first, then by id. It stops at the
+// first field that differs, because Heads sorts every head with it.
 func comparePaths(a, b Version) int {
-	return cmp.Or(
-		cmp.Compare(a.Level, b.Level),
-		cmp.Compare(a.Kind, b.Kind),
-		cmp.Compare(a.Name, b.Name),
-		cmp.Compare(b.Time, a.Time),
-		cmp.Compare(a.ID, b.ID),
-	)
+	if c := strings.Compare(a.Level, b.Level); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.Kind, b.Kind); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.Name, b.Name); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(b.Time, a.Time); c != 0 {
+		return c
+	}
+	return strings.Compare(a.ID, b.ID)
 }
 
-// Heads returns every head of every document, a forget too, over the copy and the outbox.
+// headsQuery selects the versions of the table head that where selects, in the order of the index head_path.
+// So the sort of comparePaths finds them nearly sorted.
+const headsQuery = `SELECT ` + versionColumns + ` FROM head CROSS JOIN version ON version.id = head.version WHERE `
+
+// headsOrder orders the rows of headsQuery by the index head_path.
+const headsOrder = ` ORDER BY head.level, head.kind, head.name`
+
+// Heads returns every head of every document, a forget too, from the table head.
 // It orders them by level, kind and name, then the newest first.
 func (s *Store) Heads() ([]Version, error) {
-	all, err := s.versions(`1`)
+	var n int
+	if _, err := queryOne(s.db, &n, `SELECT count(*) FROM head`); err != nil {
+		return nil, fmt.Errorf("count the heads: %w", err)
+	}
+	hs, err := queryVersionsCap(s.db, n, headsQuery+`1`+headsOrder)
 	if err != nil {
 		return nil, fmt.Errorf("read the heads: %w", err)
 	}
-	return heads(all), nil
+	slices.SortFunc(hs, comparePaths)
+	return hs, nil
+}
+
+// HeadsAt returns the heads of the given levels, a forget too, in the order of Heads.
+func (s *Store) HeadsAt(levels []string) ([]Version, error) {
+	if len(levels) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(levels))
+	for i, l := range levels {
+		args[i] = l
+	}
+	hs, err := queryVersions(s.db, headsQuery+`head.level IN (?`+strings.Repeat(", ?", len(levels)-1)+`)`+headsOrder, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read the heads of %d levels: %w", len(levels), err)
+	}
+	slices.SortFunc(hs, comparePaths)
+	return hs, nil
 }
 
 // History returns the versions of the document doc from its heads back. Each version comes before its parents,
@@ -143,16 +129,9 @@ func history(versions []Version) []Version {
 	return out
 }
 
-// Body returns the stored bytes of the body with hash, from the copy or the outbox.
+// Body returns the stored bytes of the body with hash.
 func (s *Store) Body(hash string) ([]byte, error) {
-	cp, err := s.openCopy()
-	if err != nil {
-		return nil, err
-	}
-	if cp != nil {
-		defer cp.Close()
-	}
-	b, err := body(s.db, cp, hash)
+	b, err := body(s.db, hash)
 	if err != nil {
 		return nil, fmt.Errorf("read the body %s: %w", hash, err)
 	}
@@ -162,65 +141,45 @@ func (s *Store) Body(hash string) ([]byte, error) {
 // Description returns the description of the body with hash as a document of kind, which a write derived
 // from the body. A purged body has no description.
 func (s *Store) Description(hash, kind string) (string, error) {
-	cp, err := s.openCopy()
-	if err != nil {
-		return "", err
-	}
-	if cp != nil {
-		defer cp.Close()
-	}
-	purged, err := isPurged(s.db, cp, hash)
+	purged, err := isPurged(s.db, hash)
 	if err != nil {
 		return "", fmt.Errorf("read the description of %s: %w", hash, err)
 	}
 	if purged {
 		return "", fmt.Errorf("read the description of %s: %w", hash, ErrPurged)
 	}
-	files := []querier{s.db}
-	if cp != nil {
-		files = []querier{cp, s.db}
+	var d string
+	found, err := queryOne(s.db, &d, `SELECT description FROM summary WHERE hash = ? AND kind = ?`, hash, kind)
+	if err != nil {
+		return "", fmt.Errorf("read the description of %s: %w", hash, err)
 	}
-	for _, q := range files {
-		var d string
-		found, err := queryOne(q, "summary", &d, `SELECT description FROM summary WHERE hash = ? AND kind = ?`, hash, kind)
-		if err != nil {
-			return "", fmt.Errorf("read the description of %s: %w", hash, err)
-		}
-		if found {
-			return d, nil
-		}
+	if !found {
+		return "", fmt.Errorf("read the description of %s as a %s: %w", hash, kind, ErrNotFound)
 	}
-	return "", fmt.Errorf("read the description of %s as a %s: %w", hash, kind, ErrNotFound)
+	return d, nil
 }
 
-// body reads the body with hash from the copy, which may be nil, and then from the outbox.
-// It returns ErrPurged when either file marks the hash as purged.
-func body(outbox querier, cp *sql.DB, hash string) ([]byte, error) {
-	purged, err := isPurged(outbox, cp, hash)
+// body reads the body with hash. It returns ErrPurged when the store marks the hash as purged.
+func body(q querier, hash string) ([]byte, error) {
+	purged, err := isPurged(q, hash)
 	if err != nil {
 		return nil, err
 	}
 	if purged {
 		return nil, ErrPurged
 	}
-	files := []querier{outbox}
-	if cp != nil {
-		files = []querier{cp, outbox}
+	var b []byte
+	found, err := queryOne(q, &b, `SELECT bytes FROM content WHERE hash = ?`, hash)
+	if err != nil {
+		return nil, err
 	}
-	for _, q := range files {
-		var b []byte
-		found, err := queryOne(q, "content", &b, `SELECT bytes FROM content WHERE hash = ?`, hash)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			if b == nil {
-				b = []byte{}
-			}
-			return b, nil
-		}
+	if !found {
+		return nil, ErrNotFound
 	}
-	return nil, ErrNotFound
+	if b == nil {
+		b = []byte{}
+	}
+	return b, nil
 }
 
 // Render returns the document of a version as a file. A memory, a plan and a note with a frontmatter get

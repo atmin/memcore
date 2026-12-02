@@ -1,9 +1,7 @@
 package sqlstore
 
 import (
-	"database/sql"
 	"errors"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -142,12 +140,12 @@ func TestRecreateAfterMoveIsASecondDocument(t *testing.T) {
 	if b1.Doc == a1.Doc || b1.ID == a1.ID || b1.Body != a1.Body {
 		t.Errorf("the second creation is %+v, want a new document and version with the body of %+v", b1, a1)
 	}
-	db := outbox(t, s)
+	db := dbOf(t, s)
 	if n := count(t, db, "version"); n != 3 {
-		t.Errorf("the outbox holds %d versions, want 3", n)
+		t.Errorf("the store holds %d versions, want 3", n)
 	}
 	if n := count(t, db, "content"); n != 1 {
-		t.Errorf("the outbox holds %d bodies, want 1", n)
+		t.Errorf("the store holds %d bodies, want 1", n)
 	}
 	if h := headAt(t, s, "memory", "fact"); h.ID != b1.ID {
 		t.Errorf("Head of the old path returned %s, want %s", h.ID, b1.ID)
@@ -172,8 +170,8 @@ func TestTwoNewDocumentsLinkToEachOther(t *testing.T) {
 		t.Errorf("the writes gave %s of %s, %s of %s, and %s again; want the documents %s and %s, and one version of %s",
 			va.ID, va.Doc, vb.ID, vb.Doc, again.ID, a, b, a)
 	}
-	if n := count(t, outbox(t, s), "version"); n != 2 {
-		t.Errorf("the outbox holds %d versions, want 2", n)
+	if n := count(t, dbOf(t, s), "version"); n != 2 {
+		t.Errorf("the store holds %d versions, want 2", n)
 	}
 	for _, tt := range []struct {
 		name, links string
@@ -354,18 +352,10 @@ func TestReturnOfAForgottenDocument(t *testing.T) {
 	})
 }
 
-// purge marks hash as purged in the outbox or the copy of s.
-func purge(t *testing.T, s *Store, file, hash string) {
+// purge marks hash as purged in the store s.
+func purge(t *testing.T, s *Store, hash string) {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(s.dir, file))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, err := db.Exec(schema); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO purged (hash, time) VALUES (?, 1)`, hash); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO purged (hash, time) VALUES (?, 1)`, hash); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -373,45 +363,35 @@ func purge(t *testing.T, s *Store, file, hash string) {
 func TestPurgedHashHidesBodyAndSummary(t *testing.T) {
 	const secret = "#!/bin/sh\n# Run when you leak.\necho secret\n"
 	hash := BodyHash([]byte(secret))
-	for _, tt := range []struct{ body, mark string }{
-		{outboxFile, outboxFile},
-		{outboxFile, copyFile},
-		{copyFile, outboxFile},
-		{copyFile, copyFile},
-	} {
+	for _, source := range []string{"a write", "a fetch"} {
 		s := newStore(t)
 		var v Version
-		if tt.body == outboxFile {
+		if source == "a write" {
 			v = write(t, s, first("script", "leak", secret))
 		} else {
 			v = Version{Fields: Fields{Doc: refDoc, Kind: "script", Name: "leak", Body: hash}, Machine: "m", Time: 1}
 			v.ID = VersionID(v.Fields)
-			fillCopy(t, s, []Version{v})
-			db, err := sql.Open("sqlite", filepath.Join(s.dir, copyFile))
-			if err != nil {
+			fetched(t, s, []Version{v})
+			if err := insertBody(s.db, []byte(secret), "script", describe("script", []byte(secret))); err != nil {
 				t.Fatal(err)
 			}
-			if err := insertBody(db, []byte(secret), "script", describe("script", []byte(secret))); err != nil {
-				t.Fatal(err)
-			}
-			db.Close()
 		}
 		if d, err := s.Description(hash, "script"); err != nil || d != "Run when you leak." {
-			t.Fatalf("body in %s: the description is %q, %v; want the comment line", tt.body, d, err)
+			t.Fatalf("body of %s: the description is %q, %v; want the comment line", source, d, err)
 		}
-		purge(t, s, tt.mark, hash)
+		purge(t, s, hash)
 
 		if b, err := s.Body(hash); !errors.Is(err, ErrPurged) {
-			t.Errorf("body in %s, mark in %s: Body returned %q, %v; want ErrPurged", tt.body, tt.mark, b, err)
+			t.Errorf("body of %s: Body returned %q, %v; want ErrPurged", source, b, err)
 		}
 		if d, err := s.Description(hash, "script"); !errors.Is(err, ErrPurged) {
-			t.Errorf("body in %s, mark in %s: Description returned %q, %v; want ErrPurged", tt.body, tt.mark, d, err)
+			t.Errorf("body of %s: Description returned %q, %v; want ErrPurged", source, d, err)
 		}
 		if b, err := s.Render(v); !errors.Is(err, ErrPurged) {
-			t.Errorf("body in %s, mark in %s: Render returned %q, %v; want ErrPurged", tt.body, tt.mark, b, err)
+			t.Errorf("body of %s: Render returned %q, %v; want ErrPurged", source, b, err)
 		}
 		if got := ids(headsOf(t, s)); !reflect.DeepEqual(got, []string{v.ID}) {
-			t.Errorf("body in %s, mark in %s: the heads are %v, want the version %s", tt.body, tt.mark, got, v.ID)
+			t.Errorf("body of %s: the heads are %v, want the version %s", source, got, v.ID)
 		}
 	}
 }
@@ -419,23 +399,20 @@ func TestPurgedHashHidesBodyAndSummary(t *testing.T) {
 func TestWriteRefusesAPurgedBody(t *testing.T) {
 	const memory = "---\nname: leak\ndescription: Read when you leak.\nsessions: [a]\n---\n\nsecret\n"
 	stored := storedBody("memory", []byte(memory))
-	for _, file := range []string{outboxFile, copyFile} {
-		s := newStore(t)
-		purge(t, s, file, BodyHash(stored))
-		if _, err := s.Write(first("memory", "leak", memory)); !errors.Is(err, ErrPurged) {
-			t.Errorf("mark in %s: a write of the purged body returned %v, want ErrPurged", file, err)
-		}
-		v := write(t, s, first("memory", "leak", "clean\n"))
-		if _, err := s.Write(next(v, string(stored))); !errors.Is(err, ErrPurged) {
-			t.Errorf("mark in %s: a later version with the purged body returned %v, want ErrPurged", file, err)
-		}
-		if _, err := s.Write(forget(v)); err != nil {
-			t.Errorf("mark in %s: a forget returned %v, want no error", file, err)
-		}
-		db := outbox(t, s)
-		if n := count(t, db, "content WHERE hash = ?", BodyHash(stored)); n != 0 {
-			t.Errorf("mark in %s: the outbox holds the purged body", file)
-		}
+	s := newStore(t)
+	purge(t, s, BodyHash(stored))
+	if _, err := s.Write(first("memory", "leak", memory)); !errors.Is(err, ErrPurged) {
+		t.Errorf("a write of the purged body returned %v, want ErrPurged", err)
+	}
+	v := write(t, s, first("memory", "leak", "clean\n"))
+	if _, err := s.Write(next(v, string(stored))); !errors.Is(err, ErrPurged) {
+		t.Errorf("a later version with the purged body returned %v, want ErrPurged", err)
+	}
+	if _, err := s.Write(forget(v)); err != nil {
+		t.Errorf("a forget returned %v, want no error", err)
+	}
+	if n := count(t, dbOf(t, s), "content WHERE hash = ?", BodyHash(stored)); n != 0 {
+		t.Errorf("the store holds the purged body")
 	}
 }
 

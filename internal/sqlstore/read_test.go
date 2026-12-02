@@ -2,7 +2,6 @@ package sqlstore
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -80,15 +79,15 @@ func TestHistoryOrder(t *testing.T) {
 	}
 }
 
-func TestUnionOfCopyAndOutbox(t *testing.T) {
+func TestRowsOfAnotherMachine(t *testing.T) {
 	s := newStore(t)
-	shared := Version{ID: refV1, Fields: Fields{Doc: refDoc, Kind: "memory", Name: "atanas", Body: helloHash}, Machine: "elsewhere", Time: 1}
+	theirs := Version{ID: refV1, Fields: Fields{Doc: refDoc, Kind: "memory", Name: "atanas", Body: helloHash}, Machine: "elsewhere", Time: 1}
 	other := Fields{Doc: "ffeeddccbbaa99887766554433221100", Kind: "memory", Name: "other", Body: helloHash}
-	fillCopy(t, s, []Version{shared, {ID: VersionID(other), Fields: other, Machine: "elsewhere", Time: 2}}, "hello\n")
+	fetched(t, s, []Version{theirs, {ID: VersionID(other), Fields: other, Machine: "elsewhere", Time: 2}}, "hello\n")
 
 	local := write(t, s, Change{Parents: []string{refV1}, Kind: "memory", Name: "atanas", Body: []byte("bye\n")})
 	if local.Doc != refDoc {
-		t.Errorf("the version after a version of the copy belongs to %s, want %s", local.Doc, refDoc)
+		t.Errorf("the version after a fetched version belongs to %s, want %s", local.Doc, refDoc)
 	}
 	if got, want := ids(headsOf(t, s)), []string{local.ID, VersionID(other)}; !reflect.DeepEqual(got, want) {
 		t.Errorf("the heads are %v, want %v", got, want)
@@ -107,48 +106,42 @@ func TestUnionOfCopyAndOutbox(t *testing.T) {
 	}
 }
 
-func TestVersionInBothTakesTheCopy(t *testing.T) {
+func TestVersionInsertedTwiceKeepsTheFirstRow(t *testing.T) {
 	s := newStore(t)
 	local := write(t, s, Change{Doc: refDoc, Kind: "memory", Name: "atanas", Body: []byte("hello\n"), Reason: "local", Session: "claude:1"})
-	shared := local
-	shared.Reason, shared.Machine, shared.Session, shared.Time = "shared", "elsewhere", "codex:2", 1
-	fillCopy(t, s, []Version{shared}, "hello\n")
+	theirs := local
+	theirs.Reason, theirs.Machine, theirs.Session, theirs.Time = "theirs", "elsewhere", "codex:2", 1
+	fetched(t, s, []Version{theirs}, "hello\n")
 
-	if got := headsOf(t, s); len(got) != 1 || !reflect.DeepEqual(got[0], shared) {
-		t.Errorf("the heads are %+v, want the row of the copy %+v", got, shared)
+	if got := headsOf(t, s); len(got) != 1 || !reflect.DeepEqual(got[0], local) {
+		t.Errorf("the heads are %+v, want the first row %+v", got, local)
 	}
 	h, err := s.History(refDoc)
-	if err != nil || len(h) != 1 || !reflect.DeepEqual(h[0], shared) {
-		t.Errorf("the history is %+v, %v; want the row of the copy %+v", h, err, shared)
+	if err != nil || len(h) != 1 || !reflect.DeepEqual(h[0], local) {
+		t.Errorf("the history is %+v, %v; want the first row %+v", h, err, local)
 	}
 }
 
-func TestReplacedCopyIsReadAnew(t *testing.T) {
-	s := newStore(t)
-	a := Fields{Doc: refDoc, Kind: "memory", Name: "a", Body: helloHash}
-	b := Fields{Doc: "ffeeddccbbaa99887766554433221100", Kind: "memory", Name: "b", Body: helloHash}
-	fillCopy(t, s, []Version{{ID: VersionID(a), Fields: a, Machine: "m", Time: 1}}, "hello\n")
-	if got := ids(headsOf(t, s)); !reflect.DeepEqual(got, []string{VersionID(a)}) {
-		t.Fatalf("the heads of the first copy are %v, want %s", got, VersionID(a))
-	}
-
-	replacement := filepath.Join(t.TempDir(), copyFile)
-	makeCopy(t, replacement, []Version{{ID: VersionID(b), Fields: b, Machine: "m", Time: 1}})
-	if err := os.Rename(replacement, filepath.Join(s.dir, copyFile)); err != nil {
+func TestReopenedStoreReadsItsRows(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "memcore")
+	s, err := Open(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(headsOf(t, s)); !reflect.DeepEqual(got, []string{VersionID(b)}) {
-		t.Errorf("the heads of the replaced copy are %v, want %s", got, VersionID(b))
-	}
-	if _, err := s.Body(helloHash); !errors.Is(err, ErrNotFound) {
-		t.Errorf("Body of a hash that only the first copy held returned %v, want ErrNotFound", err)
-	}
-
-	if err := os.Remove(filepath.Join(s.dir, copyFile)); err != nil {
+	v := write(t, s, first("memory", "a", "hello\n"))
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := headsOf(t, s); len(got) != 0 {
-		t.Errorf("the heads without a copy are %v, want none", ids(got))
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := headsOf(t, s); len(got) != 1 || !reflect.DeepEqual(got[0], v) {
+		t.Errorf("the heads of the reopened store are %+v, want %+v", got, v)
+	}
+	if b, err := s.Body(v.Body); err != nil || string(b) != "hello\n" {
+		t.Errorf("the body of the reopened store is %q, %v; want hello", b, err)
 	}
 }
 
@@ -162,7 +155,7 @@ func TestMoveKeepsOneBodyAndRendersTheName(t *testing.T) {
 	if v2.Body != v1.Body || v2.Doc != v1.Doc {
 		t.Errorf("the move has the body %s of the document %s, want the body %s of %s", v2.Body, v2.Doc, v1.Body, v1.Doc)
 	}
-	if n := count(t, outbox(t, s), "content"); n != 1 {
+	if n := count(t, dbOf(t, s), "content"); n != 1 {
 		t.Errorf("content holds %d bodies, want 1", n)
 	}
 	if got := headsOf(t, s); len(got) != 1 || got[0].ID != v2.ID {

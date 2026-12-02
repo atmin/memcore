@@ -276,7 +276,7 @@ func TestImportLeavesAGitRepoUntouched(t *testing.T) {
 			t.Errorf("the import added %s", p)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dir, "outbox.db")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "memory.db")); err != nil {
 		t.Errorf("the import made no store in MEMCORE_HOME: %v", err)
 	}
 }

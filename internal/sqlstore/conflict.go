@@ -2,7 +2,6 @@ package sqlstore
 
 import (
 	"cmp"
-	"database/sql"
 	"fmt"
 	"maps"
 	"slices"
@@ -73,14 +72,7 @@ func (v Version) at(level, kind, name string) bool {
 // document holds the path, or when its document is forgotten. It returns a *ConflictError when two documents
 // hold the path, or when the document of the path has two or more heads.
 func (s *Store) Head(level, kind, name string) (Version, error) {
-	cp, err := s.openCopy()
-	if err != nil {
-		return Version{}, fmt.Errorf("read the head of %s: %w", where(level, kind, name), err)
-	}
-	if cp != nil {
-		defer cp.Close()
-	}
-	docs, err := docsAt(s.db, cp, level, kind, name)
+	docs, err := docsAt(s.db, level, kind, name)
 	if err != nil {
 		return Version{}, fmt.Errorf("read the head of %s: %w", where(level, kind, name), err)
 	}
@@ -179,29 +171,15 @@ func (d docHeads) forgotten(level, kind, name string) []string {
 	return out
 }
 
-// docsAt returns the heads of each document that has a version at the path of level, kind and name, from the
-// outbox and the copy, which may be nil.
-func docsAt(outbox querier, cp *sql.DB, level, kind, name string) (docHeads, error) {
-	const where = `level = ? AND kind = ? AND name = ?`
-	at, err := joinVersions(outbox, cp, where, level, kind, name)
+// docsAt returns the heads of each document that has a head at the path of level, kind and name, from the
+// table head. Each document lists its heads the newest first.
+func docsAt(q querier, level, kind, name string) (docHeads, error) {
+	hs, err := queryVersions(q, headsQuery+`head.doc IN (SELECT doc FROM head WHERE level = ? AND kind = ? AND name = ?)`, level, kind, name)
 	if err != nil {
-		return nil, err
-	}
-	var docs []any
-	for _, v := range at {
-		if !slices.Contains(docs, any(v.Doc)) {
-			docs = append(docs, v.Doc)
-		}
+		return nil, fmt.Errorf("read the heads at %s: %w", where(level, kind, name), err)
 	}
 	out := docHeads{}
-	if len(docs) == 0 {
-		return out, nil
-	}
-	all, err := joinVersions(outbox, cp, `doc IN (?`+strings.Repeat(", ?", len(docs)-1)+`)`, docs...)
-	if err != nil {
-		return nil, err
-	}
-	for _, h := range heads(all) {
+	for _, h := range hs {
 		out[h.Doc] = append(out[h.Doc], h)
 	}
 	for doc := range out {

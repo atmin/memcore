@@ -1,6 +1,6 @@
-// Package sqlstore stores documents as immutable versions in SQLite files: a local outbox that takes each write,
-// and a copy of the shared database that only reads use. Only the commands import and export use it, with
-// MEMCORE_STORE=sqlite. At the cutover it replaces the package store.
+// Package sqlstore stores documents as immutable versions in one SQLite file of each machine, memory.db, which
+// holds every row. Only the commands import and export use it, with MEMCORE_STORE=sqlite.
+// At the cutover it replaces the package store.
 package sqlstore
 
 import (
