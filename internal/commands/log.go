@@ -57,8 +57,12 @@ func Late(name string, args []string) bool {
 }
 
 // Run runs one command of the table, then appends its event to the use log of the memory repo.
-// A command outside a memory repo, such as a failed init, logs nothing.
+// A command outside a memory repo, such as a failed init, logs nothing. A command of the SQLite store runs
+// before Run locates the memory repo, and Run does nothing else for it.
 func Run(env Env, name string, args []string) error {
+	if run, ok := sqlCommand(name); ok {
+		return run(env, args)
+	}
 	var cmd *Command
 	for _, c := range Table() {
 		if c.Name == name {

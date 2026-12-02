@@ -236,6 +236,7 @@ var walkAllowed = map[string]string{
 	// Other directories.
 	"internal/commands/init.go::isEmpty":          "checks the directory that init clones into",
 	"internal/commands/accepted.go::syncAccepted": "reads the checkout of the accepted history",
+	"internal/commands/sqlimport.go::importTree":  "walks a tree for the SQLite store, with no git, by the ignore list of init",
 	// The reads of a named path, which find the spelling of a path that a caller names.
 	"internal/commands/reads.go::spelling":  "reads a named path, to find its spelling on disk",
 	"internal/commands/paths.go::exactCase": "reads a named path, to check its case on disk",
