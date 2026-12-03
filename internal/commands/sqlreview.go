@@ -14,8 +14,8 @@ import (
 const nothingToReview = "Nothing waits for a review.\n"
 
 // runSQLReview prints what waits for the person in the SQLite store: each head of a kind that waits that is not
-// accepted, with its changes against the accepted version of its document, each conflict, and the line about old
-// undelivered versions. It prints one line when nothing waits.
+// accepted, with its changes against the accepted version of its document, each conflict, each object that the
+// last sync refused, and the line about old undelivered versions. It prints one line when nothing waits.
 func runSQLReview(env Env, args []string) error {
 	if len(args) != 0 {
 		return usageErr("usage: memcore review, with " + storeSwitch + "=sqlite")
@@ -64,6 +64,22 @@ func reviewText(s *sqlstore.Store, dir string) (string, error) {
 		fmt.Fprintf(&b, "The store has %d conflicts:\n", len(cs))
 		for _, c := range cs {
 			fmt.Fprintf(&b, "- %s.\n", (&sqlstore.ConflictError{Conflict: c}).Error())
+		}
+		blocks = append(blocks, b.String())
+	}
+	refused, err := s.Refused()
+	if err != nil {
+		return "", err
+	}
+	if len(refused) > 0 {
+		var b strings.Builder
+		noun := "objects"
+		if len(refused) == 1 {
+			noun = "object"
+		}
+		fmt.Fprintf(&b, "The last sync refused %d %s:\n", len(refused), noun)
+		for _, o := range refused {
+			fmt.Fprintf(&b, "- %s, with the class %s\n", o.Key, o.Class)
 		}
 		blocks = append(blocks, b.String())
 	}

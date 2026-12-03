@@ -18,6 +18,8 @@ import (
 //     each of them.
 //   - ingested holds the bucket key of each object that a fetch inserted or that the machine wrote itself, with the
 //     count of its plain bytes, and ingested_body the hash of each body that the object held.
+//   - refused holds each object that the last sync whose fetch ended refused: its key, the class of its reason and
+//     the time of that sync.
 //
 // The index version_body finds the kinds of a body, for its summaries.
 const syncSchema = `
@@ -27,6 +29,7 @@ CREATE TABLE IF NOT EXISTS outgoing_row (name TEXT NOT NULL, tbl TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS ingested (name TEXT PRIMARY KEY NOT NULL, plain INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS ingested_body (name TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (name, hash));
 CREATE INDEX IF NOT EXISTS ingested_body_hash ON ingested_body (hash);
+CREATE TABLE IF NOT EXISTS refused (key TEXT PRIMARY KEY NOT NULL, class TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS version_body ON version (body, kind);
 `
 
@@ -962,4 +965,62 @@ func (s *Store) SawKeyNumber(n uint32) error {
 		return fmt.Errorf("record the seen key number %d: %w", n, err)
 	}
 	return nil
+}
+
+// RefusedObject is an object of the bucket that a sync refused: its key, the class of the reason, and the time of
+// the sync.
+type RefusedObject struct {
+	Key   string
+	Class string
+	Time  int64 // in nanoseconds since the Unix epoch
+}
+
+// SetRefused replaces the rows of the local table refused with objects, in one transaction. An object listed twice
+// gives one row.
+func (s *Store) SetRefused(objects []RefusedObject) error {
+	if err := s.setRefused(objects); err != nil {
+		return fmt.Errorf("record %d refused objects: %w", len(objects), err)
+	}
+	return nil
+}
+
+func (s *Store) setRefused(objects []RefusedObject) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM refused`); err != nil {
+		return fmt.Errorf("remove the old rows: %w", err)
+	}
+	for _, o := range objects {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO refused (key, class, time) VALUES (?, ?, ?)`, o.Key, o.Class, o.Time); err != nil {
+			return fmt.Errorf("insert %s: %w", o.Key, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+// Refused returns the rows of the local table refused, ordered by key.
+func (s *Store) Refused() ([]RefusedObject, error) {
+	rows, err := s.db.Query(`SELECT key, class, time FROM refused ORDER BY key`)
+	if err != nil {
+		return nil, fmt.Errorf("read the refused objects: %w", err)
+	}
+	var out []RefusedObject
+	for rows.Next() {
+		var o RefusedObject
+		if err := rows.Scan(&o.Key, &o.Class, &o.Time); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read the refused objects: %w", err)
+		}
+		out = append(out, o)
+	}
+	if err := closeRows(rows); err != nil {
+		return nil, fmt.Errorf("read the refused objects: %w", err)
+	}
+	return out, nil
 }

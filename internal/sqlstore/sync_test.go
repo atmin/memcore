@@ -1828,3 +1828,30 @@ func TestCutRowsCutsAsADelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestSetRefusedReplacesTheRows(t *testing.T) {
+	s := newStore(t)
+	if got, err := s.Refused(); err != nil || len(got) != 0 {
+		t.Fatalf("Refused of a new store returned %v, %v", got, err)
+	}
+	first := []RefusedObject{{Key: "live/b", Class: "rows", Time: 2}, {Key: "live/a", Class: "seal", Time: 2}, {Key: "live/a", Class: "seal", Time: 2}}
+	if err := s.SetRefused(first); err != nil {
+		t.Fatal(err)
+	}
+	want := []RefusedObject{{Key: "live/a", Class: "seal", Time: 2}, {Key: "live/b", Class: "rows", Time: 2}}
+	if got, err := s.Refused(); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("Refused returned %v, %v; want %v", got, err, want)
+	}
+	if err := s.SetRefused([]RefusedObject{{Key: "live/c", Class: "name", Time: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Refused(); err != nil || !reflect.DeepEqual(got, []RefusedObject{{Key: "live/c", Class: "name", Time: 3}}) {
+		t.Errorf("Refused after a second set returned %v, %v; want live/c alone", got, err)
+	}
+	if err := s.SetRefused(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Refused(); err != nil || len(got) != 0 {
+		t.Errorf("Refused after an empty set returned %v, %v; want none", got, err)
+	}
+}

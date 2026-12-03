@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atmin/memcore/internal/bucket"
 	"github.com/atmin/memcore/internal/guards"
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
@@ -709,4 +710,82 @@ func TestReviseAfterAMergeOfAnAcceptedConflict(t *testing.T) {
 	if got := showT(t, "bin/check"); got != revised {
 		t.Errorf("show prints\n%s\nwant\n%s", got, revised)
 	}
+}
+
+// refusedStore connects a new store to a bucket folder that holds a malformed object, and returns the folder of
+// the store, the bucket and the key of the object.
+func refusedStore(t *testing.T) (string, *bucket.Folder, string) {
+	t.Helper()
+	newHome(t)
+	dir := sqlEnv(t)
+	k := syncKey(1, 0x21)
+	folder, b := syncFolder(t, k)
+	connectT(t, dir, folder)
+	return dir, b, putMalformed(t, b, k, "not-a-hash")
+}
+
+// refusedLine is the line of review for the refused object key of the class rows.
+func refusedLine(key string) string {
+	return "- " + key + ", with the class rows\n"
+}
+
+func TestReviewListsARefusedObject(t *testing.T) {
+	dir, _, bad := refusedStore(t)
+	syncT(t, dir)
+
+	if got, want := reviewT(t), "The last sync refused 1 object:\n"+refusedLine(bad); got != want {
+		t.Errorf("review prints\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestASyncThatRefusesNothingClearsTheList(t *testing.T) {
+	dir, b, bad := refusedStore(t)
+	syncT(t, dir)
+	wantIn(t, "review", reviewT(t), refusedLine(bad))
+	if err := b.Delete(t.Context(), bad); err != nil {
+		t.Fatal(err)
+	}
+
+	syncT(t, dir)
+
+	if out := reviewT(t); out != nothingWaits {
+		t.Errorf("review after a sync that refused nothing prints\n%s\nwant\n%s", out, nothingWaits)
+	}
+}
+
+func TestAFetchThatDidNotEndKeepsTheList(t *testing.T) {
+	dir, b, bad := refusedStore(t)
+	syncT(t, dir)
+	withBucket(t, &hookedBucket{Bucket: b, list: func(string) error { return errors.New("the bucket is down") }})
+
+	if out, err := runSync(t, dir); err == nil {
+		t.Fatalf("a sync whose fetch failed returned no error\n%s", out)
+	}
+
+	wantIn(t, "review", reviewT(t), refusedLine(bad))
+}
+
+func TestReviewListsAnObjectThatACompactionRefused(t *testing.T) {
+	newHome(t)
+	dir := sqlEnv(t)
+	folder, b := syncFolder(t, syncKey(1, 0x21))
+	connectT(t, dir, folder)
+	deliverMany(t, b, 1)
+	syncT(t, dir)
+	live := listKeys(t, b, "live/")
+	if len(live) != 1 {
+		t.Fatalf("the bucket holds the live objects %v, want one", live)
+	}
+	// The fetch read the object, so only the compaction reads its new bytes.
+	if err := b.Put(t.Context(), live[0], []byte("not an object")); err != nil {
+		t.Fatal(err)
+	}
+	deliverMany(t, b, 64)
+
+	syncT(t, dir)
+
+	if lines := syncLogLines(t, dir); !strings.Contains(lines[len(lines)-1], "; refused "+live[0]) {
+		t.Fatalf("the compaction refused nothing: sync.log holds %q", lines)
+	}
+	wantIn(t, "review", reviewT(t), "The last sync refused 1 object:\n", "- "+live[0]+", with the class ")
 }

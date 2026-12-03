@@ -110,6 +110,7 @@ func TestOpenCreatesTheSchema(t *testing.T) {
 		"outgoing_row":  {"name", "tbl", "key"},
 		"ingested":      {"name", "plain"},
 		"ingested_body": {"name", "hash"},
+		"refused":       {"key", "class", "time"},
 	}
 	for table, columns := range want {
 		rows, err := db.Query("SELECT name FROM pragma_table_info(?) ORDER BY cid", table)

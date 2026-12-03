@@ -115,9 +115,9 @@ type syncStop struct {
 }
 
 // syncOnce runs one sync of the store in dir with the bucket of cfg, or stops at cfgErr, the error of the read of
-// cfg. It returns the report of the steps that it ran, and the stop of the step that failed.
-func syncOnce(ctx context.Context, dir string, cfg bucketConfig, cfgErr error) (mailbox.Report, *syncStop) {
-	var total mailbox.Report
+// cfg. It returns the report of the steps that it ran, and the stop of the step that failed. After a fetch that
+// ended, the refused objects of the run replace those of the store.
+func syncOnce(ctx context.Context, dir string, cfg bucketConfig, cfgErr error) (total mailbox.Report, stop *syncStop) {
 	if cfgErr != nil {
 		return total, stopOf("keys", cfgErr, nil)
 	}
@@ -142,6 +142,15 @@ func syncOnce(ctx context.Context, dir string, cfg bucketConfig, cfgErr error) (
 	if err != nil {
 		return total, stopOf("fetch", err, req)
 	}
+	if fetched.Ended {
+		// A fetch that ended read every object, so the refused objects of the whole run replace the list that review
+		// prints, also those of a compaction, and also after a later step failed.
+		defer func() {
+			if err := st.SetRefused(refusedObjects(total.Refused, time.Now())); err != nil && stop == nil {
+				stop = &syncStop{"fetch", classOf(err)}
+			}
+		}()
+	}
 	delivered, err := mailbox.Deliver(ctx, st, req, root)
 	addReport(&total, delivered)
 	if err != nil {
@@ -155,6 +164,16 @@ func syncOnce(ctx context.Context, dir string, cfg bucketConfig, cfgErr error) (
 		}
 	}
 	return total, nil
+}
+
+// refusedObjects returns the rows of the table refused for the refused objects rs of a sync at now. A row holds no
+// text of the reason, as the line of sync.log does.
+func refusedObjects(rs []mailbox.Refused, now time.Time) []sqlstore.RefusedObject {
+	var out []sqlstore.RefusedObject
+	for _, r := range rs {
+		out = append(out, sqlstore.RefusedObject{Key: r.Key, Class: r.Class, Time: now.UnixNano()})
+	}
+	return out
 }
 
 // addReport adds the counts and the refused objects of r to total.
