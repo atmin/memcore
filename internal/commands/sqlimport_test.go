@@ -157,7 +157,7 @@ var storeCommandNames = []string{"orient", "show", "history", "search", "remembe
 
 // storeHelpNames are the commands of the SQLite store that help lists, in its order: those of orient, and the
 // rare ones after draft.
-var storeHelpNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "post", "verify", "review", "accept", "import", "export", "init", "join"}
+var storeHelpNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "post", "wait", "verify", "review", "accept", "import", "export", "init", "join"}
 
 func TestSwitchOffHidesTheCommands(t *testing.T) {
 	_, repo, _ := newMemory(t)

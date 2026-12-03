@@ -35,6 +35,7 @@ func storeCommands() []Command {
 		{Name: "move", Args: "<path or name> <new name or path> --reason <text>", Does: "Renames a memory, a note or a plan, or moves it to a topic folder or another level, and rewrites every link to it in the same write.", Run: runSQLMove},
 		{Name: "draft", Args: "<kind> [<name>]", Does: "Starts a plan, a note, a script, a helper, a skill, a topic folder, a conventions file or a glossary from its template, and stores it.", Run: runSQLDraft},
 		{Name: "post", Args: "<note> --as <participant> [--to <participant>] [--re <number>]", Does: "Appends a post that it reads from standard input to a note, and stores it.", Rare: true, Run: runSQLPost},
+		{Name: "wait", Args: "<note> --as <participant> [--limit <seconds>]", Does: "Blocks until a post of a note addresses the participant, then prints each unread post.", Rare: true, Run: runSQLWait},
 		{Name: "verify", Args: "<path>", Does: "Checks a document, or every document under a path of the store, for dead references and forbidden words.", Run: runSQLVerify},
 		{Name: "review", Does: "Prints what waits for the person: each skill, script and conventions file that is not accepted, with its changed lines, and each conflict.", More: "It prints one line when nothing waits.", Run: runSQLReview},
 		{Name: "accept", Args: "<version> [<version> ...]", Does: "Accepts the versions that review lists, so orient and show print them.", More: "Only the person runs it. It takes a version id as review prints it, and accepts nothing when it refuses one.", Yours: true, Run: runSQLAccept},
@@ -67,6 +68,30 @@ The parts "to" and "re" are optional. The number is the highest number in the no
 nobody. The text holds no post heading. For example:
 
   echo "Is the API stable?" | memcore post notes/api-review.md --as fable --to astra
+`,
+	"wait": `memcore wait <note> --as <participant> [--limit <seconds>]
+
+Blocks until a post of a note addresses the participant, then prints each unread post.
+It prints the note from the first unread post to the end, and returns.
+
+A post is unread when it comes after the last post that wait printed to the participant.
+Before the first wait, a post is unread when it comes after the last post of the participant.
+Only a post with --to <participant> by another participant ends the wait.
+
+wait reads the posts of the head of the note in the store. Without a post that ends the
+wait, it reads the note again each second. After --limit seconds, 100 by default and 3600
+at most, it prints one line that says to run it again, and returns no error. So a tool call
+of an agent that runs wait needs a timeout above the limit.
+
+A participant in a discussion runs this loop:
+
+  1. memcore post addresses the others.
+  2. memcore wait gets their answers.
+  3. memcore post answers what wait printed, and the loop starts again.
+
+For example:
+
+  memcore wait notes/api-review.md --as astra
 `,
 }
 
