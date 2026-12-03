@@ -92,7 +92,7 @@ func TestOrientListsTheCommandsOfTheStore(t *testing.T) {
 		t.Errorf("the first line %q does not name the folder of the store %s", first, tilde(dir))
 	}
 	header, _, _ := strings.Cut(out, "Follow the voice skill")
-	wantStoreCommands(t, header)
+	wantStoreCommands(t, header, storeCommandNames)
 	if strings.Contains(out, "[unreviewed]") {
 		t.Errorf("orient prints the label [unreviewed]:\n%s", out)
 	}
@@ -109,9 +109,9 @@ func TestOrientListsTheCommandsOfTheStore(t *testing.T) {
 	}
 }
 
-// wantStoreCommands checks that print lists the seventeen commands of the store, in order, and that no line names a
+// wantStoreCommands checks that print lists the commands want of the store, in order, and that no line names a
 // command of the git store alone, such as push or ui.
-func wantStoreCommands(t *testing.T, print string) {
+func wantStoreCommands(t *testing.T, print string, want []string) {
 	t.Helper()
 	var listed []string
 	for _, line := range strings.Split(print, "\n") {
@@ -120,8 +120,8 @@ func wantStoreCommands(t *testing.T, print string) {
 			listed = append(listed, name)
 		}
 	}
-	if len(storeCommandNames) != 17 || strings.Join(listed, ",") != strings.Join(storeCommandNames, ",") {
-		t.Errorf("the print lists the commands %v, want the seventeen %v:\n%s", listed, storeCommandNames, print)
+	if len(storeCommandNames) != 17 || strings.Join(listed, ",") != strings.Join(want, ",") {
+		t.Errorf("the print lists the commands %v, want the %d commands %v:\n%s", listed, len(want), want, print)
 	}
 	gitOnly := regexp.MustCompile(`\b(push|recover|drop|ui)\b`)
 	for _, line := range strings.Split(print, "\n") {
@@ -140,7 +140,7 @@ func TestHelpListsTheCommandsOfTheStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("help: %v\n%s", err, out)
 	}
-	wantStoreCommands(t, out)
+	wantStoreCommands(t, out, storeHelpNames)
 }
 
 func TestHelpOfAWriteCommandIsTheLongText(t *testing.T) {

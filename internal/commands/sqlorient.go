@@ -21,7 +21,7 @@ import (
 var writeCommands = []string{"remember", "revise", "forget", "move", "draft", "verify"}
 
 // storeCommands returns the commands that work on the SQLite store, in the order that orient and help print
-// them. The switch MEMCORE_STORE=sqlite turns them on.
+// them. orient leaves out a rare command. The switch MEMCORE_STORE=sqlite turns them on.
 func storeCommands() []Command {
 	return []Command{
 		{Name: "orient", Does: "Shows these commands, the voice and the indexes from the working directory up to the root.", Run: runSQLOrient},
@@ -34,6 +34,7 @@ func storeCommands() []Command {
 		{Name: "purge", Args: "<path>@<version> | doc:<id>@<version>", Does: "Removes the body of a version for good, after the person confirms at the terminal.", More: "Only the person runs it. It lists every version that names the body, with its reason, and keeps the version rows.", Yours: true, Run: runSQLPurge},
 		{Name: "move", Args: "<path or name> <new name or path> --reason <text>", Does: "Renames a memory, a note or a plan, or moves it to a topic folder or another level, and rewrites every link to it in the same write.", Run: runSQLMove},
 		{Name: "draft", Args: "<kind> [<name>]", Does: "Starts a plan, a note, a script, a helper, a skill, a topic folder, a conventions file or a glossary from its template, and stores it.", Run: runSQLDraft},
+		{Name: "post", Args: "<note> --as <participant> [--to <participant>] [--re <number>]", Does: "Appends a post that it reads from standard input to a note, and stores it.", Rare: true, Run: runSQLPost},
 		{Name: "verify", Args: "<path>", Does: "Checks a document, or every document under a path of the store, for dead references and forbidden words.", Run: runSQLVerify},
 		{Name: "review", Does: "Prints what waits for the person: each skill, script and conventions file that is not accepted, with its changed lines, and each conflict.", More: "It prints one line when nothing waits.", Run: runSQLReview},
 		{Name: "accept", Args: "<version> [<version> ...]", Does: "Accepts the versions that review lists, so orient and show print them.", More: "Only the person runs it. It takes a version id as review prints it, and accepts nothing when it refuses one.", Yours: true, Run: runSQLAccept},
@@ -44,9 +45,34 @@ func storeCommands() []Command {
 	}
 }
 
+// storeHelps holds the long help of each command of the SQLite store whose help of the git store names a commit:
+// the text of helps, true for the store.
+var storeHelps = map[string]string{
+	"post": `memcore post <note> --as <participant> [--to <participant>] [--re <number>] < text
+
+Appends one post to a note, and stores it. The text of the post comes from standard input.
+A note with posts is a discussion, and memcore draft note starts the note. memcore writes
+the heading of each post, with its number and the local time to the minute:
+
+  ## <number> - <author> - <YYYY-MM-DD HH:MM> - to <name>, <name> - re <number>
+
+The parts "to" and "re" are optional. The number is the highest number in the note plus one.
+
+  --as <participant>  the author, such as fable: lower case letters and digits, in groups
+                      joined by one hyphen, 32 characters at most
+  --to <participant>  a participant whom the post addresses; it may repeat
+  --re <number>       the post that this one answers, which must exist
+
+--to wakes a participant who runs memcore wait on the note. A post with no --to wakes
+nobody. The text holds no post heading. For example:
+
+  echo "Is the API stable?" | memcore post notes/api-review.md --as fable --to astra
+`,
+}
+
 // runSQLHelp lists the commands of the SQLite store, or prints the help of one. A write command takes the input of
-// the git store, so it prints the long text of the git store. For a command of the git store alone, it prints the
-// help of the git store.
+// the git store, so it prints the long text of the git store. A command of storeHelps prints its long text for the
+// store. For a command of the git store alone, it prints the help of the git store.
 func runSQLHelp(env Env, args []string) error {
 	if len(args) > 1 {
 		return usageErr("usage: memcore help [<command>]")
@@ -59,6 +85,9 @@ func runSQLHelp(env Env, args []string) error {
 			text := fmt.Sprintf("memcore %s\n\n%s\n", strings.TrimSpace(c.Name+" "+c.Args), c.Text())
 			if slices.Contains(writeCommands, c.Name) {
 				text = help(c)
+			}
+			if h, ok := storeHelps[c.Name]; ok {
+				text = h
 			}
 			_, err := io.WriteString(env.Out, text)
 			return err
@@ -149,6 +178,9 @@ func sqlOrientation(s *sqlstore.Store, cwd string) (orientText, error) {
 	fmt.Fprintf(&w, "memcore keeps the long-term memory of your agents, in %s. Touch it only through these commands:\n", tilde(dir))
 	fmt.Fprintln(&w)
 	for _, c := range storeCommands() {
+		if c.Rare {
+			continue // help lists it
+		}
 		fmt.Fprintf(&w, "  memcore %-20s %s\n", strings.TrimSpace(c.Name+" "+c.Args), c.Does)
 	}
 	fmt.Fprintln(&w)

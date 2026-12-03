@@ -56,6 +56,7 @@ func TestACommandStartsASync(t *testing.T) {
 		{[]string{"move", "fact", "renamed", "--reason", "a test"}, ""},
 		{[]string{"forget", "renamed", "--reason", "a test"}, ""},
 		{[]string{"draft", "note", "idea", "--description", "Read when you have an idea."}, ""},
+		{[]string{"post", "notes/idea.md", "--as", "fable"}, "Is the idea good?"},
 		{[]string{"verify", "memories"}, ""},
 		{[]string{"review"}, ""},
 		{[]string{"accept", "abcdef123456"}, ""},
