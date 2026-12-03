@@ -296,7 +296,8 @@ func (a *Archive) Superseded() ([]string, error) {
 // family holds lines as its first lines, it adds nothing. Else, when transcripts of the family are the first lines
 // of lines, the longest gets the rest, and the one stored first of two of the same length. Else the lines become a
 // new transcript: under key when no transcript holds it, and else under <key without .jsonl>.<SHA-256 of the
-// content>.jsonl. Then it merges the family.
+// content>.jsonl. Then it merges the family. When the root of key is removed, it stores nothing, records nothing,
+// and returns ErrRemoved.
 func (a *Archive) Receive(name, key string, h Header, lines []Line) (added int, err error) {
 	if len(lines) == 0 {
 		return 0, errors.New("receive a transcript: no line")
@@ -311,6 +312,13 @@ func (a *Archive) Receive(name, key string, h Header, lines []Line) (added int, 
 		}
 	}()
 	root := Root(key)
+	removed, err := isRemoved(tx, root)
+	if err != nil {
+		return 0, err
+	}
+	if removed {
+		return 0, ErrRemoved
+	}
 	family, err := candidates(tx, root)
 	if err != nil {
 		return 0, err
@@ -471,9 +479,9 @@ func hasPrefix(lines, prefix []Line) bool {
 	return len(prefix) <= len(lines) && equalLines(lines[:len(prefix)], prefix)
 }
 
-// moveRows moves the rows of object and of source_file of the key from to the key to.
+// moveRows moves the rows of object under session/ and the rows of source_file of the key from to the key to.
 func moveRows(tx *sql.Tx, from, to string) error {
-	if _, err := tx.Exec(`UPDATE object SET key = ? WHERE key = ?`, to, from); err != nil {
+	if _, err := tx.Exec(`UPDATE object SET key = ?1 WHERE key = ?2 AND substr(name, 1, length(?3)) = ?3`, to, from, SessionFolder); err != nil {
 		return fmt.Errorf("move the rows of the objects of a transcript: %w", err)
 	}
 	if _, err := tx.Exec(`UPDATE source_file SET key = ? WHERE key = ?`, to, from); err != nil {

@@ -24,9 +24,11 @@ import (
 const File = "archive.db"
 
 // schema creates the tables of the archive. It is idempotent. line_fts indexes the column text of the table line,
-// and holds no copy of it. object holds the state of the sync of transcripts: each transcript object of the bucket
-// that this machine put or ingested, with its folder in the name, the key of the local transcript that holds its
-// lines, the count of its lines, and whether this machine put it.
+// and holds no copy of it. object holds the state of the sync of transcripts: each object under session/ or
+// removed/ of the bucket that this machine put or ingested, with its folder in the name, and whether this machine
+// put it. For a transcript object, key is the key of the local transcript that holds its lines, and lines is their
+// count. For a removal object, key is the removed root, and lines is 0. removed holds each removed root, the
+// smallest time of its removal in nanoseconds, and whether the cleanup of the files ended.
 const schema = `
 CREATE TABLE IF NOT EXISTS transcript (
   id INTEGER PRIMARY KEY,
@@ -64,6 +66,11 @@ CREATE TABLE IF NOT EXISTS object (
 );
 CREATE INDEX IF NOT EXISTS object_key ON object (key);
 CREATE INDEX IF NOT EXISTS source_file_key ON source_file (key);
+CREATE TABLE IF NOT EXISTS removed (
+  key TEXT PRIMARY KEY NOT NULL,
+  time INTEGER NOT NULL,
+  scrubbed INTEGER NOT NULL
+);
 `
 
 // Header is the first line of a trimmed transcript.
@@ -210,7 +217,8 @@ func Parse(trimmed []byte) (Header, []Line, error) {
 // under <key without .jsonl>.<SHA-256 of the trimmed content>.jsonl.
 //
 // It stores state, the state of the source file, with the key of the transcript, in the same transaction as the
-// lines and their index. A nil state stores none.
+// lines and their index. A nil state stores none. When the root of key is removed, it adds no line, and stores only
+// state, with key, so the next pass skips the unchanged file.
 func (a *Archive) Append(key string, h Header, lines []Line, state *SourceFile) (added int, err error) {
 	if len(lines) == 0 {
 		return 0, fmt.Errorf("append to %s: no line", key)
@@ -224,6 +232,23 @@ func (a *Archive) Append(key string, h Header, lines []Line, state *SourceFile) 
 			tx.Rollback()
 		}
 	}()
+	removed, err := isRemoved(tx, Root(key))
+	if err != nil {
+		return 0, err
+	}
+	if removed {
+		if state != nil {
+			s := *state
+			s.Key = key
+			if err := setSourceFile(tx, s); err != nil {
+				return 0, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, fmt.Errorf("store the state of a source file: %w", err)
+		}
+		return 0, nil
+	}
 	cands, err := candidates(tx, key)
 	if err != nil {
 		return 0, err
@@ -293,10 +318,10 @@ func (a *Archive) Append(key string, h Header, lines []Line, state *SourceFile) 
 
 // candidates returns the transcripts that lines with key may extend, the transcript of key first, then the others
 // in the order of their store.
-func candidates(tx *sql.Tx, key string) ([]Transcript, error) {
+func candidates(q querier, key string) ([]Transcript, error) {
 	base := strings.TrimSuffix(key, ".jsonl") + "."
 	// The keys that start with base sort between base and base with its last character, the dot, raised by one.
-	rows, err := tx.Query(`SELECT `+transcriptColumns+` FROM transcript WHERE key = ? OR (key > ? AND key < ?) ORDER BY key != ?, id`,
+	rows, err := q.Query(`SELECT `+transcriptColumns+` FROM transcript WHERE key = ? OR (key > ? AND key < ?) ORDER BY key != ?, id`,
 		key, base, base[:len(base)-1]+"/", key)
 	if err != nil {
 		return nil, fmt.Errorf("read the transcripts of %s: %w", key, err)
