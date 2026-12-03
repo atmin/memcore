@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -604,13 +605,32 @@ func take(t *testing.T, s *Store) int {
 	return n
 }
 
-// outgoingRows returns the decoded rows of each outgoing object of s, which plainSeal sealed.
-func outgoingRows(t *testing.T, s *Store) []RowSet {
+// allOutgoing returns the outgoing objects of s, in the order of their build.
+func allOutgoing(t *testing.T, s *Store) []Object {
 	t.Helper()
-	objects, err := s.Outgoing()
+	rows, err := s.db.Query(`SELECT name, bytes FROM outgoing ORDER BY rowid`)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rows.Close()
+	var out []Object
+	for rows.Next() {
+		var o Object
+		if err := rows.Scan(&o.Name, &o.Bytes); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, o)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// outgoingRows returns the decoded rows of each outgoing object of s, which plainSeal sealed.
+func outgoingRows(t *testing.T, s *Store) []RowSet {
+	t.Helper()
+	objects := allOutgoing(t, s)
 	var out []RowSet
 	for _, o := range objects {
 		if o.Name != BodyHash(o.Bytes) {
@@ -654,10 +674,7 @@ func TestTakeOutgoingClearsTheMarks(t *testing.T) {
 	if len(sets) != 1 || !sameRows(sets[0], want) {
 		t.Errorf("the outgoing rows are %+v, want %+v", sets, want)
 	}
-	objects, err := s.Outgoing()
-	if err != nil {
-		t.Fatal(err)
-	}
+	objects := allOutgoing(t, s)
 	wantRows := sortedTexts(
 		objects[0].Name+" version "+v1.ID, objects[0].Name+" version "+v2.ID,
 		objects[0].Name+" content "+v1.Body, objects[0].Name+" content "+v2.Body,
@@ -705,25 +722,310 @@ func TestTakeOutgoingWithNoMarkWritesNothing(t *testing.T) {
 	}
 }
 
-func TestTakeOutgoingIsOneTransaction(t *testing.T) {
+func TestTakeOutgoingBuildsOneObjectInEachTransaction(t *testing.T) {
 	s := newStore(t)
+	var vs []Version
 	for _, name := range []string{"a", "b"} {
-		write(t, s, first("script", name, strings.Repeat(name, 20<<20)))
+		vs = append(vs, write(t, s, first("script", name, strings.Repeat(name, 20<<20))))
 	}
-	before := dumpAll(t, s)
 	calls := 0
 	failure := errors.New("the seal failed")
+	var kept []byte
 	_, err := s.TakeOutgoing(func(plain []byte) ([]byte, string, error) {
 		if calls++; calls == 2 {
 			return nil, "", failure
 		}
+		kept = bytes.Clone(plain)
 		return plainSeal(plain)
 	})
 	if !errors.Is(err, failure) || calls != 2 {
 		t.Fatalf("TakeOutgoing returned %v after %d seals, want the failure of the second seal", err, calls)
 	}
-	if after := dumpAll(t, s); !reflect.DeepEqual(after, before) {
-		t.Errorf("the failed TakeOutgoing changed the store")
+	objects := allOutgoing(t, s)
+	if len(objects) != 1 || !bytes.Equal(objects[0].Bytes, kept) {
+		t.Fatalf("the outgoing table holds %d objects after the failed seal, want the first object", len(objects))
+	}
+	first := decode(t, objects[0].Bytes)
+	if len(first.Bodies) != 1 {
+		t.Fatalf("the first object holds %d bodies, want 1", len(first.Bodies))
+	}
+	hash := BodyHash(first.Bodies[0])
+	if n := count(t, s.db, "outgoing_row WHERE name = ? AND tbl = 'content' AND key = ?", objects[0].Name, hash); n != 1 {
+		t.Errorf("outgoing_row holds %d rows of the first body, want 1", n)
+	}
+	var wantMarks []string
+	for _, v := range vs {
+		if v.Body != hash {
+			wantMarks = append(wantMarks, "content "+v.Body)
+		}
+		wantMarks = append(wantMarks, "version "+v.ID)
+	}
+	if got := marks(t, s); !reflect.DeepEqual(got, sortedTexts(wantMarks...)) {
+		t.Errorf("the marks after the failed seal are %v, want %v", got, sortedTexts(wantMarks...))
+	}
+}
+
+// mixedStore returns a store with bodies, sessions, purges, versions, a mark whose row is gone, and a purged body,
+// and the exportable rows of its marks.
+func mixedStore(t *testing.T) (*Store, RowSet) {
+	t.Helper()
+	s := newStore(t)
+	var rs RowSet
+	for i, name := range []string{"a", "b", "c", "d", "e"} {
+		body := strings.Repeat(name, (i+1)<<10)
+		c := first("memory", name, body)
+		c.Sessions = []string{"claude:" + name, "codex:" + name}
+		v := write(t, s, c)
+		rs.Bodies = append(rs.Bodies, []byte(body))
+		rs.Sessions = append(rs.Sessions, Provenance{Doc: v.Doc, Session: "claude:" + name}, Provenance{Doc: v.Doc, Session: "codex:" + name})
+		rs.Versions = append(rs.Versions, v)
+	}
+	leak := write(t, s, first("script", "leak", "secret\n"))
+	rs.Versions = append(rs.Versions, leak)
+	purge(t, s, leak.Body)
+	if _, err := s.db.Exec(`INSERT INTO undelivered (tbl, key) VALUES ('purged', ?)`, leak.Body); err != nil {
+		t.Fatal(err)
+	}
+	rs.Purges = append(rs.Purges, Purge{Hash: leak.Body, Time: 1})
+	if _, err := s.db.Exec(`INSERT INTO undelivered (tbl, key) VALUES ('version', ?)`, refOther); err != nil {
+		t.Fatal(err)
+	}
+	return s, rs
+}
+
+// withCut sets the size at which a delivery cuts to n for the test.
+func withCut(t *testing.T, n int) {
+	t.Helper()
+	old := objectCut
+	objectCut = n
+	t.Cleanup(func() { objectCut = old })
+}
+
+// sealedPlains runs TakeOutgoing with plainSeal, and returns the plain bytes of each object that it sealed.
+func sealedPlains(t *testing.T, s *Store) [][]byte {
+	t.Helper()
+	var plains [][]byte
+	if _, err := s.TakeOutgoing(func(plain []byte) ([]byte, string, error) {
+		plains = append(plains, bytes.Clone(plain))
+		return plainSeal(plain)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return plains
+}
+
+// encodedParts returns the plain bytes of each object that CutRows cuts from rs.
+func encodedParts(rs RowSet) [][]byte {
+	var out [][]byte
+	for _, part := range CutRows(rs) {
+		out = append(out, EncodeRows(part))
+	}
+	return out
+}
+
+func TestTakeOutgoingInPartsGivesTheSameBytes(t *testing.T) {
+	for _, cut := range []int{maxObjectRows, 4 << 10, 1} {
+		withCut(t, cut)
+		s, rs := mixedStore(t)
+		got := sealedPlains(t, s)
+		want := encodedParts(rs)
+		if len(got) != len(want) {
+			t.Fatalf("the cut %d: TakeOutgoing sealed %d objects, want %d", cut, len(got), len(want))
+		}
+		for i := range want {
+			if !bytes.Equal(got[i], want[i]) {
+				t.Errorf("the cut %d: the object %d differs from the encoding of its rows", cut, i)
+			}
+		}
+		if m := marks(t, s); len(m) != 0 {
+			t.Errorf("the cut %d: the marks after TakeOutgoing are %v, want none", cut, m)
+		}
+	}
+}
+
+func TestTakeOutgoingGoesOnAfterAFailedSeal(t *testing.T) {
+	withCut(t, 4<<10)
+	s, rs := mixedStore(t)
+	want := encodedParts(rs)
+	if len(want) < 3 {
+		t.Fatalf("the rows make %d objects, want at least 3", len(want))
+	}
+	var got [][]byte
+	calls := 0
+	failure := errors.New("the seal failed")
+	_, err := s.TakeOutgoing(func(plain []byte) ([]byte, string, error) {
+		if calls++; calls == 3 {
+			return nil, "", failure
+		}
+		got = append(got, bytes.Clone(plain))
+		return plainSeal(plain)
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("TakeOutgoing returned %v, want the failure of the third seal", err)
+	}
+	got = append(got, sealedPlains(t, s)...)
+	if len(got) != len(want) {
+		t.Fatalf("the two calls sealed %d objects, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Errorf("the object %d differs from the object of one call", i)
+		}
+	}
+	objects := allOutgoing(t, s)
+	if len(objects) != len(want) {
+		t.Errorf("the outgoing table holds %d objects, want %d", len(objects), len(want))
+	}
+	for i, o := range objects {
+		if !bytes.Equal(o.Bytes, want[i]) {
+			t.Errorf("the outgoing object %d is not in the order of the build", i)
+		}
+	}
+}
+
+func TestTakeOutgoingHoldsOneObjectInMemory(t *testing.T) {
+	const objects, size = 64, 1 << 20
+	withCut(t, size)
+	s := newStore(t)
+	for i := range objects {
+		write(t, s, first("script", fmt.Sprintf("big-%02d", i), strings.Repeat(string(rune('a'+i%26)), size-256)+fmt.Sprint(i)))
+	}
+	var stats runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&stats)
+	start, peak := stats.HeapAlloc, stats.HeapAlloc
+	n, err := s.TakeOutgoing(func(plain []byte) ([]byte, string, error) {
+		runtime.GC()
+		runtime.ReadMemStats(&stats)
+		peak = max(peak, stats.HeapAlloc)
+		name := BodyHash(plain)
+		return []byte(name), name, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < objects {
+		t.Fatalf("TakeOutgoing built %d objects, want at least %d", n, objects)
+	}
+	if grown := int64(peak) - int64(start); grown >= 16<<20 {
+		t.Errorf("the heap grew by %d MiB during TakeOutgoing, want under 16 MiB", grown>>20)
+	}
+}
+
+func TestNextOutgoingReturnsTheOldestObject(t *testing.T) {
+	s := newStore(t)
+	if _, ok, err := s.NextOutgoing(); err != nil || ok {
+		t.Fatalf("NextOutgoing of an empty table returned %v, %v; want no object", ok, err)
+	}
+	write(t, s, first("memory", "one", "1\n"))
+	take(t, s)
+	write(t, s, first("memory", "two", "2\n"))
+	take(t, s)
+	all := allOutgoing(t, s)
+	if len(all) != 2 {
+		t.Fatalf("the outgoing table holds %d objects, want 2", len(all))
+	}
+	for _, want := range all {
+		o, ok, err := s.NextOutgoing()
+		if err != nil || !ok || o.Name != want.Name || !bytes.Equal(o.Bytes, want.Bytes) {
+			t.Fatalf("NextOutgoing returned %s, %v, %v; want %s", o.Name, ok, err, want.Name)
+		}
+		if err := s.DropOutgoing(o.Name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok, err := s.NextOutgoing(); err != nil || ok {
+		t.Errorf("NextOutgoing after the drops returned %v, %v; want no object", ok, err)
+	}
+}
+
+func TestMarkAllMarksEveryRow(t *testing.T) {
+	s := newStore(t)
+	c := first("memory", "fact", "1\n")
+	c.Sessions = []string{"claude:1"}
+	v1 := write(t, s, c)
+	ingest(t, s, object(RowSet{Purges: []Purge{{Hash: byeHash, Time: 1}}, Bodies: [][]byte{[]byte("other\n")}}))
+	clearMarks(t, s)
+	if err := s.MarkAll(); err != nil {
+		t.Fatal(err)
+	}
+	want := sortedTexts(
+		"content "+v1.Body, "content "+BodyHash([]byte("other\n")),
+		"purged "+byeHash,
+		"provenance "+v1.Doc+" claude:1",
+		"version "+v1.ID,
+	)
+	if got := marks(t, s); !reflect.DeepEqual(got, want) {
+		t.Errorf("the marks after MarkAll are %v, want %v", got, want)
+	}
+	// A second call changes nothing.
+	if err := s.MarkAll(); err != nil {
+		t.Fatal(err)
+	}
+	if got := marks(t, s); !reflect.DeepEqual(got, want) {
+		t.Errorf("the marks after a second MarkAll are %v, want %v", got, want)
+	}
+}
+
+func TestMarkAllLeavesOutAPurgedBody(t *testing.T) {
+	s := newStore(t)
+	leak := write(t, s, first("script", "leak", "secret\n"))
+	kept := write(t, s, first("script", "kept", "kept\n"))
+	purge(t, s, leak.Body)
+	clearMarks(t, s)
+	if err := s.MarkAll(); err != nil {
+		t.Fatal(err)
+	}
+	want := sortedTexts("content "+kept.Body, "purged "+leak.Body, "version "+leak.ID, "version "+kept.ID)
+	if got := marks(t, s); !reflect.DeepEqual(got, want) {
+		t.Errorf("the marks after MarkAll are %v, want %v without the purged body", got, want)
+	}
+}
+
+func TestUndeliveredCountsVersions(t *testing.T) {
+	s := newStore(t)
+	v1 := write(t, s, first("memory", "one", "1\n"))
+	take(t, s) // v1 is in an outgoing object
+	v2 := write(t, s, first("memory", "two", "2\n"))
+	v3 := write(t, s, next(v2, "3\n"))
+	if _, err := s.db.Exec(`INSERT INTO undelivered (tbl, key) VALUES ('version', ?)`, refOther); err != nil {
+		t.Fatal(err) // a mark whose row is gone counts nothing
+	}
+	n, oldest, err := s.Undelivered()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := min(v1.Time, v2.Time, v3.Time); n != 3 || oldest != want {
+		t.Errorf("Undelivered returned %d, %d; want 3, %d", n, oldest, want)
+	}
+	o, _, err := s.NextOutgoing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropOutgoing(o.Name); err != nil {
+		t.Fatal(err)
+	}
+	if n, oldest, err := s.Undelivered(); err != nil || n != 2 || oldest != min(v2.Time, v3.Time) {
+		t.Errorf("Undelivered after the put returned %d, %d, %v; want 2, %d", n, oldest, err, min(v2.Time, v3.Time))
+	}
+}
+
+func TestUndeliveredOfACleanStore(t *testing.T) {
+	s := newStore(t)
+	if n, oldest, err := s.Undelivered(); err != nil || n != 0 || oldest != 0 {
+		t.Errorf("Undelivered of an empty store returned %d, %d, %v; want 0, 0", n, oldest, err)
+	}
+	write(t, s, first("memory", "one", "1\n"))
+	take(t, s)
+	o, _, err := s.NextOutgoing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropOutgoing(o.Name); err != nil {
+		t.Fatal(err)
+	}
+	if n, oldest, err := s.Undelivered(); err != nil || n != 0 || oldest != 0 {
+		t.Errorf("Undelivered of a delivered store returned %d, %d, %v; want 0, 0", n, oldest, err)
 	}
 }
 
@@ -783,10 +1085,7 @@ func TestTakeOutgoingCutsAtTheLimit(t *testing.T) {
 	if n := take(t, s); n != 2 {
 		t.Fatalf("TakeOutgoing built %d objects, want 2", n)
 	}
-	objects, err := s.Outgoing()
-	if err != nil {
-		t.Fatal(err)
-	}
+	objects := allOutgoing(t, s)
 	for _, o := range objects {
 		if len(o.Bytes) > maxObjectRows {
 			t.Errorf("an object holds %d plain bytes, more than %d", len(o.Bytes), maxObjectRows)
@@ -805,10 +1104,7 @@ func TestTakeOutgoingKeepsOneLargeRecordInItsOwnObject(t *testing.T) {
 	if n := take(t, s); n < 2 {
 		t.Fatalf("TakeOutgoing built %d objects, want at least 2", n)
 	}
-	objects, err := s.Outgoing()
-	if err != nil {
-		t.Fatal(err)
-	}
+	objects := allOutgoing(t, s)
 	var large int
 	for _, o := range objects {
 		if len(o.Bytes) > MaxObjectPlain {
@@ -954,7 +1250,7 @@ func TestExportableKeepsTheOtherRows(t *testing.T) {
 	}
 }
 
-func TestDeliverableUsesTheExporterRule(t *testing.T) {
+func TestTakeOutgoingUsesTheExporterRule(t *testing.T) {
 	s := newStore(t)
 	c := first("script", "leak", "secret\n")
 	c.Sessions = []string{"claude:1"}
@@ -971,17 +1267,10 @@ func TestDeliverableUsesTheExporterRule(t *testing.T) {
 		Sessions: []Provenance{{Doc: leak.Doc, Session: "claude:1"}},
 		Versions: []Version{leak, kept},
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	got, err := deliverable(tx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	take(t, s)
+	got := allRows(outgoingRows(t, s))
 	if want := exportRows(t, s, marked); !sameRows(got, want) || len(want.Bodies) != 1 {
-		t.Errorf("deliverable returned %+v, want the exportable rows %+v", got, want)
+		t.Errorf("the outgoing objects hold %+v, want the exportable rows %+v", got, want)
 	}
 }
 

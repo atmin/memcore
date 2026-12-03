@@ -48,9 +48,10 @@ type Report struct {
 }
 
 // Deliver puts the rows that st marks as undelivered into b. It opens the key objects of b with root, chooses the
-// data key for the floor of root and the highest number that st saw, and builds the outgoing objects. Then it puts
-// each outgoing object under live/, and drops it after the put. An object of a failed put stays outgoing, and the
-// next delivery puts the same bytes under the same name.
+// data key for the floor of root and the highest number that st saw, and builds the outgoing objects. When the
+// bucket holds no data key of a queued object, as after a refill, it marks the rows of the queue again, and seals
+// them with the chosen key. Then it puts one outgoing object at a time under live/, oldest first, and drops it after
+// the put. An object of a failed put stays outgoing, and the next delivery puts the same bytes under the same name.
 func Deliver(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root sealed.RootKey) (Report, error) {
 	r, err := runDeliver(ctx, st, b, root)
 	if err != nil {
@@ -73,6 +74,10 @@ func runDeliver(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root s
 	if err != nil {
 		return r, err
 	}
+	// No machine could open a queued object of a data key that the bucket lost: seal its rows again with k.
+	if _, err := st.RequeueOutgoing(func(object []byte) bool { return sealedWithOneOf(keys, object) }); err != nil {
+		return r, err
+	}
 	enc, err := newEncoder()
 	if err != nil {
 		return r, err
@@ -83,11 +88,14 @@ func runDeliver(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root s
 	}); err != nil {
 		return r, err
 	}
-	objects, err := st.Outgoing()
-	if err != nil {
-		return r, err
-	}
-	for _, o := range objects {
+	for {
+		o, ok, err := st.NextOutgoing()
+		if err != nil {
+			return r, err
+		}
+		if !ok {
+			break
+		}
 		if err := b.Put(ctx, liveFolder+o.Name, o.Bytes); err != nil {
 			return r, err
 		}
@@ -97,6 +105,21 @@ func runDeliver(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root s
 		r.Put++
 	}
 	return r, nil
+}
+
+// sealedWithOneOf reports whether the header of the row object names the id of one of keys. The id is the cheap
+// check: a data key has a random id of 16 bytes, so an object that names it was sealed with it.
+func sealedWithOneOf(keys []sealed.DataKey, object []byte) bool {
+	id, err := sealed.KeyIDOf(object)
+	if err != nil {
+		return false
+	}
+	for _, k := range keys {
+		if k.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // Fetch inserts the rows of the objects of b that st did not ingest, in passes. A pass lists live/ and archive/,

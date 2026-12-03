@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -253,8 +254,8 @@ func TestDeliverPutsUnderLive(t *testing.T) {
 		!reflect.DeepEqual(rs.Sessions, []sqlstore.Provenance{{Doc: v.Doc, Session: "claude:1"}}) {
 		t.Errorf("the object holds %+v, want the version %s, its body and its session", rs, v.ID)
 	}
-	if out, err := s.Outgoing(); err != nil || len(out) != 0 {
-		t.Errorf("the outgoing table holds %d objects, %v; want none after the put", len(out), err)
+	if _, ok, err := s.NextOutgoing(); err != nil || ok {
+		t.Errorf("the outgoing table holds an object, %v; want none after the put", err)
 	}
 	if r := deliver(t, s, b); r.Put != 0 || len(list(t, b, "live/")) != 1 {
 		t.Errorf("a second Deliver put %d objects, want none", r.Put)
@@ -586,8 +587,8 @@ func TestDeliverAfterAPurgeSendsNoPurgedBody(t *testing.T) {
 	// Another machine purged the body.
 	putPlain(t, folder, key1, sqlstore.EncodeRows(sqlstore.RowSet{Purges: []sqlstore.Purge{{Hash: leak.Body, Time: 1}}}))
 	fetch(t, s, folder)
-	if out, err := s.Outgoing(); err != nil || len(out) != 0 {
-		t.Fatalf("the outgoing table holds %d objects, %v; want none after the purge", len(out), err)
+	if _, ok, err := s.NextOutgoing(); err != nil || ok {
+		t.Fatalf("the outgoing table holds an object, %v; want none after the purge", err)
 	}
 
 	down = false
@@ -648,4 +649,116 @@ func (f *failingGet) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, f.err
 	}
 	return f.Bucket.Get(ctx, key)
+}
+
+// emptyBucket deletes every object of b.
+func emptyBucket(t *testing.T, b bucket.Bucket) {
+	t.Helper()
+	for _, folder := range []string{"keys/", "live/", "archive/"} {
+		for _, key := range list(t, b, folder) {
+			if err := b.Delete(context.Background(), key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// failedDelivery runs Deliver on a bucket whose puts fail, and returns the name of the oldest outgoing object.
+func failedDelivery(t *testing.T, s *sqlstore.Store, b bucket.Bucket) string {
+	t.Helper()
+	failure := errors.New("the network is down")
+	down := &hooked{Bucket: b, put: func(string, []byte) error { return failure }}
+	if _, err := Deliver(context.Background(), s, down, testRoot); !errors.Is(err, failure) {
+		t.Fatalf("Deliver returned %v, want the failure of the put", err)
+	}
+	o, ok, err := s.NextOutgoing()
+	if err != nil || !ok {
+		t.Fatalf("no outgoing object after the failed put: %v", err)
+	}
+	return o.Name
+}
+
+func TestDeliverPutsOneObjectAtATime(t *testing.T) {
+	s, folder := newStore(t), newBucket(t, testRoot, key1)
+	write(t, s, first("memory", "one", "1\n"))
+	firstName := failedDelivery(t, s, folder)
+	write(t, s, first("memory", "two", "2\n"))
+	failedDelivery(t, s, folder)
+
+	var puts []string
+	b := &hooked{Bucket: folder, put: func(key string, body []byte) error {
+		puts = append(puts, key)
+		// The object of this put is the oldest outgoing object: each earlier one is dropped.
+		o, ok, err := s.NextOutgoing()
+		if err != nil || !ok || "live/"+o.Name != key || !bytes.Equal(o.Bytes, body) {
+			t.Errorf("at the put of %s, the oldest outgoing object is %s, %v, %v; want the object of the put", key, o.Name, ok, err)
+		}
+		return nil
+	}}
+	if r := deliver(t, s, b); r.Put != 2 || len(puts) != 2 {
+		t.Fatalf("Deliver put %d objects in %d puts, want 2 in 2", r.Put, len(puts))
+	}
+	if puts[0] != "live/"+firstName {
+		t.Errorf("the first put is %s, want the oldest object %s", puts[0], firstName)
+	}
+	if _, ok, err := s.NextOutgoing(); err != nil || ok {
+		t.Errorf("the outgoing table holds an object after the delivery, %v; want none", err)
+	}
+}
+
+func TestADeliveryAfterARefillSealsItsQueueAgain(t *testing.T) {
+	folder := newBucket(t, testRoot, key1)
+	queued, refiller, joiner := newStore(t), newStore(t), newStore(t)
+	a := write(t, queued, first("memory", "queued", "queued\n"))
+	failedDelivery(t, queued, folder)
+
+	// The bucket loses every object, and another store refills it with a new data key.
+	emptyBucket(t, folder)
+	b := write(t, refiller, first("memory", "refill", "refill\n"))
+	putKey(t, folder, testRoot, key2)
+	if err := refiller.MarkAll(); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, refiller, folder)
+
+	if r := deliver(t, queued, folder); r.Put != 1 {
+		t.Fatalf("the delivery after the refill put %d objects, want 1", r.Put)
+	}
+	for _, key := range list(t, folder, "live/") {
+		rowsOf(t, get(t, folder, key), key2) // each object opens with the key of the refill
+	}
+	fetch(t, joiner, folder)
+	var got []string
+	for _, v := range headsOf(t, joiner) {
+		got = append(got, v.ID)
+	}
+	if want := []string{a.ID, b.ID}; len(got) != 2 || !slices.Contains(got, a.ID) || !slices.Contains(got, b.ID) {
+		t.Errorf("the third store holds the heads %v, want %v", got, want)
+	}
+}
+
+func TestADeliveryKeepsAQueuedObjectOfAKnownKey(t *testing.T) {
+	s, folder := newStore(t), newBucket(t, testRoot, key1)
+	write(t, s, first("memory", "queued", "queued\n"))
+	name := failedDelivery(t, s, folder)
+	queued, _, err := s.NextOutgoing()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The bucket gains a newer data key, and keeps the old one.
+	putKey(t, folder, testRoot, key2)
+	write(t, s, first("memory", "later", "later\n"))
+	if r := deliver(t, s, folder); r.Put != 2 {
+		t.Fatalf("Deliver put %d objects, want the queued object and a new one", r.Put)
+	}
+	if got := get(t, folder, "live/"+name); !bytes.Equal(got, queued.Bytes) {
+		t.Errorf("the bucket holds other bytes under %s, want the queued object", name)
+	}
+	rowsOf(t, queued.Bytes, key1)
+	for _, key := range list(t, folder, "live/") {
+		if key != "live/"+name {
+			rowsOf(t, get(t, folder, key), key2) // the new object opens with the newer key
+		}
+	}
 }

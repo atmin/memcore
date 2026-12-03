@@ -452,6 +452,9 @@ func (s *Store) readIngested(out map[string]int64, query string, args []any) err
 	return closeRows(rows)
 }
 
+// objectCut is the size at which a delivery cuts, maxObjectRows. A test lowers it.
+var objectCut = maxObjectRows
+
 // The limits of the plain bytes of a row object.
 const (
 	// maxObjectRows is the size at which a delivery cuts: an object ends before the record that would pass it.
@@ -467,120 +470,234 @@ type Object struct {
 	Bytes []byte
 }
 
-// TakeOutgoing builds the objects of the undelivered rows, in one transaction. It encodes the rows in their fixed
-// order, cuts them into objects at a record border, and gives the plain bytes of each object to seal, which
-// returns the bytes and the name of the object. It stores each object in the table outgoing, with its rows, and
-// clears the marks. It returns the count of new objects. A failure of seal changes nothing.
+// TakeOutgoing builds the objects of the undelivered rows, one object in each transaction. It reads the marks in the
+// fixed order of the records, by table and then by key. For each object it reads the rows of the marks that fit,
+// cuts at a record border, and gives the plain bytes of the object to seal, which returns the bytes and the name of
+// the object. In the same transaction it stores the object in the table outgoing, with its rows, and clears their
+// marks. So it holds the rows and the sealed bytes of one object at a time, and the bytes of each object are those
+// of one build of every mark. It leaves out a mark whose row is gone and a purged body, and clears their marks.
+//
+// It returns the count of new objects. A failure of seal keeps the objects that it built before, and the next call
+// goes on with the other marks.
 func (s *Store) TakeOutgoing(seal func(plain []byte) ([]byte, string, error)) (int, error) {
 	n, err := s.takeOutgoing(seal)
 	if err != nil {
-		return 0, fmt.Errorf("take the outgoing objects: %w", err)
+		return n, fmt.Errorf("take the outgoing objects: %w", err)
 	}
 	return n, nil
 }
 
+// mark is a mark of an undelivered row: the name of its table and the key of its row.
+type mark struct{ tbl, key string }
+
 func (s *Store) takeOutgoing(seal func(plain []byte) ([]byte, string, error)) (int, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, fmt.Errorf("begin: %w", err)
-	}
-	defer tx.Rollback()
-	rows, err := deliverable(tx)
+	marks, err := undeliveredMarks(s.db)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(`DELETE FROM undelivered`); err != nil {
-		return 0, fmt.Errorf("clear the marks: %w", err)
-	}
-	objects := cutObjects(records(rows))
-	for _, recs := range objects {
-		plain := make([]byte, 0, plainLen(recs))
-		plain = append(plain, rowsHeader...)
-		for _, r := range recs {
-			plain = append(plain, r.data...)
-		}
-		sealed, name, err := seal(plain)
+	n := 0
+	for len(marks) > 0 {
+		used, built, err := s.takeObject(marks, seal)
 		if err != nil {
-			return 0, fmt.Errorf("seal an object of %d records: %w", len(recs), err)
+			return n, err
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO outgoing (name, bytes) VALUES (?, ?)`, name, sealed); err != nil {
-			return 0, fmt.Errorf("store the object %s: %w", name, err)
+		if built {
+			n++
 		}
-		for _, r := range recs {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO outgoing_row (name, tbl, key) VALUES (?, ?, ?)`, name, rowTables[r.table], r.key); err != nil {
-				return 0, fmt.Errorf("store the rows of the object %s: %w", name, err)
-			}
+		marks = marks[used:]
+	}
+	return n, nil
+}
+
+// undeliveredMarks returns the marks of the undelivered rows in the order of the records of a row object: by table
+// in the order of rowTables, and then by key. The key of a session starts with its document, a hex text of fixed
+// length, so its order is the order of the document and the session.
+func undeliveredMarks(q querier) ([]mark, error) {
+	rows, err := q.Query(`SELECT tbl, key FROM undelivered ORDER BY CASE tbl
+		WHEN 'content' THEN 0 WHEN 'purged' THEN 1 WHEN 'provenance' THEN 2 WHEN 'version' THEN 3 ELSE 4 END, key`)
+	if err != nil {
+		return nil, fmt.Errorf("read the marks: %w", err)
+	}
+	var out []mark
+	for rows.Next() {
+		var m mark
+		if err := rows.Scan(&m.tbl, &m.key); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read the marks: %w", err)
+		}
+		out = append(out, m)
+	}
+	if err := closeRows(rows); err != nil {
+		return nil, fmt.Errorf("read the marks: %w", err)
+	}
+	return out, nil
+}
+
+// takeObject builds one object from the first of marks, in one transaction, as TakeOutgoing says. It returns the
+// count of marks that it used, and whether it built an object. A run of marks whose rows are gone builds none.
+func (s *Store) takeObject(marks []mark, seal func(plain []byte) ([]byte, string, error)) (int, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, false, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback()
+	var recs []record
+	size, used := len(rowsHeader), 0
+	for ; used < len(marks); used++ {
+		data, found, err := markedRecord(tx, marks[used], len(recs) > 0, objectCut-size)
+		if err != nil {
+			return 0, false, err
+		}
+		if !found {
+			continue
+		}
+		if data == nil {
+			break // the record does not fit: it starts the next object
+		}
+		recs = append(recs, record{table: slices.Index(rowTables, marks[used].tbl), key: marks[used].key, data: data})
+		size += len(data)
+	}
+	for _, m := range marks[:used] {
+		if _, err := tx.Exec(`DELETE FROM undelivered WHERE tbl = ? AND key = ?`, m.tbl, m.key); err != nil {
+			return 0, false, fmt.Errorf("clear the mark of the %s row %s: %w", m.tbl, m.key, err)
+		}
+	}
+	if len(recs) > 0 {
+		if err := storeObject(tx, recs, seal); err != nil {
+			return 0, false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit: %w", err)
+		return 0, false, fmt.Errorf("commit: %w", err)
 	}
-	return len(objects), nil
+	return used, len(recs) > 0, nil
 }
 
-// deliverable returns the undelivered rows, as exportable chooses them. It leaves out a mark whose row is gone.
-func deliverable(tx *sql.Tx) (RowSet, error) {
-	var rs RowSet
-	rows, err := tx.Query(`SELECT content.bytes FROM undelivered JOIN content ON content.hash = undelivered.key
-		WHERE undelivered.tbl = 'content'`)
-	if err != nil {
-		return RowSet{}, fmt.Errorf("read the undelivered bodies: %w", err)
+// markedRecord returns the record of the row of m. It reports false for a row that is gone and for a purged body.
+// When full is true and the record holds more than room bytes, it returns no record and true: the record starts
+// the next object. It reads a body only when the body fits.
+func markedRecord(tx *sql.Tx, m mark, full bool, room int) ([]byte, bool, error) {
+	fits := func(data []byte) ([]byte, bool, error) {
+		if full && len(data) > room {
+			return nil, true, nil
+		}
+		return data, true, nil
 	}
-	for rows.Next() {
+	switch m.tbl {
+	case "content":
+		var n int
+		found, err := queryOne(tx, &n, `SELECT length(bytes) FROM content WHERE hash = ?`, m.key)
+		if err != nil {
+			return nil, false, fmt.Errorf("read the size of the body %s: %w", m.key, err)
+		}
+		if !found {
+			return nil, false, nil
+		}
+		if ok, err := exportableBody(tx, m.key); err != nil || !ok {
+			return nil, false, err
+		}
+		if full && contentRecordLen(n) > room {
+			return nil, true, nil
+		}
 		var b []byte
-		if err := rows.Scan(&b); err != nil {
-			rows.Close()
-			return RowSet{}, fmt.Errorf("read the undelivered bodies: %w", err)
+		if _, err := queryOne(tx, &b, `SELECT bytes FROM content WHERE hash = ?`, m.key); err != nil {
+			return nil, false, fmt.Errorf("read the body %s: %w", m.key, err)
 		}
-		if b == nil {
-			b = []byte{}
+		return contentRecord(b), true, nil
+	case "purged":
+		p := Purge{Hash: m.key}
+		found, err := queryOne(tx, &p.Time, `SELECT time FROM purged WHERE hash = ?`, m.key)
+		if err != nil || !found {
+			return nil, false, wrapIf(err, "read the purge of %s", m.key)
 		}
-		rs.Bodies = append(rs.Bodies, b)
+		return fits(appendRecord(nil, "purged", purgeFields(p)))
+	case "provenance":
+		doc, session, _ := strings.Cut(m.key, " ")
+		var one int
+		found, err := queryOne(tx, &one, `SELECT 1 FROM provenance WHERE doc = ? AND session = ?`, doc, session)
+		if err != nil || !found {
+			return nil, false, wrapIf(err, "read the session %s", m.key)
+		}
+		return fits(appendRecord(nil, "provenance", sessionFields(doc, session)))
+	case "version":
+		v, found, err := versionByID(tx, m.key)
+		if err != nil || !found {
+			return nil, false, wrapIf(err, "read the version %s", m.key)
+		}
+		return fits(appendRecord(nil, "version", versionFields(v)))
 	}
-	if err := closeRows(rows); err != nil {
-		return RowSet{}, fmt.Errorf("read the undelivered bodies: %w", err)
-	}
+	return nil, false, nil
+}
 
-	rows, err = tx.Query(`SELECT purged.hash, purged.time FROM undelivered JOIN purged ON purged.hash = undelivered.key
-		WHERE undelivered.tbl = 'purged'`)
-	if err != nil {
-		return RowSet{}, fmt.Errorf("read the undelivered purges: %w", err)
+// wrapIf returns nil for a nil err, and err with its context otherwise.
+func wrapIf(err error, format string, args ...any) error {
+	if err == nil {
+		return nil
 	}
-	for rows.Next() {
-		var p Purge
-		if err := rows.Scan(&p.Hash, &p.Time); err != nil {
-			rows.Close()
-			return RowSet{}, fmt.Errorf("read the undelivered purges: %w", err)
-		}
-		rs.Purges = append(rs.Purges, p)
-	}
-	if err := closeRows(rows); err != nil {
-		return RowSet{}, fmt.Errorf("read the undelivered purges: %w", err)
-	}
+	return fmt.Errorf(format+": %w", append(args, err)...)
+}
 
-	rows, err = tx.Query(`SELECT provenance.doc, provenance.session FROM undelivered JOIN provenance
-		ON undelivered.key = provenance.doc || ' ' || provenance.session WHERE undelivered.tbl = 'provenance'`)
-	if err != nil {
-		return RowSet{}, fmt.Errorf("read the undelivered sessions: %w", err)
-	}
-	for rows.Next() {
-		var p Provenance
-		if err := rows.Scan(&p.Doc, &p.Session); err != nil {
-			rows.Close()
-			return RowSet{}, fmt.Errorf("read the undelivered sessions: %w", err)
-		}
-		rs.Sessions = append(rs.Sessions, p)
-	}
-	if err := closeRows(rows); err != nil {
-		return RowSet{}, fmt.Errorf("read the undelivered sessions: %w", err)
-	}
+// contentRecordLen returns the count of bytes of the record of a body of n bytes, as contentRecord writes it.
+func contentRecordLen(n int) int {
+	return len("content 1\n") + len("bytes ") + len(strconv.Itoa(n)) + 1 + n + 1
+}
 
-	rs.Versions, err = queryVersions(tx, `SELECT `+versionColumns+` FROM undelivered JOIN version ON version.id = undelivered.key
-		WHERE undelivered.tbl = 'version'`)
-	if err != nil {
-		return RowSet{}, fmt.Errorf("read the undelivered versions: %w", err)
+// storeObject seals the plain bytes of recs, and stores the object and its rows in the outgoing tables of tx.
+func storeObject(tx *sql.Tx, recs []record, seal func(plain []byte) ([]byte, string, error)) error {
+	plain := make([]byte, 0, plainLen(recs))
+	plain = append(plain, rowsHeader...)
+	for _, r := range recs {
+		plain = append(plain, r.data...)
 	}
-	return exportable(tx, rs)
+	sealed, name, err := seal(plain)
+	if err != nil {
+		return fmt.Errorf("seal an object of %d records: %w", len(recs), err)
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO outgoing (name, bytes) VALUES (?, ?)`, name, sealed); err != nil {
+		return fmt.Errorf("store the object %s: %w", name, err)
+	}
+	for _, r := range recs {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO outgoing_row (name, tbl, key) VALUES (?, ?, ?)`, name, rowTables[r.table], r.key); err != nil {
+			return fmt.Errorf("store the rows of the object %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// MarkAll marks every row of the synced tables as undelivered, in one transaction, apart from a purged body. So the
+// next delivery puts every row that the store holds.
+func (s *Store) MarkAll() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("mark every row: begin: %w", err)
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`INSERT OR IGNORE INTO undelivered (tbl, key) SELECT 'content', hash FROM content WHERE hash NOT IN (SELECT hash FROM purged)`,
+		`INSERT OR IGNORE INTO undelivered (tbl, key) SELECT 'purged', hash FROM purged`,
+		`INSERT OR IGNORE INTO undelivered (tbl, key) SELECT 'provenance', doc || ' ' || session FROM provenance`,
+		`INSERT OR IGNORE INTO undelivered (tbl, key) SELECT 'version', id FROM version`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("mark every row: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("mark every row: commit: %w", err)
+	}
+	return nil
+}
+
+// Undelivered returns the count of the versions that are marked as undelivered or that wait in an outgoing object,
+// and the smallest time of them, in nanoseconds since the Unix epoch. It returns 0 and 0 when every version is
+// delivered.
+func (s *Store) Undelivered() (count int, oldest int64, err error) {
+	if err := s.db.QueryRow(`SELECT count(*), coalesce(min(version.time), 0) FROM
+		(SELECT key FROM undelivered WHERE tbl = 'version' UNION SELECT key FROM outgoing_row WHERE tbl = 'version') AS waiting
+		JOIN version ON version.id = waiting.key`).Scan(&count, &oldest); err != nil {
+		return 0, 0, fmt.Errorf("count the undelivered versions: %w", err)
+	}
+	return count, oldest, nil
 }
 
 // Exportable returns the rows of rs that a row object may carry, as exportable chooses them.
@@ -598,16 +715,23 @@ func (s *Store) Exportable(rs RowSet) (RowSet, error) {
 func exportable(q querier, rs RowSet) (RowSet, error) {
 	bodies := make([][]byte, 0, len(rs.Bodies))
 	for _, b := range rs.Bodies {
-		purged, err := isPurged(q, BodyHash(b))
+		ok, err := exportableBody(q, BodyHash(b))
 		if err != nil {
 			return RowSet{}, err
 		}
-		if !purged {
+		if ok {
 			bodies = append(bodies, b)
 		}
 	}
 	rs.Bodies = bodies
 	return rs, nil
+}
+
+// exportableBody reports whether a row object may carry the body hash: whether the body is not purged. exportable
+// and a delivery, which reads one body at a time, both use it.
+func exportableBody(q querier, hash string) (bool, error) {
+	purged, err := isPurged(q, hash)
+	return !purged, err
 }
 
 // closeRows closes rows, and returns the error of the iteration or of the close.
@@ -620,13 +744,13 @@ func closeRows(rows *sql.Rows) error {
 }
 
 // cutObjects cuts records into objects at a record border: an object ends before the record that would pass
-// maxObjectRows plain bytes, and it holds at least one record.
+// objectCut plain bytes, and it holds at least one record.
 func cutObjects(recs []record) [][]record {
 	var out [][]record
 	var cur []record
 	size := len(rowsHeader)
 	for _, r := range recs {
-		if len(cur) > 0 && size+len(r.data) > maxObjectRows {
+		if len(cur) > 0 && size+len(r.data) > objectCut {
 			out = append(out, cur)
 			cur, size = nil, len(rowsHeader)
 		}
@@ -672,25 +796,63 @@ func plainLen(recs []record) int {
 	return n
 }
 
-// Outgoing returns the outgoing objects, in the order of their build.
-func (s *Store) Outgoing() ([]Object, error) {
-	rows, err := s.db.Query(`SELECT name, bytes FROM outgoing ORDER BY rowid`)
+// NextOutgoing returns the oldest outgoing object, and reports whether one exists.
+func (s *Store) NextOutgoing() (Object, bool, error) {
+	var o Object
+	err := s.db.QueryRow(`SELECT name, bytes FROM outgoing ORDER BY rowid LIMIT 1`).Scan(&o.Name, &o.Bytes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Object{}, false, nil
+	}
 	if err != nil {
-		return nil, fmt.Errorf("read the outgoing objects: %w", err)
+		return Object{}, false, fmt.Errorf("read the next outgoing object: %w", err)
 	}
-	var out []Object
-	for rows.Next() {
-		var o Object
-		if err := rows.Scan(&o.Name, &o.Bytes); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("read the outgoing objects: %w", err)
+	return o, true, nil
+}
+
+// RequeueOutgoing reads the outgoing objects one at a time, and asks opens about the bytes of each. When opens
+// reports false for one, it marks the rows of every outgoing object as undelivered again, and empties the outgoing
+// tables, in one transaction. It reports whether it did. A delivery uses it for an object that it sealed with a
+// data key that the bucket no longer holds.
+func (s *Store) RequeueOutgoing(opens func(object []byte) bool) (bool, error) {
+	done, err := s.requeueOutgoingUnless(opens)
+	if err != nil {
+		return false, fmt.Errorf("requeue the outgoing objects: %w", err)
+	}
+	return done, nil
+}
+
+func (s *Store) requeueOutgoingUnless(opens func(object []byte) bool) (bool, error) {
+	names, err := queryTexts(s.db, `SELECT name FROM outgoing ORDER BY rowid`)
+	if err != nil {
+		return false, fmt.Errorf("read the outgoing objects: %w", err)
+	}
+	stale := false
+	for _, name := range names {
+		var b []byte
+		found, err := queryOne(s.db, &b, `SELECT bytes FROM outgoing WHERE name = ?`, name)
+		if err != nil {
+			return false, fmt.Errorf("read the outgoing object %s: %w", name, err)
 		}
-		out = append(out, o)
+		if found && !opens(b) {
+			stale = true
+			break
+		}
 	}
-	if err := closeRows(rows); err != nil {
-		return nil, fmt.Errorf("read the outgoing objects: %w", err)
+	if !stale {
+		return false, nil
 	}
-	return out, nil
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback()
+	if err := requeueOutgoing(tx); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit: %w", err)
+	}
+	return true, nil
 }
 
 // DropOutgoing removes the outgoing object name and its rows, after its put.
