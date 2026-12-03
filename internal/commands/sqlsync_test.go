@@ -1351,3 +1351,299 @@ func TestSyncMarksItsEndAfterTheTranscriptWork(t *testing.T) {
 		t.Errorf("sync.ended has the time %v, want a time after the start of the transcript work at %v", info.ModTime(), reached)
 	}
 }
+
+// storeContents returns the header and the lines of each transcript of the session s1 in the archive of the store
+// dir as one text each, sorted, and their keys in the same order.
+func storeContents(t *testing.T, dir string) ([]string, []string) {
+	t.Helper()
+	a, err := archive.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	ts, err := a.Transcripts("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type pair struct{ content, key string }
+	var pairs []pair
+	for _, tr := range ts {
+		lines, err := a.Lines(tr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pairs = append(pairs, pair{fmt.Sprintf("%+v %q", tr.Header, textsOf(lines)), tr.Key})
+	}
+	slices.SortFunc(pairs, func(x, y pair) int { return strings.Compare(x.content, y.content) })
+	var cs, ks []string
+	for _, p := range pairs {
+		cs = append(cs, p.content)
+		ks = append(ks, p.key)
+	}
+	return cs, ks
+}
+
+// shopContent returns the text of storeContents for a transcript of the shop with texts.
+func shopContent(texts ...string) string {
+	return fmt.Sprintf("%+v %q", shopHeader, texts)
+}
+
+// transcriptTree writes a folder in the layout of the transcripts branch, with a trimmed transcript of the shop
+// under each key of files and their texts, and returns it.
+func transcriptTree(t *testing.T, files map[string][]string) string {
+	t.Helper()
+	tree := t.TempDir()
+	for key, texts := range files {
+		writeT(t, tree, key, trimmedT(t, shopHeader, texts...))
+	}
+	return tree
+}
+
+// importInto imports the transcripts of tree into the store dir.
+func importInto(t *testing.T, dir, tree string) {
+	t.Helper()
+	t.Setenv("MEMCORE_HOME", dir)
+	importTranscriptsT(t, tree)
+}
+
+// shopVariant is the key of a variant of the session s1 of the shop, with a short hash of git.
+var shopVariant = strings.TrimSuffix(shopKey, ".jsonl") + ".0a1b2c3d.jsonl"
+
+func TestATranscriptReachesTheOtherMachine(t *testing.T) {
+	a, b, _, _ := twoMachines(t)
+	restNow(t)
+	shopSession(t, a.home, "Plant the tomatoes.", "Water the beans.")
+	a.sync(t)
+	b.sync(t)
+	b.use(t)
+	if out := searchT(t, "tomatoes"); !strings.Contains(out, "session:s1") || !strings.Contains(out, "Plant the tomatoes.") {
+		t.Errorf("search on the second machine prints\n%s\nwant the line of the first machine", out)
+	}
+	if out := showT(t, "session:s1"); !strings.Contains(out, "Plant the tomatoes.") || !strings.Contains(out, "Water the beans.") {
+		t.Errorf("show session:s1 on the second machine prints\n%s", out)
+	}
+}
+
+func TestASecondSyncOfTwoMachinesMovesNoTranscript(t *testing.T) {
+	a, b, _, folder := twoMachines(t)
+	restNow(t)
+	shopSession(t, a.home, "Plant the tomatoes.")
+	shopSession(t, b.home, "Water the beans.")
+	a.sync(t)
+	b.sync(t)
+	a.sync(t)
+	s := &sessionRequests{Bucket: folder}
+	withBucket(t, s)
+	b.sync(t)
+	a.sync(t)
+	if want := []string{"list session/", "list session/"}; !reflect.DeepEqual(s.requests, want) {
+		t.Errorf("the second syncs sent %v under session/, want %v", s.requests, want)
+	}
+	for _, dir := range []string{a.dir, b.dir} {
+		if line := lastTranscriptLine(t, dir); !strings.Contains(line, " got=0 put=0 deleted=0 ") {
+			t.Errorf("the line of the transcript work is %q, want nothing moved", line)
+		}
+	}
+	want := []string{shopContent("Plant the tomatoes."), shopContent("Water the beans.")}
+	slices.Sort(want)
+	for _, dir := range []string{a.dir, b.dir} {
+		if got, _ := storeContents(t, dir); !reflect.DeepEqual(got, want) {
+			t.Errorf("the archive of %s holds %v, want %v", dir, got, want)
+		}
+	}
+}
+
+func TestAGrownTranscriptReachesTheOtherMachine(t *testing.T) {
+	a, b, _, folder := twoMachines(t)
+	restNow(t)
+	shopSession(t, a.home, "Plant the tomatoes.")
+	a.sync(t)
+	first := listKeys(t, folder, "session/")
+	b.sync(t)
+	shopSession(t, a.home, "Plant the tomatoes.", "Water the beans.")
+	a.sync(t)
+	if got := listKeys(t, folder, "session/"); len(got) != 2 {
+		t.Fatalf("session/ holds %v after the growth, want the older and the newer object", got)
+	}
+	b.sync(t)
+	want := []string{shopContent("Plant the tomatoes.", "Water the beans.")}
+	if got, _ := storeContents(t, b.dir); !reflect.DeepEqual(got, want) {
+		t.Errorf("the second machine holds %v, want %v", got, want)
+	}
+	a.sync(t)
+	if got := listKeys(t, folder, "session/"); len(got) != 1 || got[0] == first[0] {
+		t.Errorf("session/ holds %v after the next sync of the first machine, want only the newer object", got)
+	}
+	b.sync(t)
+	if got, _ := storeContents(t, b.dir); !reflect.DeepEqual(got, want) {
+		t.Errorf("after the delete, the second machine holds %v, want %v", got, want)
+	}
+}
+
+func TestTwoMachinesWithTheSameImportHoldEachTranscriptOnce(t *testing.T) {
+	a, b, _, folder := twoMachines(t)
+	tree := transcriptTree(t, map[string][]string{shopKey: {"Plant the tomatoes.", "Water the beans."}})
+	importInto(t, a.dir, tree)
+	importInto(t, b.dir, tree)
+	a.sync(t)
+	b.sync(t)
+	a.sync(t)
+	want := []string{shopContent("Plant the tomatoes.", "Water the beans.")}
+	for _, dir := range []string{a.dir, b.dir} {
+		if got, keys := storeContents(t, dir); !reflect.DeepEqual(got, want) || keys[0] != shopKey {
+			t.Errorf("the archive of %s holds %v under %v, want one transcript under %s", dir, got, keys, shopKey)
+		}
+	}
+	// The second machine fetches the object of the first before its delivery, so it puts none.
+	if got := listKeys(t, folder, "session/"); len(got) != 1 {
+		t.Errorf("session/ holds %v, want the one object of the first machine", got)
+	}
+}
+
+func TestTwoMachinesWithOtherVariantsHoldTheSameContents(t *testing.T) {
+	a, b, _, _ := twoMachines(t)
+	x, y := []string{"Plant the tomatoes.", "Water the beans."}, []string{"Plant the tomatoes.", "Pick the peas."}
+	importInto(t, a.dir, transcriptTree(t, map[string][]string{shopKey: x, shopVariant: y}))
+	importInto(t, b.dir, transcriptTree(t, map[string][]string{shopKey: y, shopVariant: x}))
+	a.sync(t)
+	b.sync(t)
+	a.sync(t)
+	want := []string{shopContent(x...), shopContent(y...)}
+	slices.Sort(want)
+	for _, dir := range []string{a.dir, b.dir} {
+		if got, keys := storeContents(t, dir); !reflect.DeepEqual(got, want) {
+			t.Errorf("the archive of %s holds %v under %v, want %v", dir, got, keys, want)
+		}
+	}
+	// The first machine grows x under its key.
+	grown := append(slices.Clone(x), "Harvest.")
+	importInto(t, a.dir, transcriptTree(t, map[string][]string{shopKey: grown}))
+	a.sync(t)
+	b.sync(t)
+	a.sync(t)
+	want = []string{shopContent(grown...), shopContent(y...)}
+	slices.Sort(want)
+	for _, dir := range []string{a.dir, b.dir} {
+		if got, keys := storeContents(t, dir); !reflect.DeepEqual(got, want) {
+			t.Errorf("after the growth, the archive of %s holds %v under %v, want %v", dir, got, keys, want)
+		}
+	}
+}
+
+func TestTwoMachinesWithOtherImportsHoldTheSameContents(t *testing.T) {
+	short, long := []string{"Plant the tomatoes."}, []string{"Plant the tomatoes.", "Water the beans."}
+	other, longer := []string{"Plant the tomatoes.", "Pick the peas."}, []string{"Plant the tomatoes.", "Water the beans.", "Harvest."}
+	want := []string{shopContent(longer...), shopContent(other...)}
+	slices.Sort(want)
+	for _, aFirst := range []bool{true, false} {
+		a, b, _, _ := twoMachines(t)
+		// Each machine holds a covered transcript of the family.
+		// One import of a folder lets the archive absorb a covered transcript, so each key gets its own import.
+		for _, key := range []string{shopKey, shopVariant} {
+			files := map[string][]string{shopKey: short, shopVariant: long}
+			importInto(t, a.dir, transcriptTree(t, map[string][]string{key: files[key]}))
+		}
+		feedface := strings.TrimSuffix(shopKey, ".jsonl") + ".feedface.jsonl"
+		for _, key := range []string{shopKey, shopVariant, feedface} {
+			files := map[string][]string{shopKey: other, shopVariant: short, feedface: longer}
+			importInto(t, b.dir, transcriptTree(t, map[string][]string{key: files[key]}))
+		}
+		wantA := []string{shopContent(short...), shopContent(long...)}
+		wantB := []string{shopContent(short...), shopContent(longer...), shopContent(other...)}
+		slices.Sort(wantA)
+		slices.Sort(wantB)
+		if got, _ := storeContents(t, a.dir); !reflect.DeepEqual(got, wantA) {
+			t.Fatalf("the first machine holds %v before the syncs, want %v", got, wantA)
+		}
+		if got, _ := storeContents(t, b.dir); !reflect.DeepEqual(got, wantB) {
+			t.Fatalf("the second machine holds %v before the syncs, want %v", got, wantB)
+		}
+		order := []func(){func() { a.sync(t) }, func() { b.sync(t) }}
+		if !aFirst {
+			slices.Reverse(order)
+		}
+		for range 2 {
+			for _, s := range order {
+				s()
+			}
+		}
+		for _, dir := range []string{a.dir, b.dir} {
+			if got, keys := storeContents(t, dir); !reflect.DeepEqual(got, want) {
+				t.Errorf("with the first machine first %v, the archive of %s holds %v under %v, want %v", aFirst, dir, got, keys, want)
+			}
+		}
+	}
+}
+
+func TestARefilledBucketGetsEveryTranscript(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	folder := newFolderPath(t)
+	initT(t, dir, folder)
+	restNow(t)
+	shopSession(t, home, "Plant the tomatoes.")
+	syncT(t, dir)
+	b, err := bucket.NewFolder(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := listKeys(t, b, "session/"); len(got) != 1 {
+		t.Fatalf("session/ holds %v, want the transcript", got)
+	}
+	// The bucket is lost, and the person fills an empty one.
+	for _, key := range listKeys(t, b, "") {
+		if err := b.Delete(context.Background(), key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initT(t, dir, folder)
+	syncT(t, dir)
+	if got := listKeys(t, b, "session/"); len(got) != 1 {
+		t.Errorf("session/ holds %v after the refill and a sync, want the transcript again", got)
+	}
+	if line := lastTranscriptLine(t, dir); !strings.Contains(line, " put=1 ") {
+		t.Errorf("the line of the transcript work is %q, want put=1", line)
+	}
+}
+
+func TestJoinDeliversNoTranscriptThatTheBucketHolds(t *testing.T) {
+	newHome(t)
+	t.Setenv("MEMCORE_STORE", "sqlite")
+	first, second := filepath.Join(t.TempDir(), "first"), filepath.Join(t.TempDir(), "second")
+	folder := newFolderPath(t)
+	initT(t, first, folder)
+	tree := transcriptTree(t, map[string][]string{shopKey: {"Plant the tomatoes.", "Water the beans."}, shopVariant: {"Pick the peas."}})
+	importInto(t, first, tree)
+	syncT(t, first)
+	b, err := bucket.NewFolder(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := listKeys(t, b, "session/"); len(got) != 2 {
+		t.Fatalf("session/ holds %v, want the two transcripts", got)
+	}
+	// The second machine holds the same transcripts, and joins.
+	importInto(t, second, tree)
+	joinT(t, second, rootKeyOf(t, first).Text(), folder)
+	if got, _ := storeContents(t, second); len(got) != 2 {
+		t.Fatalf("the second machine holds %v before its sync, want the two transcripts", got)
+	}
+	s := &sessionRequests{Bucket: b}
+	withBucket(t, s)
+	syncT(t, second)
+	gets := 0
+	for _, r := range s.requests {
+		if strings.HasPrefix(r, "put ") {
+			t.Errorf("the sync after the join sent %s, want no put", r)
+		}
+		if strings.HasPrefix(r, "get ") {
+			gets++
+		}
+	}
+	if gets != 2 {
+		t.Errorf("the sync after the join sent %v, want a get of each object", s.requests)
+	}
+	if got := listKeys(t, b, "session/"); len(got) != 2 {
+		t.Errorf("session/ holds %v, want the two transcripts of the first machine", got)
+	}
+}
