@@ -398,3 +398,25 @@ func TestALocalWriteAfterItsAcceptShowsTheVersion(t *testing.T) {
 		t.Errorf("Shown after the local write returned %s, want %s", got.ID, v.ID)
 	}
 }
+
+func TestAcceptedOfListsTheAcceptedVersionsOfADocument(t *testing.T) {
+	s := newStore(t)
+	v1 := write(t, s, first("script", "check", "1\n"))
+	if as, err := s.AcceptedOf(v1.Doc); err != nil || len(as) != 0 {
+		t.Errorf("AcceptedOf before an accept returned %v, %v; want nothing", as, err)
+	}
+	accept(t, s, v1)
+	moved := write(t, s, Change{Parents: []string{v1.ID}, Kind: "script", Name: "run", Body: []byte("1\n")})
+	if as, err := s.AcceptedOf(v1.Doc); err != nil || !reflect.DeepEqual(sortedIDs(as...), sortedIDs(v1)) {
+		t.Errorf("AcceptedOf after an unaccepted move returned %v, %v; want %s", as, err, v1.ID)
+	}
+	accept(t, s, moved)
+	if as, err := s.AcceptedOf(v1.Doc); err != nil || !reflect.DeepEqual(sortedIDs(as...), sortedIDs(moved)) {
+		t.Errorf("AcceptedOf after the accept of the move returned %v, %v; want %s", as, err, moved.ID)
+	}
+
+	_, a, b := twoAccepted(t, s)
+	if as, err := s.AcceptedOf(a.Doc); err != nil || !reflect.DeepEqual(sortedIDs(as...), sortedIDs(a, b)) {
+		t.Errorf("AcceptedOf of a conflict returned %v, %v; want %s and %s", as, err, a.ID, b.ID)
+	}
+}

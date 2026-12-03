@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -15,7 +16,9 @@ import (
 
 // runSQLShow prints a document of the SQLite store, an index, or an old version of a document. It prints a
 // document as export writes it, and an index as the git store writes its file. It prints each head of a
-// document in conflict, after a line that names the head.
+// document in conflict, after a line that names the head. For a skill, a script and a conventions file, by a path
+// or by doc:<id>, it prints the accepted version, and then each head that is not accepted, after a line that says
+// so.
 func runSQLShow(env Env, args []string) error {
 	if len(args) != 1 {
 		return usageErr("usage: memcore show <path>[@<version>] | doc:<id>[@<version>], with " + storeSwitch + "=sqlite")
@@ -41,6 +44,12 @@ func runSQLShow(env Env, args []string) error {
 			_, err = io.WriteString(env.Out, text)
 			return err
 		}
+		if level, kind, name, err := sqlstore.ParsePath(a.path); err == nil && sqlstore.Waits(kind) {
+			done, err := showWaitingAt(env.Out, s, a.path, level, kind, name)
+			if err != nil || done {
+				return err
+			}
+		}
 	}
 	doc, err := findDoc(s, a)
 	if err != nil {
@@ -57,31 +66,160 @@ func runSQLShow(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(heads) == 1 {
-		return printVersion(env.Out, s, heads[0])
-	}
 	where := a.path
 	if where == "" {
 		where = docPrefix + doc
+		if slices.ContainsFunc(heads, func(h sqlstore.Version) bool { return sqlstore.Waits(h.Kind) }) {
+			done, err := showWaiting(env.Out, s, where, []string{doc}, nil, nil)
+			if err != nil || done {
+				return err
+			}
+		}
 	}
-	fmt.Fprintf(env.Out, "%s is in conflict: its document %s has %d heads. A version that names all of them as parents ends the conflict.\n",
+	if len(heads) == 1 {
+		return printVersion(env.Out, s, heads[0])
+	}
+	var out bytes.Buffer
+	fmt.Fprintf(&out, "%s is in conflict: its document %s has %d heads. A version that names all of them as parents ends the conflict.\n",
 		where, doc, len(heads))
+	if err := writeHeads(&out, s, heads); err != nil {
+		return err
+	}
+	_, err = env.Out.Write(out.Bytes())
+	return err
+}
+
+// writeHeads writes each of heads after a line that names it, and a forget as that line alone.
+func writeHeads(out *bytes.Buffer, s *sqlstore.Store, heads []sqlstore.Version) error {
 	for _, h := range heads {
 		if h.Forgotten {
-			fmt.Fprintf(env.Out, "== %s: forgotten\n", headLine(h))
+			fmt.Fprintf(out, "== %s: forgotten\n", headLine(h))
 			continue
 		}
 		b, err := renderDoc(s, h)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(env.Out, "== %s\n", headLine(h))
-		if len(b) > 0 && b[len(b)-1] != '\n' {
-			b = append(b, '\n') // the line of the next head starts on a line of its own
+		fmt.Fprintf(out, "== %s\n", headLine(h))
+		out.Write(b)
+		endLine(out) // the line of the next head starts on a line of its own
+	}
+	return nil
+}
+
+// endLine ends the text of out with a line feed, unless it is empty or ends with one.
+func endLine(out *bytes.Buffer) {
+	if b := out.Bytes(); len(b) > 0 && b[len(b)-1] != '\n' {
+		out.WriteByte('\n')
+	}
+}
+
+// showWaitingAt prints the documents of a kind that waits at the path p, the path of level, kind and name, by
+// showWaiting: the documents of the accepted versions at the path, and of each head at the path.
+func showWaitingAt(w io.Writer, s *sqlstore.Store, p, level, kind, name string) (bool, error) {
+	shown, err := s.Shown(level, kind, name)
+	var accepted []sqlstore.Version
+	var conflict *sqlstore.ConflictError
+	switch {
+	case err == nil:
+		accepted = []sqlstore.Version{shown}
+	case errors.As(err, &conflict):
+		accepted = conflict.Heads
+	case !errors.Is(err, sqlstore.ErrNotFound):
+		return false, err
+	}
+	var docs []string
+	for _, v := range accepted {
+		if !slices.Contains(docs, v.Doc) {
+			docs = append(docs, v.Doc)
 		}
-		if _, err := env.Out.Write(b); err != nil {
-			return err
+	}
+	hs, err := s.HeadsAt([]string{level})
+	if err != nil {
+		return false, err
+	}
+	for _, h := range hs {
+		if h.Kind == kind && h.Name == name && !slices.Contains(docs, h.Doc) {
+			docs = append(docs, h.Doc)
 		}
+	}
+	return showWaiting(w, s, p, docs, accepted, conflict)
+}
+
+// showWaiting prints the documents docs of a kind that waits, under the label p: the accepted versions, and then
+// each head that is not accepted, after the line "<p> has a version that is not accepted: <id>". With no accepted
+// version given and one document, it takes the accepted versions of that document at any path, so a waiting move
+// shows the accepted version at its old path. A label with no accepted version first gets a line that says so, and
+// accepted versions in conflict print as the heads of a document in conflict do. A body that is purged or has not
+// arrived prints as a line that says so. It reports false, and prints nothing, when no accepted version is shown
+// and no head waits: show then prints the heads as for any other kind.
+func showWaiting(w io.Writer, s *sqlstore.Store, p string, docs []string, accepted []sqlstore.Version, conflict *sqlstore.ConflictError) (bool, error) {
+	slices.Sort(docs)
+	if len(accepted) == 0 && len(docs) == 1 {
+		as, err := s.AcceptedOf(docs[0])
+		if err != nil {
+			return false, err
+		}
+		accepted = as
+		if len(as) > 1 {
+			conflict = &sqlstore.ConflictError{Conflict: sqlstore.Conflict{Type: sqlstore.ConflictOfAcceptedVersions, Doc: docs[0], Heads: as}}
+		}
+	}
+	var waiting []sqlstore.Version
+	for _, doc := range docs {
+		as, err := s.AcceptedOf(doc)
+		if err != nil {
+			return false, err
+		}
+		heads, err := docHeads(s, doc)
+		if err != nil {
+			return false, err
+		}
+		for _, h := range heads {
+			if !slices.ContainsFunc(as, func(a sqlstore.Version) bool { return a.ID == h.ID }) {
+				waiting = append(waiting, h)
+			}
+		}
+	}
+	if len(accepted) == 0 && len(waiting) == 0 {
+		return false, nil
+	}
+	var out bytes.Buffer
+	switch {
+	case conflict != nil:
+		fmt.Fprintf(&out, "%s is in conflict: %s.\n", p, conflict.Error())
+		if err := writeHeads(&out, s, accepted); err != nil {
+			return false, err
+		}
+	case len(accepted) == 1:
+		if err := writeAvailable(&out, s, accepted[0]); err != nil {
+			return false, err
+		}
+	default:
+		fmt.Fprintf(&out, "%s has no accepted version.\n", p)
+	}
+	for _, h := range waiting {
+		endLine(&out)
+		fmt.Fprintf(&out, "%s has a version that is not accepted: %s\n", p, h.ID)
+		if err := writeAvailable(&out, s, h); err != nil {
+			return false, err
+		}
+	}
+	_, err := w.Write(out.Bytes())
+	return true, err
+}
+
+// writeAvailable writes the version v as printVersion prints it. A body that is purged or has not arrived writes
+// one line that says so, so the versions after it still print.
+func writeAvailable(out *bytes.Buffer, s *sqlstore.Store, v sqlstore.Version) error {
+	err := printVersion(out, s, v)
+	switch {
+	case errors.Is(err, sqlstore.ErrPurged):
+		fmt.Fprintf(out, "The body of the version %s is purged.\n", v.ID)
+	case errors.Is(err, sqlstore.ErrNotFound):
+		fmt.Fprintf(out, "The body of the version %s has not arrived.\n", v.ID)
+	case err != nil:
+		return err
 	}
 	return nil
 }
@@ -201,10 +339,10 @@ func topicFrom(s *sqlstore.Store, h sqlstore.Version, ix store.Index) (string, e
 	return store.RenderTopicFrom(b, ix)
 }
 
-// hasLiveHead reports whether the level holds a head that is not forgotten, such as a helper, which gives no line
-// in its index.
+// hasLiveHead reports whether the level holds a shown version that is not forgotten, such as a helper, which gives
+// no line in its index.
 func hasLiveHead(s *sqlstore.Store, level string) (bool, error) {
-	hs, err := s.HeadsAt([]string{level})
+	hs, err := s.ShownAt([]string{level})
 	if err != nil {
 		return false, err
 	}

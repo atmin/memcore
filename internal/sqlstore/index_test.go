@@ -83,6 +83,7 @@ func writeIndexTree(t *testing.T) string {
 }
 
 // fillIndexStore writes each file of indexTree into a new store, and each file of forgottenFiles with its forget.
+// It accepts each skill, script and conventions file, as an import does.
 func fillIndexStore(t *testing.T) *Store {
 	t.Helper()
 	s := newStore(t)
@@ -91,7 +92,11 @@ func fillIndexStore(t *testing.T) *Store {
 		if err != nil {
 			t.Fatalf("%s: %v", f.path, err)
 		}
-		return write(t, s, Change{Doc: NewDocID(), Level: level, Kind: kind, Name: name, Exec: f.exec, Body: []byte(f.body)})
+		v := write(t, s, Change{Doc: NewDocID(), Level: level, Kind: kind, Name: name, Exec: f.exec, Body: []byte(f.body)})
+		if Waits(kind) {
+			accept(t, s, v)
+		}
+		return v
 	}
 	for _, f := range indexTree {
 		writeFile(f)
@@ -214,7 +219,11 @@ func TestIndexOfPurgedBodies(t *testing.T) {
 		first("memory", "leak", "---\nname: leak\ndescription: Read when you leak.\n---\n"),
 		{Kind: "script", Name: "run", Exec: true, Body: []byte("#!/bin/sh\n# Run when you run.\n")},
 	} {
-		purge(t, s, write(t, s, c).Body)
+		v := write(t, s, c)
+		if Waits(v.Kind) {
+			accept(t, s, v)
+		}
+		purge(t, s, v.Body)
 	}
 
 	ix, err := s.Index("")

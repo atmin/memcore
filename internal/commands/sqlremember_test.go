@@ -94,6 +94,25 @@ func parity(t *testing.T, base string, c parityCase) parityRun {
 	return parityRun{home: home, repo: repo, out: sqlOut, err: sqlErr}
 }
 
+// acceptAll accepts each head of the store of MEMCORE_HOME that waits for an accept.
+func acceptAll(t *testing.T) {
+	t.Helper()
+	s := openSQL(t, os.Getenv("MEMCORE_HOME"))
+	us, err := s.Unaccepted()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, u := range us {
+		ids = append(ids, u.ID)
+	}
+	if len(ids) > 0 {
+		if err := s.Accept(ids); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // errText returns the text of err, or "" for nil.
 func errText(err error) string {
 	if err == nil {
@@ -103,9 +122,11 @@ func errText(err error) string {
 }
 
 // wantStoreEqualsRepo checks that the export of the store equals the documents of the git repo. A level index
-// and a topic index compare by the print of show, as the plan sqlite-writes names.
+// and a topic index compare by the print of show, as the plan sqlite-writes names. The git store indexes the files
+// of its tree, so the store first accepts each head that waits, as the person does after a review.
 func wantStoreEqualsRepo(t *testing.T, repo string) {
 	t.Helper()
+	acceptAll(t)
 	exported := treeFiles(t, exportT(t))
 	docs := treeDocuments(t, repo)
 	for p, kind := range docs {

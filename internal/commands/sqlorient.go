@@ -73,8 +73,8 @@ func runSQLHelp(env Env, args []string) error {
 
 // runSQLOrient prints what orient of the git store prints, from the SQLite store: the header, the voice skill and
 // the indexes from the working directory to the root. The header names the folder of the store and lists the
-// commands of the store. No line carries the label [unreviewed], and the voice comes from the head of the voice
-// skill. It runs no git.
+// commands of the store. No line carries the label [unreviewed], and the voice comes from the accepted version of
+// the voice skill. It runs no git.
 func runSQLOrient(env Env, args []string) error {
 	if len(args) != 0 {
 		return usageErr("usage: memcore orient, with " + storeSwitch + "=sqlite")
@@ -195,17 +195,17 @@ func sqlOrientation(s *sqlstore.Store, cwd string) (orientText, error) {
 	return o, nil
 }
 
-// writeVoice writes the parts Always and Talking of the head of the voice skill, as orient of the git store
-// writes them from the accepted version.
+// writeVoice writes the parts Always and Talking of the accepted version of the voice skill, as orient of the git
+// store writes them.
 func writeVoice(w *strings.Builder, s *sqlstore.Store) error {
-	h, err := s.Head("", "skill", "voice/SKILL.md")
+	h, err := s.Shown("", "skill", "voice/SKILL.md")
 	var conflict *sqlstore.ConflictError
 	switch {
 	case errors.Is(err, sqlstore.ErrNotFound):
 		fmt.Fprintf(w, "The store holds no voice skill at %s.\n", voicePath)
 		return nil
 	case errors.As(err, &conflict):
-		fmt.Fprintf(w, "The voice skill is in conflict: memcore show %s prints each head.\n", voicePath)
+		fmt.Fprintf(w, "The voice skill is in conflict: memcore show %s prints each version.\n", voicePath)
 		return nil
 	case err != nil:
 		return err
@@ -225,10 +225,11 @@ func writeVoice(w *strings.Builder, s *sqlstore.Store) error {
 }
 
 // docCounts counts the plans and the notes of each level, as countDocs counts them in a tree: each path with a
-// head that is not forgotten, in its folders too, with no part of its name that starts with a dot. A README.md
-// inside a folder of plans is no plan. Two heads at one path count once, as the one file of a tree.
+// shown version that is not forgotten, in its folders too, with no part of its name that starts with a dot. A
+// README.md inside a folder of plans is no plan. Two shown versions at one path count once, as the one file of a
+// tree.
 func docCounts(s *sqlstore.Store, levels []string) (map[string]map[string]int, error) {
-	hs, err := s.HeadsAt(levels)
+	hs, err := s.ShownAt(levels)
 	if err != nil {
 		return nil, err
 	}

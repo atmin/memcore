@@ -21,17 +21,20 @@ var lineKinds = map[string]string{
 	"glossary":    store.KindGlossary,
 }
 
-// Index returns the index of a level from the heads of the store, with the lines that store.LinesIn gives
-// for a tree:
+// Index returns the index of a level from the shown versions of the store, with the lines that store.LinesIn
+// gives for a tree:
 //   - a memory, a plan and a note whose name holds no slash, with its description;
 //   - a topic folder directly in memories/ or notes/, with a slash after its name;
 //   - a skill, by the head of its SKILL.md;
 //   - a script that is executable;
 //   - the conventions and the glossary, with their fixed texts;
-//   - a child level: the next part of the name of each level below that holds a head that is not forgotten.
+//   - a child level: the next part of the name of each level below that holds a shown version that is not
+//     forgotten.
 //
-// Every line but a child level needs a head that is not forgotten, and none has a name that starts with a dot.
-// The lines are in the order of store.Kinds, then by name. Of two heads at one path, the newest gives the line.
+// The shown version of a skill, a script and a conventions file is its accepted version, and of every other kind
+// its head. Every line but a child level needs a shown version that is not forgotten, and none has a name that
+// starts with a dot. The lines are in the order of store.Kinds, then by name. Of two shown versions at one path,
+// the newest gives the line.
 func (s *Store) Index(level string) (store.Index, error) {
 	ix, err := s.index(level)
 	if err != nil {
@@ -43,7 +46,7 @@ func (s *Store) Index(level string) (store.Index, error) {
 // index is Index without the context of its error.
 func (s *Store) index(level string) (store.Index, error) {
 	ix := store.Index{Level: level}
-	hs, err := s.HeadsAt([]string{level})
+	hs, err := s.ShownAt([]string{level})
 	if err != nil {
 		return ix, err
 	}
@@ -147,10 +150,11 @@ func (s *Store) lineText(h Version, p string) (string, error) {
 	return store.NoDescription(p), nil
 }
 
-// childLevels returns the next part of the name of each level below level that holds a head that is not
+// childLevels returns the next part of the name of each level below level that holds a shown version that is not
 // forgotten, sorted.
 func (s *Store) childLevels(level string) ([]string, error) {
-	rows, err := s.db.Query(`SELECT DISTINCT level FROM head WHERE forgotten = 0`)
+	rows, err := s.db.Query(`SELECT level FROM head WHERE forgotten = 0 AND kind NOT IN (` + waitingList + `)
+		UNION SELECT level FROM accepted WHERE forgotten = 0 AND kind IN (` + waitingList + `)`)
 	if err != nil {
 		return nil, fmt.Errorf("read the levels: %w", err)
 	}
