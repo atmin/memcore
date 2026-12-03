@@ -27,6 +27,7 @@ func storeCommands() []Command {
 		{Name: "orient", Does: "Shows these commands, the voice and the indexes from the working directory up to the root.", Run: runSQLOrient},
 		{Name: "show", Args: "<path>[@<version>] | doc:<id>[@<version>]", Does: "Prints a document, an index, or an old version of a document from the store.", More: "It prints each head of a document in conflict.", Run: runSQLShow},
 		{Name: "history", Args: "<path> [<version>] | doc:<id> [<version>]", Does: "Lists the versions of a document, the newest first, with what each changed.", More: "With a version, it prints the changed lines of that version.", Run: runSQLHistory},
+		{Name: "search", Args: "[--memory] <words>", Does: "Prints the best 20 lines of the transcripts of this machine that hold every word, best first.", More: "An argument with a space is a phrase. With --memory, it prints each document of the store that holds every word, with its path and the first line that matches.", Run: runSQLSearch},
 		{Name: "remember", Args: "[--new] [--at <dir>] [--topic <topic>]", Does: "Places, checks and stores a memory that it reads from standard input.", More: "It lists near-duplicates and writes nothing, unless --new.", Run: runSQLRemember},
 		{Name: "revise", Args: "<path or name> --reason <text>", Does: "Replaces a document with the one on standard input, checks it, and stores it with the reason.", Run: runSQLRevise},
 		{Name: "forget", Args: "<path or name> --reason <text>", Does: "Forgets a document, or the folder of a skill, with the reason.", Run: runSQLForget},

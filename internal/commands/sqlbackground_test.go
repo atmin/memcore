@@ -50,6 +50,7 @@ func TestACommandStartsASync(t *testing.T) {
 		{[]string{"orient"}, ""},
 		{[]string{"show", "memories/fact.md"}, ""},
 		{[]string{"history", "memories/fact.md"}, ""},
+		{[]string{"search", "fact"}, ""},
 		{[]string{"remember", "--new"}, memoryText("other", "Read when you need another fact.", "Another fact.")},
 		{[]string{"revise", "fact", "--reason", "a test"}, memoryText("fact", "Read when you need a fact.", "A new fact.")},
 		{[]string{"move", "fact", "renamed", "--reason", "a test"}, ""},
