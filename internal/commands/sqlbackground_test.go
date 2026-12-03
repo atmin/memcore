@@ -68,6 +68,7 @@ func TestACommandStartsASync(t *testing.T) {
 	}
 	delete(listed, "init")
 	delete(listed, "join")
+	delete(listed, "purge") // purge handles its own sync, after the person confirms
 	if len(listed) != 0 {
 		t.Fatalf("the table misses the commands %v", listed)
 	}

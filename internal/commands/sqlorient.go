@@ -30,6 +30,7 @@ func storeCommands() []Command {
 		{Name: "remember", Args: "[--new] [--at <dir>] [--topic <topic>]", Does: "Places, checks and stores a memory that it reads from standard input.", More: "It lists near-duplicates and writes nothing, unless --new.", Run: runSQLRemember},
 		{Name: "revise", Args: "<path or name> --reason <text>", Does: "Replaces a document with the one on standard input, checks it, and stores it with the reason.", Run: runSQLRevise},
 		{Name: "forget", Args: "<path or name> --reason <text>", Does: "Forgets a document, or the folder of a skill, with the reason.", Run: runSQLForget},
+		{Name: "purge", Args: "<path>@<version> | doc:<id>@<version>", Does: "Removes the body of a version for good, after the person confirms at the terminal.", More: "Only the person runs it. It lists every version that names the body, with its reason, and keeps the version rows.", Yours: true, Run: runSQLPurge},
 		{Name: "move", Args: "<path or name> <new name or path> --reason <text>", Does: "Renames a memory, a note or a plan, or moves it to a topic folder or another level, and rewrites every link to it in the same write.", Run: runSQLMove},
 		{Name: "draft", Args: "<kind> [<name>]", Does: "Starts a plan, a note, a script, a helper, a skill, a topic folder, a conventions file or a glossary from its template, and stores it.", Run: runSQLDraft},
 		{Name: "verify", Args: "<path>", Does: "Checks a document, or every document under a path of the store, for dead references and forbidden words.", Run: runSQLVerify},

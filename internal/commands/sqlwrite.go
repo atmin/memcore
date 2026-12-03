@@ -16,7 +16,8 @@ import (
 
 // workTree is the temporary tree of one write command of the SQLite store. It holds one file for each path with
 // a live head, as export writes it, a topic index as show prints it, and the index of the root and of each
-// level above a live head. The checks of the git store run on it, unchanged.
+// level above a live head. A purged head has an empty file that keeps its path and mode for the checks.
+// The checks of the git store run on it, unchanged.
 type workTree struct {
 	dir    string                        // the folder, from os.MkdirTemp
 	named  string                        // the document of the command, or ""
@@ -24,6 +25,7 @@ type workTree struct {
 	docs   map[string][]sqlstore.Version // every head of each document, as the command read them
 	files  map[string]sqlstore.Version   // the head whose file the tree holds, by its path
 	live   map[string][]string           // the documents with a live head at each path, sorted
+	purged map[string]bool               // the paths whose files stand for purged bodies
 }
 
 // openWorkTree reads the heads of the store once, and writes the tree into a new temporary folder. doc names
@@ -88,22 +90,25 @@ var workTreeOpened = func() {}
 
 // write writes the files of the tree, and the indexes of the levels.
 func (w *workTree) write(s *sqlstore.Store) error {
-	var heads []sqlstore.Version
+	var files []exportFile
 	for _, p := range slices.Sorted(maps.Keys(w.files)) {
-		heads = append(heads, w.files[p])
-	}
-	files, err := headFiles(s, heads)
-	if err != nil {
-		return err
-	}
-	for i, h := range heads {
-		if h.Kind == "topic" {
-			text, err := topicText(s, h)
-			if err != nil {
-				return err
-			}
-			files[i].data = []byte(text)
+		h := w.files[p]
+		b, err := renderDoc(s, h)
+		if err == nil && h.Kind == "topic" {
+			var text string
+			text, err = topicText(s, h)
+			b = []byte(text)
 		}
+		if errors.Is(err, sqlstore.ErrPurged) {
+			if w.purged == nil {
+				w.purged = map[string]bool{}
+			}
+			w.purged[p] = true
+			b = nil
+		} else if err != nil {
+			return err
+		}
+		files = append(files, exportFile{path: p, data: b, exec: h.Exec})
 	}
 	for _, l := range w.levels {
 		ix, err := s.Index(l)
@@ -248,6 +253,9 @@ func applyStore(s *sqlstore.Store, w *workTree, c storeChange) ([]sqlstore.Versi
 	var written []string
 	for _, f := range c.writes {
 		from, moved := movedFrom[f.path]
+		if moved && w.purged[from] {
+			return nil, fmt.Errorf("move %s: %w", from, sqlstore.ErrPurged)
+		}
 		if len(c.moves) > 0 && !moved && store.IsTopicIndex(f.path) {
 			continue // show makes the list of a topic index from a query
 		}
@@ -266,7 +274,7 @@ func applyStore(s *sqlstore.Store, w *workTree, c storeChange) ([]sqlstore.Versi
 			if len(c.moves) > 0 && !moved && w.inConflict(doc) {
 				return nil, inputErrf("move would rewrite %s, whose document %s is in conflict, so move wrote nothing: end that conflict first", f.path, doc)
 			}
-			if len(heads) == 1 && !moved {
+			if len(heads) == 1 && !moved && !w.purged[from] {
 				one := heads[0]
 				same := one.Level == level && one.Kind == kind && one.Name == name && one.Exec == exec && one.Body == sqlstore.StoredHash(kind, f.content)
 				if !same && kind == "topic" && one.Exec == exec {

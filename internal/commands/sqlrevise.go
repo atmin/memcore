@@ -82,7 +82,7 @@ func runSQLRevise(env Env, args []string) error {
 		if want := strings.TrimSuffix(path.Base(rel), ".md"); m.Name != want {
 			return inputErrf("the name of %s is %s: a new name is memcore move", rel, want)
 		}
-		if m.Sessions, err = oldSessions(s, doc, full, gone); err != nil {
+		if m.Sessions, err = oldSessions(s, doc, full, gone || w.purged[rel]); err != nil {
 			return fmt.Errorf("read the sessions of %s: %w", rel, err)
 		}
 		if agent, id := agentSession(); id != "" && !slices.Contains(m.Sessions, agent+":"+id) {
@@ -177,9 +177,9 @@ func reviseTarget(w *workTree, arg, doc string) (string, string, error) {
 }
 
 // oldSessions returns the sessions of a memory before a revise: those of its file in the tree, or for a document
-// whose heads are all forgets, those of the store.
-func oldSessions(s *sqlstore.Store, doc, full string, gone bool) ([]string, error) {
-	if gone {
+// whose heads are all forgets or whose file stands for a purged body, those of the store.
+func oldSessions(s *sqlstore.Store, doc, full string, noBody bool) ([]string, error) {
+	if noBody {
 		return s.Sessions(doc)
 	}
 	old, err := os.Open(full)
