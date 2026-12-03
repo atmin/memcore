@@ -18,7 +18,7 @@ import (
 
 // runSQLRevise replaces a document of the SQLite store with the one on standard input, checks it, and stores it
 // with the reason, as runRevise does. The document is a path, the name of a memory, or doc:<id>. The new version
-// names every head of the document as a parent. It runs no git, and writes no event.
+// names every head of the document as a parent. It runs no git.
 func runSQLRevise(env Env, args []string) error {
 	flags := flag.NewFlagSet("revise", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -79,6 +79,7 @@ func runSQLRevise(env Env, args []string) error {
 		if err != nil {
 			return err
 		}
+		env.event().input(m.Name, m.Description, m.Type)
 		if want := strings.TrimSuffix(path.Base(rel), ".md"); m.Name != want {
 			return inputErrf("the name of %s is %s: a new name is memcore move", rel, want)
 		}
@@ -99,6 +100,7 @@ func runSQLRevise(env Env, args []string) error {
 			if sessions, err = fileSessions(kind, content); err != nil {
 				return inputErrf("read the sessions of %s: %w", rel, err)
 			}
+			env.event().input(sessions...) // a failed write of a session quotes it
 		}
 	}
 

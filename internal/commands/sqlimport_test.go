@@ -486,6 +486,10 @@ func TestImportRefusesAStoreInsideItsTree(t *testing.T) {
 			t.Errorf("MEMCORE_HOME=%s: the import succeeded:\n%s", dir, out)
 		}
 	}
+	// In the first case the tree is the folder of the store, so the refused import logs its event there.
+	if err := os.Remove(filepath.Join(tree, storeLogFile)); err != nil {
+		t.Fatal(err)
+	}
 	if after := snapshotOf(t, tree); !reflect.DeepEqual(after, before) {
 		t.Errorf("a refused import changed its tree")
 	}

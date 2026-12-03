@@ -39,7 +39,8 @@ func initT(t *testing.T, dir string, args ...string) string {
 	return out
 }
 
-// storeEntries returns the names in the folder of the store dir, sorted, or none when the folder is missing.
+// storeEntries returns the names in the folder of the store dir, sorted, or none when the folder is missing. It
+// leaves out the use log of the store, which each command appends to.
 func storeEntries(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -48,7 +49,9 @@ func storeEntries(t *testing.T, dir string) []string {
 	}
 	var out []string
 	for _, e := range entries {
-		out = append(out, e.Name())
+		if e.Name() != storeLogFile {
+			out = append(out, e.Name())
+		}
 	}
 	return out
 }

@@ -18,7 +18,8 @@ import (
 // ErrUnknown means that the table holds no command of that name.
 var ErrUnknown = errors.New("unknown command")
 
-// Event is one line of the use log, .git/memcore/log.jsonl. No field holds standard input.
+// Event is one line of a use log: .git/memcore/log.jsonl of the memory repo, or log.jsonl in the folder of the
+// SQLite store. No field holds standard input.
 type Event struct {
 	Time     string         `json:"time"`
 	Session  string         `json:"session,omitempty"`
@@ -58,15 +59,10 @@ func Late(name string, args []string) bool {
 
 // Run runs one command of the table, then appends its event to the use log of the memory repo.
 // A command outside a memory repo, such as a failed init, logs nothing. A command of the SQLite store runs
-// before Run locates the memory repo, and Run does nothing else for it.
+// before Run locates the memory repo, and runStore appends its event to the use log of the store.
 func Run(env Env, name string, args []string) error {
 	if run, ok := sqlCommand(name); ok {
-		err := runSQL(env, name, args, run)
-		// A failed start warns, and keeps the result of the command.
-		if serr := autoSync(name, args); serr != nil {
-			fmt.Fprintf(env.Err, "warning: %v\n", serr)
-		}
-		return err
+		return runStore(env, name, args, run)
 	}
 	var cmd *Command
 	for _, c := range Table() {
@@ -142,7 +138,7 @@ func Run(env Env, name string, args []string) error {
 }
 
 // runSQL runs a command of the SQLite store. It prints the help for --help and -h, and ends an input error with
-// the pointer to the help, as Run does for a command of the git store. It writes no event.
+// the pointer to the help, as Run does for a command of the git store. runStore writes its event.
 func runSQL(env Env, name string, args []string, run func(Env, []string) error) error {
 	var err error
 	if slices.Contains(args, "--help") || slices.Contains(args, "-h") {

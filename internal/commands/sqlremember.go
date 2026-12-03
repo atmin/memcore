@@ -15,7 +15,7 @@ import (
 )
 
 // runSQLRemember places, checks and stores a memory that it reads from standard input, as runRemember does,
-// in the SQLite store. The checks run on the work tree. It runs no git, and writes no event.
+// in the SQLite store. The checks run on the work tree. It runs no git.
 func runSQLRemember(env Env, args []string) error {
 	flags := flag.NewFlagSet("remember", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -40,6 +40,7 @@ func runSQLRemember(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	env.event().input(m.Name, m.Description, m.Type)
 	m.Sessions = nil
 	if agent, id := agentSession(); id != "" {
 		m.Sessions = []string{agent + ":" + id}

@@ -618,8 +618,8 @@ func TestImportOfTranscriptsWritesNoDocument(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if name := strings.TrimSuffix(strings.TrimSuffix(e.Name(), "-wal"), "-shm"); name != "archive.db" {
-			t.Errorf("the store folder holds %s after an import of transcripts, want only archive.db", e.Name())
+		if name := strings.TrimSuffix(strings.TrimSuffix(e.Name(), "-wal"), "-shm"); name != "archive.db" && name != storeLogFile {
+			t.Errorf("the store folder holds %s after an import of transcripts, want only archive.db and the use log", e.Name())
 		}
 	}
 }

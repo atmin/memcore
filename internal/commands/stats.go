@@ -251,7 +251,12 @@ func summary(repo string, now time.Time) (string, error) {
 // that do not parse. Such a line is not an event, or its time is not RFC 3339. A blank line does not parse
 // either. A missing log holds no event.
 func readLog(repo string) ([]Event, int, error) {
-	f, err := os.Open(filepath.Join(store.StateDir(repo), "log.jsonl"))
+	return readLogFile(filepath.Join(store.StateDir(repo), "log.jsonl"))
+}
+
+// readLogFile reads the use log in the file p, and counts the broken lines. A missing file holds no event.
+func readLogFile(p string) ([]Event, int, error) {
+	f, err := os.Open(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, 0, nil
 	}
