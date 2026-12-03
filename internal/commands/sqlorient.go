@@ -34,6 +34,7 @@ func storeCommands() []Command {
 		{Name: "verify", Args: "<path>", Does: "Checks a document, or every document under a path of the store, for dead references and forbidden words.", Run: runSQLVerify},
 		{Name: "import", Args: "<dir>", Does: "Reads a tree of Markdown files into the store, and prints a report.", Run: runSQLImport},
 		{Name: "export", Args: "<dir>", Does: "Writes the documents of the store as a tree into an empty folder.", More: "It refuses a store with a conflict.", Run: runSQLExport},
+		{Name: "init", Args: "<bucket> [--region <region>] [--path-style]", Does: "Connects the store to an empty bucket, prints the new root key once, and delivers every row.", More: "An absolute path names a folder, and https://<endpoint>/<bucket>[/<prefix>] an S3 bucket, whose keys come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. On a store with a root key, it fills an empty bucket again, and prints no key.", Run: runSQLInit},
 	}
 }
 

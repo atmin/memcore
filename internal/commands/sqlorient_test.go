@@ -106,7 +106,7 @@ func TestOrientListsTheCommandsOfTheStore(t *testing.T) {
 	}
 }
 
-// wantStoreCommands checks that print lists the eleven commands of the store, in order, and that no line names a
+// wantStoreCommands checks that print lists the twelve commands of the store, in order, and that no line names a
 // command of the git store alone, such as push or a command that only the person runs.
 func wantStoreCommands(t *testing.T, print string) {
 	t.Helper()
@@ -117,10 +117,10 @@ func wantStoreCommands(t *testing.T, print string) {
 			listed = append(listed, name)
 		}
 	}
-	if len(storeCommandNames) != 11 || strings.Join(listed, ",") != strings.Join(storeCommandNames, ",") {
-		t.Errorf("the print lists the commands %v, want the eleven %v:\n%s", listed, storeCommandNames, print)
+	if len(storeCommandNames) != 12 || strings.Join(listed, ",") != strings.Join(storeCommandNames, ",") {
+		t.Errorf("the print lists the commands %v, want the twelve %v:\n%s", listed, storeCommandNames, print)
 	}
-	gitOnly := regexp.MustCompile(`\b(push|recover|drop|ui|init)\b`)
+	gitOnly := regexp.MustCompile(`\b(push|recover|drop|ui)\b`)
 	for _, line := range strings.Split(print, "\n") {
 		if gitOnly.MatchString(line) {
 			t.Errorf("a line names a command of the git store alone: %q", line)
