@@ -789,3 +789,149 @@ func TestReviewListsAnObjectThatACompactionRefused(t *testing.T) {
 	}
 	wantIn(t, "review", reviewT(t), "The last sync refused 1 object:\n", "- "+live[0]+", with the class ")
 }
+
+// machine is a store of a test with two or more machines: the folder of its store and its home.
+type machine struct{ dir, home string }
+
+// use makes the commands that follow run on m: its store and its home, with ~/.local/bin.
+func (m machine) use(t *testing.T) {
+	t.Helper()
+	t.Setenv("MEMCORE_HOME", m.dir)
+	t.Setenv("HOME", m.home)
+}
+
+// sync runs one sync of m.
+func (m machine) sync(t *testing.T) {
+	t.Helper()
+	m.use(t)
+	syncT(t, m.dir)
+}
+
+// open opens the store of m for the test to read and write.
+func (m machine) open(t *testing.T) *sqlstore.Store {
+	t.Helper()
+	return openSQL(t, m.dir)
+}
+
+// twoMachines returns two machines whose stores share one bucket folder, the path of the folder and the bucket.
+func twoMachines(t *testing.T) (machine, machine, string, *bucket.Folder) {
+	t.Helper()
+	sqlEnv(t)
+	folder, b := syncFolder(t, syncKey(1, 0x21))
+	var ms []machine
+	for _, name := range []string{"a", "b"} {
+		m := machine{dir: filepath.Join(t.TempDir(), name), home: t.TempDir()}
+		connectT(t, m.dir, folder)
+		ms = append(ms, m)
+	}
+	return ms[0], ms[1], folder, b
+}
+
+func TestAnUnacceptedVersionReachesTheOtherMachine(t *testing.T) {
+	a, b, _, _ := twoMachines(t)
+	v := writeCheck(t, a.open(t))
+
+	a.sync(t)
+	b.sync(t)
+
+	if ids := unaccepted(t, b.open(t)); len(ids) != 1 || ids[0] != v.ID {
+		t.Errorf("the second machine waits for %v, want the version %s", ids, v.ID)
+	}
+	b.use(t)
+	wantIn(t, "review on the second machine", reviewT(t), waitLine("bin/check", v))
+}
+
+func TestAnAcceptReachesTheOtherMachine(t *testing.T) {
+	a, b, _, _ := twoMachines(t)
+	v := writeCheck(t, a.open(t))
+	a.sync(t)
+	b.sync(t)
+	b.use(t)
+	acceptT(t, v.ID[:12])
+
+	b.sync(t)
+	a.sync(t)
+
+	if got, err := a.open(t).Shown("", "script", "check"); err != nil || got.ID != v.ID {
+		t.Errorf("the first machine shows %s, %v; want the version %s", got.ID, err, v.ID)
+	}
+	wantFile(t, a.dir, "bin/check", checkOne, 0o755)
+	wantLink(t, a.home, a.dir, "check", "bin/check")
+}
+
+func TestAFetchedScriptHasNoLinkBeforeItsAccept(t *testing.T) {
+	a, b, _, _ := twoMachines(t)
+	writeCheck(t, a.open(t))
+	a.sync(t)
+
+	b.sync(t)
+
+	for _, m := range []machine{a, b} {
+		wantNoFile(t, m.dir, "bin/check")
+		wantNoLink(t, m.home, "check")
+	}
+}
+
+// acceptRow returns the machine and the time of the accept row of the version id in the store of m.
+func acceptRow(t *testing.T, m machine, id string) (string, int64) {
+	t.Helper()
+	var machine string
+	var at int64
+	if err := purgeDB(t, m.dir).QueryRow(`SELECT machine, time FROM accept WHERE version = ?`, id).Scan(&machine, &at); err != nil {
+		t.Fatalf("read the accept of %s in %s: %v", id, m.dir, err)
+	}
+	return machine, at
+}
+
+func TestTwoMachinesAcceptOneVersion(t *testing.T) {
+	a, b, _, _ := twoMachines(t)
+	v := writeCheck(t, a.open(t))
+	a.sync(t)
+	b.sync(t)
+	acceptSQL(t, a.open(t), v)
+	acceptSQL(t, b.open(t), v)
+	am, at := acceptRow(t, a, v.ID)
+	bm, bt := acceptRow(t, b, v.ID)
+	if am == bm {
+		t.Fatalf("both machines accepted as %s", am)
+	}
+
+	a.sync(t)
+	b.sync(t)
+	a.sync(t)
+
+	wantMachine, wantTime := am, at
+	if bt < at || bt == at && bm < am {
+		wantMachine, wantTime = bm, bt
+	}
+	for _, m := range []machine{a, b} {
+		if gm, gt := acceptRow(t, m, v.ID); gm != wantMachine || gt != wantTime {
+			t.Errorf("the store %s holds the accept of %s at %d, want the smaller one of %s at %d", m.dir, gm, gt, wantMachine, wantTime)
+		}
+		wantFile(t, m.dir, "bin/check", checkOne, 0o755)
+	}
+}
+
+func TestAnAcceptReachesAMachineThatJoinsAfterACompaction(t *testing.T) {
+	a, _, folder, bk := twoMachines(t)
+	s := a.open(t)
+	v := writeCheck(t, s)
+	acceptSQL(t, s, v)
+	a.sync(t)
+	// More than 64 live objects: the next sync compacts them.
+	deliverMany(t, bk, 65)
+	a.sync(t)
+	if live, archive := listKeys(t, bk, "live/"), listKeys(t, bk, "archive/"); len(live) != 0 || len(archive) == 0 {
+		t.Fatalf("after the compaction, live/ holds %d objects and archive/ %d, want none and some", len(live), len(archive))
+	}
+	c := machine{dir: filepath.Join(t.TempDir(), "c"), home: t.TempDir()}
+	c.use(t)
+
+	joinT(t, c.dir, syncRoot.Text()+"\n", folder)
+
+	if got, err := c.open(t).Shown("", "script", "check"); err != nil || got.ID != v.ID {
+		t.Errorf("the joined machine shows %s, %v; want the version %s", got.ID, err, v.ID)
+	}
+	wantFile(t, c.dir, "bin/check", checkOne, 0o755)
+	wantLink(t, c.home, c.dir, "check", "bin/check")
+}
