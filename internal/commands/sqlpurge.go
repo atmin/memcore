@@ -29,6 +29,9 @@ func runSQLPurge(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	if a.session != "" {
+		return inputErrf("%s names a transcript: purge takes a document, and show prints a transcript", args[0])
+	}
 	s, err := openStore()
 	if err != nil {
 		return err

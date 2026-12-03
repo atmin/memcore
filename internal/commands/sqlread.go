@@ -65,22 +65,35 @@ type docArg struct {
 	doc     string // the id of the document after doc:, or its first characters
 	version string // the version reference after @, or ""
 	literal string // the whole argument as a clean path, when it ends in @ and hex; resolveArg prefers it
+	session string // the id after session:, which names a transcript of the archive, or ""
 	refErr  error  // the error of a reference that breaks its rule; resolveArg returns it
 }
 
 // docPrefix is the prefix of an argument that names a document by its id.
 const docPrefix = "doc:"
 
+// sessionPrefix is the prefix of an argument of show that names a transcript of the archive: by its key, or by a
+// prefix of its session.
+const sessionPrefix = "session:"
+
 // minRef is the least count of characters of an id that a reference holds.
 const minRef = 6
 
 var hexText = regexp.MustCompile(`^[0-9a-f]+$`)
 
-// parseDocArg reads the argument of show or history: <path>[@<version>] or doc:<id>[@<version>].
+// parseDocArg reads the argument of show or history: <path>[@<version>], doc:<id>[@<version>] or session:<id>.
 // A text after the last @ is a version reference only when it is lower-case hex. A path may end in @ and hex
 // too, so parseDocArg keeps the whole argument as a path, and resolveArg prefers it when it holds a document.
+// session:<id> names a transcript, which only show prints.
 func parseDocArg(arg string) (docArg, error) {
 	a := docArg{arg: arg}
+	if id, ok := strings.CutPrefix(arg, sessionPrefix); ok {
+		if id == "" {
+			return a, inputErrf("%s names no transcript: session:<id> takes the key of a transcript, or a prefix of its session", arg)
+		}
+		a.session = id
+		return a, nil
+	}
 	rest := arg
 	if i := strings.LastIndex(rest, "@"); i >= 0 && hexText.MatchString(rest[i+1:]) {
 		if !strings.HasPrefix(rest, docPrefix) {

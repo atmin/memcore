@@ -20,6 +20,9 @@ func runSQLHistory(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	if a.session != "" {
+		return inputErrf("%s names a transcript: history takes a document, and show prints a transcript", args[0])
+	}
 	var second string
 	if len(args) == 2 {
 		if second, err = parseRef(args[1]); err != nil {

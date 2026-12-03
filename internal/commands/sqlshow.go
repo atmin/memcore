@@ -3,13 +3,18 @@ package commands
 import (
 	"bytes"
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/atmin/memcore/internal/archive"
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
@@ -21,11 +26,14 @@ import (
 // so.
 func runSQLShow(env Env, args []string) error {
 	if len(args) != 1 {
-		return usageErr("usage: memcore show <path>[@<version>] | doc:<id>[@<version>], with " + storeSwitch + "=sqlite")
+		return usageErr("usage: memcore show <path>[@<version>] | doc:<id>[@<version>] | session:<id>, with " + storeSwitch + "=sqlite")
 	}
 	a, err := parseDocArg(args[0])
 	if err != nil {
 		return err
+	}
+	if a.session != "" {
+		return showSession(env, a.session)
 	}
 	s, err := openStore()
 	if err != nil {
@@ -347,4 +355,58 @@ func hasLiveHead(s *sqlstore.Store, level string) (bool, error) {
 		return false, err
 	}
 	return slices.ContainsFunc(hs, func(h sqlstore.Version) bool { return !h.Forgotten }), nil
+}
+
+// showSession prints the transcript of the archive that id selects: its header as one line, then each line as its
+// time, who spoke and its text. id is the key of a transcript, or a prefix of a session. An id that fits several
+// transcripts prints their keys, and an error.
+func showSession(env Env, id string) error {
+	dir, err := storeDir()
+	if err != nil {
+		return err
+	}
+	// show reads only an archive that a sync made, and creates none.
+	if _, err := os.Stat(filepath.Join(dir, archive.File)); errors.Is(err, fs.ErrNotExist) {
+		return inputErrf("%s%s names no transcript: the archive of transcripts is empty", sessionPrefix, id)
+	}
+	a, err := archive.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	ts, err := a.Transcripts(id)
+	if err != nil {
+		return err
+	}
+	switch len(ts) {
+	case 0:
+		return inputErrf("%s%s names no transcript: session:<id> takes the key of a transcript, or a prefix of its session", sessionPrefix, id)
+	case 1:
+	default:
+		var w strings.Builder
+		for _, t := range ts {
+			fmt.Fprintf(&w, "%s%s\n", sessionPrefix, t.Key)
+		}
+		if _, err := io.WriteString(env.Out, w.String()); err != nil {
+			return fmt.Errorf("print the keys of the transcripts: %w", err)
+		}
+		return inputErrf("%s%s fits %d transcripts: show one by its key, as printed above", sessionPrefix, id, len(ts))
+	}
+	lines, err := a.Lines(ts[0].ID)
+	if err != nil {
+		return err
+	}
+	var w bytes.Buffer
+	enc := json.NewEncoder(&w)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(ts[0].Header); err != nil {
+		return fmt.Errorf("print the header of the transcript: %w", err)
+	}
+	for _, l := range lines {
+		fmt.Fprintf(&w, "%s %s: %s\n", l.Time, l.Who, l.Text)
+	}
+	if _, err := env.Out.Write(w.Bytes()); err != nil {
+		return fmt.Errorf("print the transcript: %w", err)
+	}
+	return nil
 }

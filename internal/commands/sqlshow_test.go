@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/atmin/memcore/internal/archive"
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
@@ -401,5 +402,131 @@ func TestShowOfAPathThatEndsInHex(t *testing.T) {
 	}
 	if out, err := run(t, t.TempDir(), "", "show", "bin/tool@abcde"); err == nil || !strings.Contains(err.Error(), "a reference is a version id") {
 		t.Errorf("show of a short reference returned %v, want the rule of a reference\n%s", err, out)
+	}
+}
+
+// appendTranscript appends a transcript with key and header h, and a line of the person for each text, to the
+// archive of the store in dir.
+func appendTranscript(t *testing.T, dir, key string, h archive.Header, texts ...string) {
+	t.Helper()
+	a, err := archive.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	var lines []archive.Line
+	for _, text := range texts {
+		lines = append(lines, archive.Line{Time: "2026-11-04T10:00:00Z", Who: "you", Text: text})
+	}
+	if _, err := a.Append(key, h, lines, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestShowSessionPrintsATranscript(t *testing.T) {
+	dir := sqlEnv(t)
+	appendTranscript(t, dir, shopKey, shopHeader, "Plant the tomatoes.", `Say "when".`)
+	want := `{"agent":"claude","session":"s1","dir":"/work/shop"}` + "\n" +
+		"2026-11-04T10:00:00Z you: Plant the tomatoes.\n" +
+		`2026-11-04T10:00:00Z you: Say "when".` + "\n"
+	if out := showT(t, "session:s1"); out != want {
+		t.Errorf("show session:s1 prints\n%s\nwant\n%s", out, want)
+	}
+	if out := showT(t, "session:"+shopKey); out != want {
+		t.Errorf("show by the key prints\n%s\nwant\n%s", out, want)
+	}
+}
+
+func TestShowSessionTakesAPrefix(t *testing.T) {
+	dir := sqlEnv(t)
+	appendTranscript(t, dir, "codex/p/0f3a-77.jsonl", archive.Header{Agent: "codex", Session: "0f3a-77"}, "Review the commit.")
+	appendTranscript(t, dir, "codex/p/9b1c-12.jsonl", archive.Header{Agent: "codex", Session: "9b1c-12"}, "Count the files.")
+	if out := showT(t, "session:0f3"); !strings.Contains(out, "Review the commit.") || strings.Contains(out, "Count the files.") {
+		t.Errorf("show of a prefix prints\n%s\nwant only the session 0f3a-77", out)
+	}
+}
+
+func TestShowSessionListsSeveralMatches(t *testing.T) {
+	dir := sqlEnv(t)
+	appendTranscript(t, dir, "codex/p/abc-1.jsonl", archive.Header{Agent: "codex", Session: "abc-1"}, "One.")
+	appendTranscript(t, dir, "codex/p/abc-2.jsonl", archive.Header{Agent: "codex", Session: "abc-2"}, "Two.")
+	out, err := run(t, t.TempDir(), "", "show", "session:abc")
+	if err == nil {
+		t.Fatalf("show of a prefix of two sessions succeeded\n%s", out)
+	}
+	if out != "session:codex/p/abc-1.jsonl\nsession:codex/p/abc-2.jsonl\n" {
+		t.Errorf("show prints\n%s\nwant the key of each transcript", out)
+	}
+	if !strings.Contains(err.Error(), "fits 2 transcripts") {
+		t.Errorf("the error is %v, want the count of transcripts", err)
+	}
+}
+
+func TestShowSessionSelectsEachOfTwoTranscriptsByItsKey(t *testing.T) {
+	dir := sqlEnv(t)
+	appendTranscript(t, dir, shopKey, shopHeader, "Use small commits.", "Squash.")
+	appendTranscript(t, dir, shopKey, shopHeader, "Use small commits.", "Rebase.")
+	out, err := run(t, t.TempDir(), "", "show", "session:s1")
+	if err == nil {
+		t.Fatalf("show of a session with two transcripts succeeded\n%s", out)
+	}
+	keys := strings.Fields(out)
+	if len(keys) != 2 {
+		t.Fatalf("show prints %q, want two keys", keys)
+	}
+	for key, want := range map[string]string{keys[0]: "Squash.", keys[1]: "Rebase."} {
+		got := showT(t, key)
+		if !strings.Contains(got, want) {
+			t.Errorf("show %s prints\n%s\nwant %s", key, got, want)
+		}
+	}
+}
+
+func TestHelpOfShowNamesTheSession(t *testing.T) {
+	home := newHome(t)
+	sqlEnv(t)
+	for _, args := range [][]string{{"help", "show"}, {"help"}, {"orient"}} {
+		out, err := run(t, home, "", args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		if !strings.Contains(out, "session:<id>") {
+			t.Errorf("%v names no form session:<id>:\n%s", args, out)
+		}
+	}
+}
+
+func TestShowSessionOfAnUnknownId(t *testing.T) {
+	dir := sqlEnv(t)
+	if out, err := run(t, t.TempDir(), "", "show", "session:s1"); err == nil {
+		t.Errorf("show of a session without an archive succeeded\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "archive.db")); err == nil {
+		t.Error("show made an archive")
+	}
+	appendTranscript(t, dir, shopKey, shopHeader, "Use small commits.")
+	for _, arg := range []string{"session:zz", "session:", "session:claude/p/s1.jsonl"} {
+		if out, err := run(t, t.TempDir(), "", "show", arg); err == nil {
+			t.Errorf("show %s succeeded\n%s", arg, out)
+		}
+	}
+}
+
+func TestShowOfADocumentIsUnchanged(t *testing.T) {
+	dir := sqlEnv(t)
+	v := writeDoc(t, dir, "fact", "A fact.\n")
+	p, err := sqlstore.PathOf(v.Level, v.Kind, v.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := showT(t, p); out != "A fact.\n" {
+		t.Errorf("show %s prints %q", p, out)
+	}
+	if out := showT(t, "doc:"+v.Doc); out != "A fact.\n" {
+		t.Errorf("show doc:%s prints %q", v.Doc, out)
+	}
+	appendTranscript(t, dir, shopKey, shopHeader, "Use small commits.")
+	if out, err := run(t, t.TempDir(), "", "history", "session:s1"); err == nil {
+		t.Errorf("history of a session succeeded\n%s", out)
 	}
 }
