@@ -2,13 +2,16 @@ package commands
 
 import (
 	"bytes"
+	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
@@ -367,5 +370,62 @@ func TestOrientCountsAsTheGitStore(t *testing.T) {
 	writeSQL(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "dev", Kind: "note", Name: "n", Body: []byte(doc("n") + "\nA second document.\n")})
 	if got := indexPart(t, mustOrient(t, dev)); got != want {
 		t.Errorf("orient with three heads at one note path counts\n%s\nwant one note there\n%s", got, want)
+	}
+}
+
+// ageVersions sets the time of every version of the store in dir to at.
+func ageVersions(t *testing.T, dir string, at time.Time) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "memory.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE version SET time = ?`, at.UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// undeliveredLine returns the line of orient that names undelivered versions, or the empty text.
+func undeliveredLine(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "undelivered") {
+			return line
+		}
+	}
+	return ""
+}
+
+func TestOrientNamesOldUndeliveredVersions(t *testing.T) {
+	home := newHome(t)
+	sqlEnv(t)
+	dir := connectedStore(t)
+	writeDoc(t, dir, "other", "other\n")
+	old := time.Now().Add(-2 * time.Hour)
+	ageVersions(t, dir, old)
+	line := undeliveredLine(mustOrient(t, home))
+	want := fmt.Sprintf("2 versions are undelivered since %s: see sync.log in %s.", old.Local().Format(undeliveredTime), dir)
+	if line != want {
+		t.Errorf("orient prints the line %q, want %q", line, want)
+	}
+}
+
+func TestOrientIsQuietWithinAnHour(t *testing.T) {
+	home := newHome(t)
+	sqlEnv(t)
+	dir := connectedStore(t)
+	ageVersions(t, dir, time.Now().Add(-59*time.Minute))
+	if line := undeliveredLine(mustOrient(t, home)); line != "" {
+		t.Errorf("orient prints %q for versions of the last hour, want no line", line)
+	}
+}
+
+func TestOrientIsQuietWithoutABucketFile(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	ageVersions(t, dir, time.Now().Add(-2*time.Hour))
+	if line := undeliveredLine(mustOrient(t, home)); line != "" {
+		t.Errorf("orient on a store without a bucket file prints %q, want no line", line)
 	}
 }

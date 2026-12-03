@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
@@ -91,6 +92,34 @@ func runSQLOrient(env Env, args []string) error {
 	return err
 }
 
+// undeliveredAge is the age of the oldest undelivered version from which orient names the undelivered versions.
+const undeliveredAge = time.Hour
+
+// undeliveredTime is the layout of the time in the line of orient about the undelivered versions.
+const undeliveredTime = "2006-01-02 15:04 MST"
+
+// undeliveredNotice returns the line of orient about the undelivered versions of the store in dir, when the store
+// has a file of the bucket and its oldest undelivered version is older than undeliveredAge. Otherwise it returns
+// the empty text.
+func undeliveredNotice(s *sqlstore.Store, dir string) (string, error) {
+	if _, err := os.Stat(filepath.Join(dir, bucketFile)); err != nil {
+		return "", nil // no bucket, so nothing waits for a delivery
+	}
+	count, oldest, err := s.Undelivered()
+	if err != nil {
+		return "", err
+	}
+	at := time.Unix(0, oldest)
+	if count == 0 || time.Since(at) <= undeliveredAge {
+		return "", nil
+	}
+	are := "versions are"
+	if count == 1 {
+		are = "version is"
+	}
+	return fmt.Sprintf("%d %s undelivered since %s: see %s in %s.", count, are, at.Local().Format(undeliveredTime), syncLog, tilde(dir)), nil
+}
+
 // sqlOrientation returns the text of orient of the SQLite store in the working directory cwd: the header, the
 // voice skill and the indexes from cwd to the root. orient prints it, and remember measures it.
 func sqlOrientation(s *sqlstore.Store, cwd string) (orientText, error) {
@@ -120,6 +149,14 @@ func sqlOrientation(s *sqlstore.Store, cwd string) (orientText, error) {
 	fmt.Fprintln(&w)
 	fmt.Fprintln(&w, "Before you first use a command, run memcore help <command>: it shows the input, with an example.")
 	fmt.Fprintln(&w)
+	line, err := undeliveredNotice(s, dir)
+	if err != nil {
+		return orientText{}, err
+	}
+	if line != "" {
+		fmt.Fprintln(&w, line)
+		fmt.Fprintln(&w)
+	}
 	fmt.Fprintln(&w, "When the person settles a choice that future sessions will need, check where it belongs. If the config or spec already records it, use that source. Otherwise, save one scoped memory with memcore remember.")
 	fmt.Fprintln(&w)
 	if err := writeVoice(&w, s); err != nil {
