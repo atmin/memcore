@@ -47,28 +47,59 @@ var markLines = map[string]string{
 	"stale": "The person marked #stale: a memory is out of date. Find it with memcore orient or memcore show, then revise it or forget it.",
 }
 
-// runHook runs a hook of Claude Code: session-start, prompt, session-end or tool. It reads the hook input on standard input.
-func runHook(env Env, args []string) error {
+// checkHookArg refuses an argument of memcore hook that names no hook.
+func checkHookArg(args []string) error {
 	if len(args) != 1 || !slices.Contains([]string{"session-start", "prompt", "session-end", "tool"}, args[0]) {
 		return usageErr("usage: memcore hook session-start|prompt|session-end|tool < input.json")
+	}
+	return nil
+}
+
+// readHookInput reads the hook input of the hook name on standard input. It fills the hook of the event, and the
+// session and the agent when the input names a session. It marks the whole input, which holds the prompt, so no
+// line of the log holds it.
+func readHookInput(env Env, name string) (hookInput, error) {
+	e := env.event()
+	e.Hook = name
+	raw, err := io.ReadAll(env.In)
+	if err != nil {
+		return hookInput{}, fmt.Errorf("read the hook input: %w", err)
+	}
+	e.input(string(raw))
+	var in hookInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return hookInput{}, fmt.Errorf("read the hook input: %w", err)
+	}
+	if in.SessionID != "" {
+		e.Session, e.Agent = in.SessionID, "claude"
+	}
+	return in, nil
+}
+
+// hookPrompt prints the line of each mark of the prompt, and logs the marks, but not the prompt.
+func hookPrompt(w io.Writer, e *Event, in hookInput) {
+	found := findMarks(in.Prompt)
+	for _, m := range marks {
+		if found[m] {
+			e.Marks = append(e.Marks, m)
+			fmt.Fprintln(w, markLines[m])
+		}
+	}
+}
+
+// runHook runs a hook of Claude Code: session-start, prompt, session-end or tool. It reads the hook input on standard input.
+func runHook(env Env, args []string) error {
+	if err := checkHookArg(args); err != nil {
+		return err
 	}
 	if internal() {
 		return nil // a session of a reflect pass prints no orient, logs no mark and starts no snapshot
 	}
-	env.event().Hook = args[0]
-	raw, err := io.ReadAll(env.In)
+	in, err := readHookInput(env, args[0])
 	if err != nil {
-		return fmt.Errorf("read the hook input: %w", err)
-	}
-	env.event().input(string(raw)) // the input holds the prompt, which no line of the log may hold
-	var in hookInput
-	if err := json.Unmarshal(raw, &in); err != nil {
-		return fmt.Errorf("read the hook input: %w", err)
+		return err
 	}
 	e := env.event()
-	if in.SessionID != "" {
-		e.Session, e.Agent = in.SessionID, "claude"
-	}
 	if args[0] == "tool" {
 		return hookTool(e, in)
 	}
@@ -108,13 +139,7 @@ func runHook(env Env, args []string) error {
 		_, err = io.WriteString(env.Out, text)
 		return err
 	case "prompt":
-		found := findMarks(in.Prompt)
-		for _, m := range marks {
-			if found[m] {
-				e.Marks = append(e.Marks, m)
-				fmt.Fprintln(env.Out, markLines[m])
-			}
-		}
+		hookPrompt(env.Out, e, in)
 		return nil
 	default: // session-end
 		repo, err := openRepo()

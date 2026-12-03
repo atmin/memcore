@@ -52,13 +52,14 @@ func launchStoreBackground(dir string, args ...string) error {
 
 // autoSync starts memcore sync in the background after the command of the store command, when all of these hold:
 //   - The command is not help, init, join, purge or sync, and its arguments ask for no help.
+//   - The command is not hook tool, which runs after every tool call of an agent.
 //   - The store has a file of the bucket, or the machine holds transcripts: the folder projects of Claude Code, or
 //     the sessions of Codex.
 //   - No sync ended or started less than syncEvery ago, by sync.ended and sync.started.
 //
 // It never waits for the sync.
 func autoSync(command string, args []string) error {
-	if slices.Contains([]string{"help", "init", "join", "purge", "sync"}, command) || slices.Contains(args, "--help") || slices.Contains(args, "-h") {
+	if slices.Contains([]string{"help", "init", "join", "purge", "sync"}, command) || slices.Contains(args, "--help") || slices.Contains(args, "-h") || Late(command, args) {
 		return nil
 	}
 	dir, err := storeDir()

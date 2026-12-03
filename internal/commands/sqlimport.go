@@ -33,6 +33,9 @@ func sqlCommand(name string) (func(Env, []string) error, bool) {
 	if name == "sync" {
 		return runSQLSync, true // no list names it: each command of the store starts it
 	}
+	if name == "hook" {
+		return runSQLHook, true // no list names it: only a hook of an agent runs it
+	}
 	for _, c := range storeCommands() {
 		if c.Name == name {
 			return c.Run, true
