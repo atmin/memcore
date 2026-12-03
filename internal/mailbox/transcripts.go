@@ -2,6 +2,7 @@ package mailbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/atmin/memcore/internal/archive"
@@ -90,4 +91,91 @@ func runDeliverTranscripts(ctx context.Context, a *archive.Archive, st *sqlstore
 		r.Put++
 	}
 	return r, nil
+}
+
+// FetchTranscripts stores the transcripts of the objects under session/ in b that a does not know. It opens the key
+// objects of b with root. It lists session/, and drops each row of object under session/ that the list lacks. It
+// gets each listed object that a does not know, and skips one that a get does not find. It checks each object as a
+// fetch of rows does: the name, the seal, the size, and then the form of a transcript object. An object that fails
+// a check changes no row, is not recorded, and is named in the report, so each fetch gets it again. a.Receive
+// applies every other object with its row of object. Last, it deletes each own object for which a holds an own row
+// of the same key with more lines, and then drops its row. Both are in the list of this fetch.
+func FetchTranscripts(ctx context.Context, a *archive.Archive, st *sqlstore.Store, b bucket.Bucket, root sealed.RootKey) (TranscriptReport, error) {
+	r, err := runFetchTranscripts(ctx, a, st, b, root)
+	if err != nil {
+		return r, fmt.Errorf("fetch the transcripts: %w", err)
+	}
+	return r, nil
+}
+
+func runFetchTranscripts(ctx context.Context, a *archive.Archive, st *sqlstore.Store, b bucket.Bucket, root sealed.RootKey) (TranscriptReport, error) {
+	var r TranscriptReport
+	keys, err := openKeys(ctx, st, b, root)
+	if err != nil {
+		return r, err
+	}
+	objects, err := b.List(ctx, sessionFolder)
+	if err != nil {
+		return r, err
+	}
+	listed := make([]string, len(objects))
+	for i, o := range objects {
+		listed[i] = o.Key
+	}
+	if err := a.Prune(sessionFolder, listed); err != nil {
+		return r, err
+	}
+	known, err := a.Known(listed)
+	if err != nil {
+		return r, err
+	}
+	for _, key := range listed {
+		if known[key] {
+			continue
+		}
+		data, err := b.Get(ctx, key)
+		if errors.Is(err, bucket.ErrNotFound) {
+			continue // deleted after the list
+		}
+		if err != nil {
+			return r, err
+		}
+		r.Got++
+		tkey, h, lines, err := openTranscript(keys, key, data)
+		if err != nil {
+			r.Refused = append(r.Refused, refusedOf(key, err))
+			continue
+		}
+		if _, err := a.Receive(key, tkey, h, lines); err != nil {
+			return r, err
+		}
+	}
+	gone, err := a.Superseded()
+	if err != nil {
+		return r, err
+	}
+	for _, key := range gone {
+		if err := b.Delete(ctx, key); err != nil {
+			return r, err
+		}
+		if err := a.Drop([]string{key}); err != nil {
+			return r, err
+		}
+		r.Deleted++
+	}
+	return r, nil
+}
+
+// openTranscript checks the transcript object data under key as openObject checks a row object, and returns its
+// key, its header and its lines.
+func openTranscript(keys []sealed.DataKey, key string, data []byte) (string, archive.Header, []archive.Line, error) {
+	plain, err := openPlain(keys, key, data)
+	if err != nil {
+		return "", archive.Header{}, nil, err
+	}
+	tkey, h, lines, err := archive.DecodeTranscript(plain)
+	if err != nil {
+		return "", archive.Header{}, nil, &refusal{classRows, err}
+	}
+	return tkey, h, lines, nil
 }

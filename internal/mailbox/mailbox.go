@@ -264,29 +264,40 @@ func newObjects(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, got ma
 // of keys, its plain bytes stay within the limit, and each row is right in itself. It returns the object with its
 // rows and the count of its plain bytes.
 func openObject(keys []sealed.DataKey, key string, data []byte) (sqlstore.IngestObject, error) {
-	_, name, _ := strings.Cut(key, "/")
-	if hash := sealed.Name(data); name != hash {
-		return sqlstore.IngestObject{}, &refusal{className, fmt.Errorf("the name %s is not the hash %s of the bytes", name, hash)}
-	}
-	compressed, err := sealed.OpenRows(keys, data)
-	if errors.Is(err, sealed.ErrTooLarge) {
-		return sqlstore.IngestObject{}, &refusal{classSize, err}
-	}
+	plain, err := openPlain(keys, key, data)
 	if err != nil {
-		return sqlstore.IngestObject{}, &refusal{classSeal, err}
-	}
-	plain, err := decompress(compressed)
-	if errors.Is(err, errTooLarge) {
-		return sqlstore.IngestObject{}, &refusal{classSize, err}
-	}
-	if err != nil {
-		return sqlstore.IngestObject{}, &refusal{classRows, err}
+		return sqlstore.IngestObject{}, err
 	}
 	rows, err := sqlstore.DecodeRows(plain)
 	if err != nil {
 		return sqlstore.IngestObject{}, &refusal{classRows, err}
 	}
 	return sqlstore.IngestObject{Name: key, Rows: rows, Plain: int64(len(plain))}, nil
+}
+
+// openPlain checks the object data under key, in this order: its name is the hash of its bytes, it opens with one
+// of keys, and its plain bytes stay within the limit. It returns the plain bytes, which the caller checks for their
+// form. An error is a *refusal with the class of the failed check.
+func openPlain(keys []sealed.DataKey, key string, data []byte) ([]byte, error) {
+	_, name, _ := strings.Cut(key, "/")
+	if hash := sealed.Name(data); name != hash {
+		return nil, &refusal{className, fmt.Errorf("the name %s is not the hash %s of the bytes", name, hash)}
+	}
+	compressed, err := sealed.OpenRows(keys, data)
+	if errors.Is(err, sealed.ErrTooLarge) {
+		return nil, &refusal{classSize, err}
+	}
+	if err != nil {
+		return nil, &refusal{classSeal, err}
+	}
+	plain, err := decompress(compressed)
+	if errors.Is(err, errTooLarge) {
+		return nil, &refusal{classSize, err}
+	}
+	if err != nil {
+		return nil, &refusal{classRows, err}
+	}
+	return plain, nil
 }
 
 // errTooLarge is plain bytes of more than sqlstore.MaxObjectPlain bytes.
