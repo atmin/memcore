@@ -84,8 +84,8 @@ func TestSearchWithoutAnArchiveSaysSo(t *testing.T) {
 	dir := sqlEnv(t)
 	writeDoc(t, dir, "fact", "fact\n")
 	out := searchT(t, "compost")
-	if !strings.Contains(out, "archive of transcripts is empty") {
-		t.Errorf("search without an archive prints\n%s", out)
+	if !strings.Contains(out, "archive of transcripts is empty") || strings.Contains(out, "this machine") {
+		t.Errorf("search without an archive prints\n%s\nwant the empty archive, and no machine", out)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "archive.db")); err == nil {
 		t.Error("search made an archive")
@@ -159,5 +159,21 @@ func TestSearchMemoryFindsAnAcceptedScriptAfterAMoveThatWaits(t *testing.T) {
 	}
 	if out := searchT(t, "--memory", "compost"); out != p+": echo compost\n" {
 		t.Errorf("search --memory prints\n%s\nwant the accepted script at %s", out, p)
+	}
+}
+
+func TestHelpOfSearchNamesNoMachine(t *testing.T) {
+	sqlEnv(t)
+	for _, c := range storeCommands() {
+		if c.Name == "search" && (strings.Contains(c.Does, "machine") || strings.Contains(c.More, "machine")) {
+			t.Errorf("the entry of search names a machine: %q %q", c.Does, c.More)
+		}
+	}
+	out, err := run(t, t.TempDir(), "", "help", "search")
+	if err != nil {
+		t.Fatalf("help search: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "transcripts") || strings.Contains(out, "this machine") {
+		t.Errorf("help search prints\n%s\nwant the transcripts, and no machine", out)
 	}
 }

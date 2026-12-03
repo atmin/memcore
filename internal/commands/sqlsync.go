@@ -56,12 +56,12 @@ const archiveLock = "archive.lock"
 // runSQLSync runs one sync of the store with its bucket, under the lock sync.lock: a fetch, a delivery, and a
 // compaction when the fetch ended. It ends at once, with no request, when another sync, init or join holds the lock.
 // A failed request ends the run, and the next sync is the retry. Then it brings the folder files and the links up to
-// date, also after a run that stopped. It appends one line to sync.log, and writes the time of its end into
-// sync.ended. A store with no file of the bucket skips the bucket work, and logs no line for it.
+// date, also after a run that stopped. It appends one line to sync.log. A store with no file of the bucket skips the
+// bucket work, and logs no line for it.
 //
-// After it releases sync.lock, it runs one archive pass under the lock archive.lock, and appends one line for the
-// pass to sync.log. A pass that another sync holds ends at once. A failed pass does not change the result of the
-// sync. No command lists it: each command of the store starts it in the background.
+// After it releases sync.lock, archiveSync runs one archive pass under the lock archive.lock, and then the transcript
+// work under both locks. Neither changes the result of the sync. Last, it writes the time of its end into
+// sync.ended. No command lists it: each command of the store starts it in the background.
 func runSQLSync(env Env, args []string) error {
 	if len(args) != 0 {
 		return usageErr("usage: memcore sync, with " + storeSwitch + "=sqlite")
@@ -77,28 +77,71 @@ func runSQLSync(env Env, args []string) error {
 	if !ok {
 		return nil // another sync runs
 	}
-	err = syncBucket(env, dir)
+	rows, err := syncBucket(env, dir)
 	unlock()
-	archiveSync(env, dir)
+	archiveSync(env, dir, rows)
+	// The end of the sync is the end of the transcript work, so a long upload holds back the next sync.
+	if merr := markSyncEnded(dir); merr != nil {
+		fmt.Fprintf(env.Err, "warning: %v\n", merr)
+	}
 	return err
 }
 
-// archiveSync runs one archive pass for the store in dir under the lock archive.lock, and appends its line to
-// sync.log: the counts of the pass, or the class of the error that stopped it. It ends at once, and logs nothing,
-// when another pass holds the lock.
-func archiveSync(env Env, dir string) {
+// transcriptRest is how long each source file of a transcript must stay unchanged before a sync puts the transcript.
+// Tests lower it.
+var transcriptRest = 10 * time.Minute
+
+// syncHook runs at a point of archiveSync when a test sets it: "pass" while the pass holds archive.lock, and
+// "transcripts" before the transcript work takes its locks.
+var syncHook func(point string)
+
+// classHeld is the class of a stop at a lock that another process holds.
+const classHeld = "held"
+
+// archiveSync runs what a sync runs after its row sync, for the store in dir. rows is the stop of the row sync of
+// the run, or nil.
+//
+// First it runs one archive pass under the lock archive.lock, alone, and appends its line to sync.log: the counts of
+// the pass, or the class of the error that stopped it. A pass that another process holds ends at once, and logs
+// nothing. Then, with a file of the bucket, it runs the transcript work, and appends its line to sync.log. The
+// transcript work runs only after a row sync that did not stop, and after a pass of this run that read every source
+// file, apart from a broken compressed file of Codex. It takes sync.lock and then archive.lock, each with one try,
+// so every request under keys/ and session/ holds both. It fetches the transcripts, and then delivers each that
+// rests. A failed request stops it, and the next sync goes on.
+func archiveSync(env Env, dir string, rows *syncStop) {
+	// The pass stores the state of each source file as it reads it, so a transcript rests when its files rested
+	// already at the start of the pass, however long the pass and the fetch take.
+	before := time.Now().Add(-transcriptRest).UnixNano()
+	pass := archivePassOnce(env, dir)
+	if _, err := os.Stat(filepath.Join(dir, bucketFile)); errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	r, stop := transcriptWork(dir, rows, pass, before)
+	if err := appendSyncLog(dir, transcriptLogLine(time.Now(), r, stop)); err != nil {
+		fmt.Fprintf(env.Err, "warning: %v\n", err)
+	}
+}
+
+// archivePassOnce runs one archive pass for the store in dir under the lock archive.lock, appends its line to
+// sync.log, and releases the lock. It returns nil after a pass that read every source file, and else the stop of the
+// step pass: the class of its error, or held when another process holds the lock.
+func archivePassOnce(env Env, dir string) *syncStop {
 	unlock, ok, err := lockStoreFile(dir, archiveLock)
 	if err == nil && !ok {
-		return // another pass runs
+		return &syncStop{"pass", classHeld} // another pass runs
 	}
 	var r archiveReport
 	if err == nil {
-		defer unlock()
+		if syncHook != nil {
+			syncHook("pass")
+		}
 		r, err = archiveStore(dir)
+		unlock()
 	}
 	line := fmt.Sprintf("%s archive transcripts=%d lines=%d", time.Now().UTC().Format(time.RFC3339), r.transcripts, r.lines)
+	class := ""
 	if err != nil {
-		class := "open"
+		class = "open"
 		var ae *archiveError
 		if errors.As(err, &ae) {
 			class = ae.class
@@ -108,6 +151,99 @@ func archiveSync(env Env, dir string) {
 	if err := appendSyncLog(dir, line); err != nil {
 		fmt.Fprintf(env.Err, "warning: %v\n", err)
 	}
+	if !readEvery(err) {
+		return &syncStop{"pass", class}
+	}
+	return nil
+}
+
+// transcriptWork runs the transcript work of a sync of the store in dir: a fetch, and then a delivery of each
+// transcript whose source files all have a time of at most before. rows and pass are the stops of the row sync and of
+// the pass of the run, and either one stops the work before any request. It returns the report of the steps that it ran, and the stop of the step that
+// failed: lock, keys, fetch or deliver.
+func transcriptWork(dir string, rows, pass *syncStop, before int64) (mailbox.TranscriptReport, *syncStop) {
+	var r mailbox.TranscriptReport
+	if rows != nil {
+		return r, &syncStop{"rows", rows.class}
+	}
+	if pass != nil {
+		return r, pass
+	}
+	if syncHook != nil {
+		syncHook("transcripts")
+	}
+	// One lock order: sync.lock first, and then archive.lock.
+	for _, name := range []string{syncLock, archiveLock} {
+		unlock, ok, err := lockStoreFile(dir, name)
+		if err != nil {
+			return r, &syncStop{"lock", classOf(err)}
+		}
+		if !ok {
+			return r, &syncStop{"lock", classHeld}
+		}
+		defer unlock()
+	}
+	// The file of the bucket and the root key are read under the locks: a join between the pass and now may change
+	// them.
+	cfg, err := readBucketFile(dir)
+	if err != nil {
+		return r, stopOf("keys", err, nil)
+	}
+	root, err := sealed.ReadRootKey(dir)
+	if err != nil {
+		return r, stopOf("keys", err, nil)
+	}
+	b, err := openBucket(cfg)
+	if err != nil {
+		return r, stopOf("keys", err, nil)
+	}
+	req := &requests{Bucket: b}
+	st, err := sqlstore.Open(dir)
+	if err != nil {
+		return r, stopOf("fetch", err, req)
+	}
+	defer st.Close()
+	a, err := archive.Open(dir)
+	if err != nil {
+		return r, stopOf("fetch", err, req)
+	}
+	defer a.Close()
+	ctx := context.Background()
+	fetched, err := mailbox.FetchTranscripts(ctx, a, st, req, root)
+	addTranscriptReport(&r, fetched)
+	if err != nil {
+		return r, stopOf("fetch", err, req)
+	}
+	delivered, err := mailbox.DeliverTranscripts(ctx, a, st, req, root, before)
+	addTranscriptReport(&r, delivered)
+	if err != nil {
+		return r, stopOf("deliver", err, req)
+	}
+	return r, nil
+}
+
+// addTranscriptReport adds the counts and the refused objects of r to total.
+func addTranscriptReport(total *mailbox.TranscriptReport, r mailbox.TranscriptReport) {
+	total.Got += r.Got
+	total.Put += r.Put
+	total.Deleted += r.Deleted
+	total.Large += r.Large
+	total.Refused = append(total.Refused, r.Refused...)
+}
+
+// transcriptLogLine returns the line of sync.log for the transcript work of one sync at now: the counts of r, each
+// refused object with its class, and the stop. It holds no key of a transcript, and no text of an error.
+func transcriptLogLine(now time.Time, r mailbox.TranscriptReport, stop *syncStop) string {
+	var w strings.Builder
+	fmt.Fprintf(&w, "%s transcripts got=%d put=%d deleted=%d removals=0 large=%d refused=%d",
+		now.UTC().Format(time.RFC3339), r.Got, r.Put, r.Deleted, r.Large, len(r.Refused))
+	for _, o := range r.Refused {
+		fmt.Fprintf(&w, "; refused %s %s", o.Key, o.Class)
+	}
+	if stop != nil {
+		fmt.Fprintf(&w, "; stopped %s %s", stop.step, stop.class)
+	}
+	return w.String()
 }
 
 // archiveStore opens the archive of the store in dir, and runs one archive pass over the source files of this
@@ -168,36 +304,31 @@ func sourceFolder(p string) (bool, error) {
 	return info.IsDir(), nil
 }
 
-// syncBucket runs the bucket work of one sync of the store in dir, and writes the time of its end into
-// sync.ended. Without a file of the bucket, it only brings the folder files up to date.
-func syncBucket(env Env, dir string) error {
-	defer func() {
-		if err := markSyncEnded(dir); err != nil {
-			fmt.Fprintf(env.Err, "warning: %v\n", err)
-		}
-	}()
+// syncBucket runs the bucket work of one sync of the store in dir. Without a file of the bucket, it only brings the
+// folder files up to date. It returns the stop of the row sync, or nil, with its error.
+func syncBucket(env Env, dir string) (*syncStop, error) {
 	cfg, err := readBucketFile(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		if err := syncStoreFiles(dir); err != nil {
 			if lerr := appendSyncLog(dir, time.Now().UTC().Format(time.RFC3339)+" failed files"); lerr != nil {
-				return lerr
+				return nil, lerr
 			}
-			return fmt.Errorf("the folder files failed: sync.log in %s holds the class files", dir)
+			return nil, fmt.Errorf("the folder files failed: sync.log in %s holds the class files", dir)
 		}
-		return nil
+		return nil, nil
 	}
 	r, stop := syncOnce(context.Background(), dir, cfg, err)
 	filesErr := syncStoreFiles(dir) // also after a stop, so each run of sync brings the files up to date
 	if lerr := appendSyncLog(dir, syncLine(time.Now(), r, stop, filesErr)); lerr != nil {
-		return lerr
+		return stop, lerr
 	}
 	if stop != nil {
-		return fmt.Errorf("the sync stopped at %s with the class %s: sync.log in %s holds its counts", stop.step, stop.class, dir)
+		return stop, fmt.Errorf("the sync stopped at %s with the class %s: sync.log in %s holds its counts", stop.step, stop.class, dir)
 	}
 	if filesErr != nil {
-		return fmt.Errorf("the sync ended, and the folder files failed: sync.log in %s holds the class files", dir)
+		return nil, fmt.Errorf("the sync ended, and the folder files failed: sync.log in %s holds the class files", dir)
 	}
-	return nil
+	return nil, nil
 }
 
 // syncStoreFiles brings the folder files and the links of the store in dir up to date, at the end of each run of
@@ -214,8 +345,8 @@ func syncStoreFiles(dir string) error {
 // syncStop is the step and the class of the error that stopped a sync. The full text of the error goes nowhere,
 // because the errors of a fetch can quote the value of a field.
 type syncStop struct {
-	step  string // keys, fetch, deliver or compact
-	class string // not found, no root key, hidden key, request or store
+	step  string // keys, fetch, deliver or compact; for the transcript work also rows, pass and lock
+	class string // not found, no root key, hidden key, request or store; for a pass its class; held for a lock
 }
 
 // syncOnce runs one sync of the store in dir with the bucket of cfg, or stops at cfgErr, the error of the read of

@@ -131,13 +131,13 @@ func syncT(t *testing.T, dir string) {
 	}
 }
 
-// syncLogLines returns the lines of sync.log in dir that the bucket work wrote: every line but those of the archive
-// pass.
+// syncLogLines returns the lines of sync.log in dir that the bucket work of the rows wrote: every line but those of
+// the archive pass and of the transcript work.
 func syncLogLines(t *testing.T, dir string) []string {
 	t.Helper()
 	var out []string
 	for _, line := range allSyncLogLines(t, dir) {
-		if f := strings.Fields(line); len(f) < 2 || f[1] != "archive" {
+		if f := strings.Fields(line); len(f) < 2 || f[1] != "archive" && f[1] != "transcripts" {
 			out = append(out, line)
 		}
 	}
@@ -322,8 +322,8 @@ func TestSyncArchivesAfterTheBucketWork(t *testing.T) {
 		t.Errorf("the archive holds %v after a sync", got)
 	}
 	lines := allSyncLogLines(t, dir)
-	if len(lines) != 2 || !strings.Contains(lines[0], " put=1 ") || !strings.Contains(lines[1], " archive transcripts=1 lines=1") {
-		t.Errorf("sync.log holds %q, want the line of the bucket, then the line of the archive", lines)
+	if len(lines) != 3 || !strings.Contains(lines[0], " put=1 ") || !strings.Contains(lines[1], " archive transcripts=1 lines=1") || !strings.Contains(lines[2], " transcripts ") {
+		t.Errorf("sync.log holds %q, want the line of the bucket, then the line of the archive, then the line of the transcripts", lines)
 	}
 }
 
@@ -363,8 +363,8 @@ func TestASecondArchivePassEndsAtOnce(t *testing.T) {
 		t.Errorf("a pass while another holds the lock archived %v", got)
 	}
 	lines := allSyncLogLines(t, dir)
-	if len(lines) != 1 || strings.Contains(lines[0], "archive") {
-		t.Errorf("sync.log holds %q, want only the line of the bucket", lines)
+	if len(lines) != 2 || strings.Contains(lines[0], "archive") || !strings.HasSuffix(lines[1], " transcripts got=0 put=0 deleted=0 removals=0 large=0 refused=0; stopped pass held") {
+		t.Errorf("sync.log holds %q, want only the line of the bucket, and the line of the transcripts that names the held pass", lines)
 	}
 }
 
@@ -384,11 +384,15 @@ func TestAFailedArchivePassKeepsTheResultOfTheSync(t *testing.T) {
 			t.Errorf("a sync whose archive failed returned %v, want no error\n%s", err, out)
 		}
 		lines := allSyncLogLines(t, dir)
-		if len(lines) == 0 || !strings.HasSuffix(lines[len(lines)-1], " archive stopped open") {
+		archiveAt := len(lines) - 1
+		if connected {
+			archiveAt = 1
+		}
+		if archiveAt < 0 || archiveAt >= len(lines) || !strings.HasSuffix(lines[archiveAt], " archive stopped open") {
 			t.Errorf("sync.log holds %q, want the line of the archive with the class open", lines)
 		}
-		if connected && (len(lines) != 2 || strings.Contains(lines[0], "stopped")) {
-			t.Errorf("sync.log holds %q, want a bucket line without a stop", lines)
+		if connected && (len(lines) != 3 || strings.Contains(lines[0], "stopped") || !strings.HasSuffix(lines[2], "; stopped pass open")) {
+			t.Errorf("sync.log holds %q, want a bucket line without a stop, and a line of the transcripts that names the pass", lines)
 		}
 	}
 
@@ -401,8 +405,9 @@ func TestAFailedArchivePassKeepsTheResultOfTheSync(t *testing.T) {
 	if _, err := runSync(t, dir); err == nil {
 		t.Error("a sync whose bucket work failed returned no error")
 	}
-	if lines := allSyncLogLines(t, dir); len(lines) != 2 || !strings.HasSuffix(lines[0], "; stopped deliver request") || !strings.Contains(lines[1], " archive transcripts=") {
-		t.Errorf("sync.log holds %q, want the stop of the bucket work, then the line of the archive", lines)
+	if lines := allSyncLogLines(t, dir); len(lines) != 3 || !strings.HasSuffix(lines[0], "; stopped deliver request") || !strings.Contains(lines[1], " archive transcripts=") ||
+		!strings.HasSuffix(lines[2], "; stopped rows request") {
+		t.Errorf("sync.log holds %q, want the stop of the bucket work, then the line of the archive, then the line of the transcripts", lines)
 	}
 }
 
@@ -761,4 +766,588 @@ func TestSyncEndsAStalledRequest(t *testing.T) {
 		t.Fatalf("the lock after the stalled sync: %v, %v; want it free", ok, err)
 	}
 	unlock()
+}
+
+// restNow lowers the time of rest of a transcript to 0 until the end of the test, so a sync puts each session that
+// it archived.
+func restNow(t *testing.T) {
+	t.Helper()
+	old := transcriptRest
+	transcriptRest = 0
+	t.Cleanup(func() { transcriptRest = old })
+}
+
+// withSyncHook runs hook at each point of a sync until the end of the test.
+func withSyncHook(t *testing.T, hook func(point string)) {
+	t.Helper()
+	old := syncHook
+	syncHook = hook
+	t.Cleanup(func() { syncHook = old })
+}
+
+// transcriptStore sets up a new home with the session s1 of the shop, and a store connected to a new bucket folder.
+// It returns the home, the folder of the store, the folder of the bucket and the bucket.
+func transcriptStore(t *testing.T, texts ...string) (string, string, string, *bucket.Folder) {
+	t.Helper()
+	home := newHome(t)
+	dir := sqlEnv(t)
+	folder, b := syncFolder(t, syncKey(1, 0x21))
+	connectT(t, dir, folder)
+	shopSession(t, home, texts...)
+	return home, dir, folder, b
+}
+
+// transcriptLogLines returns the lines of sync.log in dir that the transcript work wrote.
+func transcriptLogLines(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	for _, line := range allSyncLogLines(t, dir) {
+		if f := strings.Fields(line); len(f) >= 2 && f[1] == "transcripts" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// lastTranscriptLine returns the last line of sync.log in dir that the transcript work wrote, and fails the test
+// when it wrote none.
+func lastTranscriptLine(t *testing.T, dir string) string {
+	t.Helper()
+	lines := transcriptLogLines(t, dir)
+	if len(lines) == 0 {
+		t.Fatalf("sync.log holds no line of the transcript work: %q", allSyncLogLines(t, dir))
+	}
+	return lines[len(lines)-1]
+}
+
+// sessionRequests is a bucket that records each request under session/.
+type sessionRequests struct {
+	bucket.Bucket
+	requests []string
+}
+
+func (s *sessionRequests) note(kind, key string) {
+	if strings.HasPrefix(key, "session/") {
+		s.requests = append(s.requests, kind+" "+key)
+	}
+}
+
+func (s *sessionRequests) Put(ctx context.Context, key string, body []byte) error {
+	s.note("put", key)
+	return s.Bucket.Put(ctx, key, body)
+}
+
+func (s *sessionRequests) Get(ctx context.Context, key string) ([]byte, error) {
+	s.note("get", key)
+	return s.Bucket.Get(ctx, key)
+}
+
+func (s *sessionRequests) List(ctx context.Context, prefix string) ([]bucket.Object, error) {
+	s.note("list", prefix)
+	return s.Bucket.List(ctx, prefix)
+}
+
+func (s *sessionRequests) Delete(ctx context.Context, key string) error {
+	s.note("delete", key)
+	return s.Bucket.Delete(ctx, key)
+}
+
+// putTranscriptObject puts a transcript object with the plain bytes plain, sealed with k, under session/ in b, and
+// returns its key.
+func putTranscriptObject(t *testing.T, b bucket.Bucket, k sealed.DataKey, plain []byte) string {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	object, err := sealed.SealRows(k, enc.EncodeAll(plain, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "session/" + sealed.Name(object)
+	if err := b.Put(context.Background(), key, object); err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func TestSyncDeliversTheTranscripts(t *testing.T) {
+	_, dir, _, b := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	syncT(t, dir)
+	objects := listKeys(t, b, "session/")
+	if len(objects) != 1 {
+		t.Fatalf("session/ holds %v after a sync, want one object", objects)
+	}
+	if line := lastTranscriptLine(t, dir); !strings.Contains(line, " put=1 ") {
+		t.Errorf("the line of the transcript work is %q, want put=1", line)
+	}
+	syncT(t, dir)
+	if got := listKeys(t, b, "session/"); !reflect.DeepEqual(got, objects) {
+		t.Errorf("session/ holds %v after a second sync, want %v", got, objects)
+	}
+	if line := lastTranscriptLine(t, dir); !strings.Contains(line, " got=0 put=0 deleted=0 ") {
+		t.Errorf("the line of the second transcript work is %q, want nothing moved", line)
+	}
+}
+
+func TestSyncArchivesBeforeItFetchesAndDelivers(t *testing.T) {
+	_, dir, _, b := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	syncT(t, dir)
+	lines := allSyncLogLines(t, dir)
+	if len(lines) != 3 || !strings.Contains(lines[0], " put=1 bundles=") || !strings.Contains(lines[1], " archive transcripts=1 lines=1") ||
+		!strings.Contains(lines[2], " transcripts got=0 put=1 ") {
+		t.Errorf("sync.log holds %q, want the line of the rows, then of the archive, then of the transcripts", lines)
+	}
+	if got := listKeys(t, b, "session/"); len(got) != 1 {
+		t.Errorf("session/ holds %v, want the session that the pass of the same sync archived", got)
+	}
+}
+
+func TestSyncLeavesASessionThatDoesNotRest(t *testing.T) {
+	_, dir, _, b := transcriptStore(t, "Use small commits.")
+	syncT(t, dir)
+	if got := listKeys(t, b, "session/"); len(got) != 0 {
+		t.Errorf("session/ holds %v, want nothing: the session changed less than 10 minutes ago", got)
+	}
+	if got := archivedTexts(t, dir); len(got) != 1 {
+		t.Errorf("the archive holds %v, want the session", got)
+	}
+	restNow(t)
+	syncT(t, dir)
+	if got := listKeys(t, b, "session/"); len(got) != 1 {
+		t.Errorf("session/ holds %v after the session rests, want one object", got)
+	}
+}
+
+func TestSyncWithoutABucketSendsNoTranscript(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	restNow(t)
+	shopSession(t, home, "Use small commits.")
+	old := openBucket
+	openBucket = func(c bucketConfig) (bucket.Bucket, error) {
+		t.Error("a sync without a file of the bucket opened a bucket")
+		return old(c)
+	}
+	t.Cleanup(func() { openBucket = old })
+	syncT(t, dir)
+	if got := archivedTexts(t, dir); !reflect.DeepEqual(got, []string{"Use small commits."}) {
+		t.Errorf("the archive holds %v", got)
+	}
+	if lines := allSyncLogLines(t, dir); len(lines) != 1 || !strings.HasSuffix(lines[0], " archive transcripts=1 lines=1") {
+		t.Errorf("sync.log holds %q, want only the line of the archive", lines)
+	}
+}
+
+func TestAFailedTranscriptRequestKeepsThePassAndTheResult(t *testing.T) {
+	_, dir, _, b := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	var puts []string
+	withBucket(t, &hookedBucket{Bucket: b, put: func(key string) error {
+		if strings.HasPrefix(key, "session/") {
+			puts = append(puts, key)
+			return errors.New("the network is down")
+		}
+		return nil
+	}})
+	if out, err := runSync(t, dir); err != nil {
+		t.Errorf("a sync whose transcript work failed returned %v, want the result of the rows\n%s", err, out)
+	}
+	if len(puts) != 1 {
+		t.Errorf("the sync sent the puts %v, want one and no second attempt", puts)
+	}
+	if got := archivedTexts(t, dir); len(got) != 1 {
+		t.Errorf("the archive holds %v, want the session", got)
+	}
+	if line := lastTranscriptLine(t, dir); !strings.HasSuffix(line, "; stopped deliver request") {
+		t.Errorf("the line of the transcript work is %q, want the stop of the delivery", line)
+	}
+	withBucket(t, b)
+	syncT(t, dir)
+	if got := listKeys(t, b, "session/"); len(got) != 1 {
+		t.Errorf("session/ holds %v after the next sync, want the transcript", got)
+	}
+}
+
+func TestAStoppedRowSyncSendsNoTranscriptRequest(t *testing.T) {
+	_, dir, _, folder := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	s := &sessionRequests{Bucket: &hookedBucket{Bucket: folder, put: func(key string) error {
+		if strings.HasPrefix(key, "live/") {
+			return errors.New("the network is down")
+		}
+		return nil
+	}}}
+	withBucket(t, s)
+	if _, err := runSync(t, dir); err == nil {
+		t.Error("a sync whose row sync stopped returned no error")
+	}
+	if len(s.requests) != 0 {
+		t.Errorf("the sync sent %v, want no request under session/", s.requests)
+	}
+	if got := archivedTexts(t, dir); len(got) != 1 {
+		t.Errorf("the archive holds %v, want the session: the pass still runs", got)
+	}
+	if line := lastTranscriptLine(t, dir); !strings.HasSuffix(line, "; stopped rows request") {
+		t.Errorf("the line of the transcript work is %q, want the stop of the rows", line)
+	}
+}
+
+func TestAStoppedPassStartsNoDelivery(t *testing.T) {
+	home, dir, _, b := transcriptStore(t, "Use small commits.")
+	projects := filepath.Join(home, ".claude", "projects")
+	writeT(t, projects, shopFolder+"/s0.jsonl", said("s0", "/work/shop", "An earlier session."))
+	syncT(t, dir) // the pass archives both sessions, and neither rests yet
+	if got := listKeys(t, b, "session/"); len(got) != 0 {
+		t.Fatalf("session/ holds %v, want nothing yet", got)
+	}
+	// Both sessions change. The pass reads s0 first, and stops at it, so it never reads the change of s1.
+	appendT(t, filepath.Join(projects, shopFolder, "s1.jsonl"), said("s1", "/work/shop", "A later line."))
+	s0 := filepath.Join(projects, shopFolder, "s0.jsonl")
+	appendT(t, s0, said("s0", "/work/shop", "More."))
+	lockOut(t, s0)
+	restNow(t)
+	syncT(t, dir)
+	if got := listKeys(t, b, "session/"); len(got) != 0 {
+		t.Errorf("session/ holds %v after a pass that stopped, want nothing", got)
+	}
+	if line := lastTranscriptLine(t, dir); !strings.HasSuffix(line, "; stopped pass read") {
+		t.Errorf("the line of the transcript work is %q, want the stop of the pass", line)
+	}
+	if err := os.Chmod(s0, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syncT(t, dir)
+	if got := listKeys(t, b, "session/"); len(got) != 2 {
+		t.Errorf("session/ holds %v after a pass that read every file, want both sessions", got)
+	}
+}
+
+func TestABrokenCompressedFileDoesNotPreventTheDelivery(t *testing.T) {
+	_, dir, _, b := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	codex := t.TempDir()
+	t.Setenv("CODEX_HOME", codex)
+	writeT(t, codex, codexPath("z1")+".zst", "no zstd at all")
+	syncT(t, dir)
+	lines := allSyncLogLines(t, dir)
+	if len(lines) != 3 || !strings.HasSuffix(lines[1], " archive stopped read") {
+		t.Errorf("sync.log holds %q, want the stop of the archive with the class read", lines)
+	}
+	if line := lastTranscriptLine(t, dir); strings.Contains(line, "stopped") || !strings.Contains(line, " put=1 ") {
+		t.Errorf("the line of the transcript work is %q, want the delivery of the session", line)
+	}
+	if got := listKeys(t, b, "session/"); len(got) != 1 {
+		t.Errorf("session/ holds %v, want the session", got)
+	}
+}
+
+// heldLocks returns the locks of the sync and of the archive that another process holds now.
+func heldLocks(t *testing.T, dir string) []string {
+	t.Helper()
+	var held []string
+	for _, name := range []string{"sync.lock", "archive.lock"} {
+		unlock, ok, err := lockStoreFile(dir, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			held = append(held, name)
+			continue
+		}
+		unlock()
+	}
+	return held
+}
+
+func TestTheTranscriptWorkHoldsBothLocks(t *testing.T) {
+	home, dir, path, folder := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	// Another machine delivered the same transcript, so the fetch gets an object.
+	other := filepath.Join(t.TempDir(), "other")
+	connectT(t, other, path)
+	syncT(t, other)
+	t.Setenv("MEMCORE_HOME", dir)
+	shopSession(t, home, "Use small commits.")
+	var checked []string
+	check := func(kind, key string) error {
+		if strings.HasPrefix(key, "session/") {
+			checked = append(checked, kind)
+			if held := heldLocks(t, dir); len(held) != 2 {
+				t.Errorf("the %s of %s runs while the locks %v are held, want both", kind, key, held)
+			}
+		}
+		return nil
+	}
+	withBucket(t, &hookedBucket{Bucket: folder,
+		put:  func(key string) error { return check("put", key) },
+		get:  func(key string) error { return check("get", key) },
+		list: func(prefix string) error { return check("list", prefix) },
+	})
+	syncT(t, dir)
+	shopSession(t, home, "Use small commits.", "Push.")
+	syncT(t, dir)
+	for _, kind := range []string{"list", "get", "put"} {
+		if !slices.Contains(checked, kind) {
+			t.Errorf("the transcript work sent the requests %v, want a %s", checked, kind)
+		}
+	}
+}
+
+func TestTheArchivePassRunsWithoutTheLockOfTheSync(t *testing.T) {
+	_, dir, _, _ := transcriptStore(t, "Use small commits.")
+	ran := false
+	withSyncHook(t, func(point string) {
+		if point != "pass" {
+			return
+		}
+		ran = true
+		if held := heldLocks(t, dir); !reflect.DeepEqual(held, []string{"archive.lock"}) {
+			t.Errorf("the pass runs while the locks %v are held, want only archive.lock", held)
+		}
+	})
+	syncT(t, dir)
+	if !ran {
+		t.Error("the pass did not run")
+	}
+}
+
+// lockedWhileTheTranscriptWorkRuns runs command inside the first put under session/ of a sync of the store dir, and
+// returns its error.
+func lockedWhileTheTranscriptWorkRuns(t *testing.T, dir string, b bucket.Bucket, command func() error) error {
+	t.Helper()
+	var err error
+	ran := false
+	withBucket(t, &hookedBucket{Bucket: b, put: func(key string) error {
+		if strings.HasPrefix(key, "session/") && !ran {
+			ran = true
+			err = command()
+		}
+		return nil
+	}})
+	syncT(t, dir)
+	if !ran {
+		t.Fatal("the sync put no transcript object")
+	}
+	return err
+}
+
+func TestInitFailsWhileTheTranscriptWorkRuns(t *testing.T) {
+	_, dir, _, b := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	err := lockedWhileTheTranscriptWorkRuns(t, dir, b, func() error {
+		_, err := runStoreInit(t, dir, newFolderPath(t))
+		return err
+	})
+	if !errors.Is(err, errLocked) {
+		t.Errorf("init inside the transcript work returned %v, want errLocked", err)
+	}
+}
+
+func TestJoinFailsWhileTheTranscriptWorkRuns(t *testing.T) {
+	_, dir, folder, b := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	err := lockedWhileTheTranscriptWorkRuns(t, dir, b, func() error {
+		_, err := runJoin(t, dir, syncRoot.Text()+"\n", folder)
+		return err
+	})
+	if !errors.Is(err, errLocked) {
+		t.Errorf("join inside the transcript work returned %v, want errLocked", err)
+	}
+}
+
+func TestTheTranscriptWorkDoesNotStartWhileALockIsHeld(t *testing.T) {
+	for _, name := range []string{"sync.lock", "archive.lock"} {
+		t.Run(name, func(t *testing.T) {
+			_, dir, _, folder := transcriptStore(t, "Use small commits.")
+			restNow(t)
+			var unlock func()
+			withSyncHook(t, func(point string) {
+				if point != "transcripts" {
+					return
+				}
+				// Another process takes the lock between the pass and the transcript work.
+				var ok bool
+				var err error
+				if unlock, ok, err = lockStoreFile(dir, name); err != nil || !ok {
+					t.Fatalf("lock %s: %v, %v", name, ok, err)
+				}
+			})
+			s := &sessionRequests{Bucket: folder}
+			withBucket(t, s)
+			if out, err := runSync(t, dir); err != nil {
+				t.Errorf("sync returned %v, want no error\n%s", err, out)
+			}
+			unlock()
+			if len(s.requests) != 0 {
+				t.Errorf("the sync sent %v while %s was held, want no request under session/", s.requests, name)
+			}
+			if line := lastTranscriptLine(t, dir); !strings.HasSuffix(line, "; stopped lock held") {
+				t.Errorf("the line of the transcript work is %q, want the stop of the lock", line)
+			}
+			withSyncHook(t, nil)
+			syncT(t, dir)
+			if got := listKeys(t, folder, "session/"); len(got) != 1 {
+				t.Errorf("session/ holds %v after the next sync, want the transcript", got)
+			}
+		})
+	}
+}
+
+func TestAReconnectBetweenThePassAndTheTranscriptWorkUsesTheNewBucket(t *testing.T) {
+	_, dir, _, old := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	newFolder, b := syncFolder(t, syncKey(1, 0x31))
+	withSyncHook(t, func(point string) {
+		if point == "pass" {
+			connectT(t, dir, newFolder) // a join while the pass runs, which holds no lock of the sync
+		}
+	})
+	syncT(t, dir)
+	if got := listKeys(t, old, "session/"); len(got) != 0 {
+		t.Errorf("the old bucket holds %v, want no transcript", got)
+	}
+	if got := listKeys(t, b, "session/"); len(got) != 1 {
+		t.Errorf("the new bucket holds %v, want the transcript", got)
+	}
+}
+
+func TestSyncLogsTheTranscriptWork(t *testing.T) {
+	_, dir, _, _ := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	syncT(t, dir)
+	syncT(t, dir)
+	lines := transcriptLogLines(t, dir)
+	want := []string{" transcripts got=0 put=1 deleted=0 removals=0 large=0 refused=0", " transcripts got=0 put=0 deleted=0 removals=0 large=0 refused=0"}
+	if len(lines) != len(want) {
+		t.Fatalf("sync.log holds the lines %q of the transcript work, want %d", lines, len(want))
+	}
+	for i, w := range want {
+		if !strings.HasSuffix(lines[i], w) {
+			t.Errorf("the line %d of the transcript work is %q, want it to end with %q", i, lines[i], w)
+		}
+		if _, err := time.Parse(time.RFC3339, strings.Fields(lines[i])[0]); err != nil {
+			t.Errorf("the line %d of the transcript work starts with no time: %q", i, lines[i])
+		}
+	}
+}
+
+func TestTheTranscriptLineHoldsNoKeyAndNoText(t *testing.T) {
+	const marker = "zanzibarquokka"
+	_, dir, _, b := transcriptStore(t, "The "+marker+" text.")
+	restNow(t)
+	k := syncKey(1, 0x21)
+	putTranscriptObject(t, b, k, []byte("memcore transcript 1\n{\"key\":\"claude/"+marker+".jsonl\"}\n{\"agent\":\""+marker+"\"}\n{\"text\":\""+marker+"\"}\n"))
+	out, err := runSync(t, dir)
+	if err != nil {
+		t.Fatalf("sync: %v\n%s", err, out)
+	}
+	line := lastTranscriptLine(t, dir)
+	if !strings.Contains(line, " put=1 ") || !strings.Contains(line, "refused=1") {
+		t.Errorf("the line of the transcript work is %q, want the put and the refused object", line)
+	}
+	text := out + strings.Join(allSyncLogLines(t, dir), "\n")
+	for _, s := range []string{marker, shopKey, digest(shopFolder), "/work/shop"} {
+		if strings.Contains(text, s) {
+			t.Errorf("the print or sync.log holds %q:\n%s", s, text)
+		}
+	}
+}
+
+func TestSyncLogsARefusedTranscriptObject(t *testing.T) {
+	_, dir, _, b := transcriptStore(t, "Use small commits.")
+	k := syncKey(1, 0x21)
+	bad := putTranscriptObject(t, b, k, []byte("memcore transcript 1\n{\"key\":\"a/b.jsonl\"}\n"))
+	syncT(t, dir)
+	line := lastTranscriptLine(t, dir)
+	if !strings.Contains(line, " got=1 ") || !strings.Contains(line, " refused=1") || !strings.HasSuffix(line, "; refused "+bad+" rows") {
+		t.Errorf("the line of the transcript work is %q, want the refused %s with the class rows", line, bad)
+	}
+	syncT(t, dir)
+	if line := lastTranscriptLine(t, dir); !strings.HasSuffix(line, "; refused "+bad+" rows") {
+		t.Errorf("the line of the next transcript work is %q, want the refused object again", line)
+	}
+}
+
+func TestTheTranscriptWorkAppendsNoEvent(t *testing.T) {
+	_, dir, _, _ := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	syncT(t, dir)
+	// A command of the store logs an event. The sync of a moment ago keeps it from starting another.
+	searchT(t, "commits")
+	before := len(storeEvents(t, dir))
+	syncT(t, dir)
+	if lines := transcriptLogLines(t, dir); len(lines) != 2 || !strings.Contains(lines[0], " put=1 ") {
+		t.Errorf("sync.log holds the lines %q of the transcript work, want two runs", lines)
+	}
+	events := storeEvents(t, dir)
+	if len(events) != before {
+		t.Errorf("the use log holds %d events after the sync, want %d", len(events), before)
+	}
+	for _, e := range events {
+		if e.Command == "sync" {
+			t.Errorf("the use log holds an event of sync: %+v", e)
+		}
+	}
+}
+
+func TestPurgeStillRefusesASession(t *testing.T) {
+	dir := sqlEnv(t)
+	archiveLines(t, dir, "Use small commits.")
+	asked := ""
+	_, err := runWith(t, Env{Dir: t.TempDir(), Confirm: answer(true, &asked)}, "purge", "session:s1")
+	var ie *inputError
+	if !errors.As(err, &ie) || !strings.Contains(err.Error(), "names a transcript") {
+		t.Errorf("purge session:s1 returned %v, want its input error", err)
+	}
+	if asked != "" {
+		t.Errorf("purge asked %q", asked)
+	}
+	if got := archivedTexts(t, dir); len(got) != 1 {
+		t.Errorf("the archive holds %v after the refused purge, want the transcript", got)
+	}
+}
+
+func TestALongFetchDeliversNoSessionThatWasActiveAtThePass(t *testing.T) {
+	_, dir, _, folder := transcriptStore(t, "Use small commits.")
+	old := transcriptRest
+	transcriptRest = 300 * time.Millisecond
+	t.Cleanup(func() { transcriptRest = old })
+	// The session changed just before the pass, and the fetch takes longer than the rest.
+	withBucket(t, &hookedBucket{Bucket: folder, list: func(prefix string) error {
+		if prefix == "session/" {
+			time.Sleep(500 * time.Millisecond)
+		}
+		return nil
+	}})
+	syncT(t, dir)
+	if got := listKeys(t, folder, "session/"); len(got) != 0 {
+		t.Errorf("session/ holds %v, want nothing: the session did not rest at the pass", got)
+	}
+}
+
+func TestSyncMarksItsEndAfterTheTranscriptWork(t *testing.T) {
+	_, dir, _, _ := transcriptStore(t, "Use small commits.")
+	restNow(t)
+	var reached time.Time
+	withSyncHook(t, func(point string) {
+		if point == "transcripts" {
+			time.Sleep(20 * time.Millisecond)
+			reached = time.Now()
+		}
+	})
+	syncT(t, dir)
+	info, err := os.Stat(filepath.Join(dir, "sync.ended"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reached.IsZero() || info.ModTime().Before(reached) {
+		t.Errorf("sync.ended has the time %v, want a time after the start of the transcript work at %v", info.ModTime(), reached)
+	}
 }

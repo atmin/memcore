@@ -38,7 +38,7 @@ func (e *archiveError) Unwrap() error { return e.err }
 // and time equal its state in the archive. It trims a changed file whole, with the redaction of a snapshot, and
 // appends its lines with the new state of the file in one transaction. So a pass that fails keeps the old state, and
 // the next pass reads the file again. A compressed file of Codex that fails stops no other file: the pass reads the
-// rest, and then returns the counts with an error of the class read.
+// rest, and then returns the counts with an error of the class read, which readEvery accepts.
 func archivePass(a *archive.Archive, claude, codex string) (archiveReport, error) {
 	var r archiveReport
 	var sources []source
@@ -65,7 +65,7 @@ func archivePass(a *archive.Archive, claude, codex string) (archiveReport, error
 		var ce *compressedError
 		if errors.As(err, &ce) {
 			if failed == nil {
-				failed = &archiveError{"read", ce.err}
+				failed = &archiveError{"read", ce}
 			}
 			continue
 		}
@@ -84,6 +84,14 @@ func archivePass(a *archive.Archive, claude, codex string) (archiveReport, error
 type compressedError struct{ err error }
 
 func (e *compressedError) Error() string { return e.err.Error() }
+func (e *compressedError) Unwrap() error { return e.err }
+
+// readEvery reports whether a pass that returned err read every source file: it returned no error, or only the
+// error of a compressed file of Codex.
+func readEvery(err error) bool {
+	var ce *compressedError
+	return err == nil || errors.As(err, &ce)
+}
 
 // archiveFile appends the new lines of the source file s to the archive a, and returns how many it added. imports
 // holds the sessions that Codex imported from Claude Code. A compressed file of Codex that fails gives a

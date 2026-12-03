@@ -54,7 +54,7 @@ func searchTranscripts(env Env, words []string) error {
 	}
 	// The search reads only an archive that a sync made, and creates none.
 	if _, err := os.Stat(filepath.Join(dir, archive.File)); errors.Is(err, fs.ErrNotExist) {
-		_, err := fmt.Fprintln(env.Out, "The archive of transcripts is empty: a sync of the store fills it from the sessions of this machine.")
+		_, err := fmt.Fprintln(env.Out, "The archive of transcripts is empty: a sync of the store fills it with the transcripts.")
 		return err
 	}
 	a, err := archive.Open(dir)
