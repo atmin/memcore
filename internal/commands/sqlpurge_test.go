@@ -772,3 +772,169 @@ func TestPurgeWithoutABucketSendsNoRequest(t *testing.T) {
 		t.Errorf("a local purge took a sync lock: %v", err)
 	}
 }
+
+// purgeSyncMarker repeats every 512 bytes, so a page border cannot hide all its copies.
+const purgeSyncMarker = "apricot-lantern!"
+
+func purgeSyncBody() string {
+	return memoryText("locker", "Read when you open the invented locker.",
+		strings.Repeat(purgeSyncMarker+strings.Repeat(".", 512-len(purgeSyncMarker)), 128))
+}
+
+// purgeFilesWith searches every file of an open store, including the WAL and free database pages.
+func purgeFilesWith(t *testing.T, dir string, marker []byte) []string {
+	t.Helper()
+	var found []string
+	for path, data := range treeFiles(t, dir) {
+		if strings.Contains(data, string(marker)) {
+			found = append(found, path)
+		}
+	}
+	slices.Sort(found)
+	return found
+}
+
+// syncedPurgeStore delivers a marked body to a folder bucket and proves that both copies exist.
+func syncedPurgeStore(t *testing.T) (string, *sqlstore.Store, sqlstore.Version, string, *bucket.Folder, sealed.DataKey) {
+	t.Helper()
+	dir := sqlEnv(t)
+	s := openSQL(t, dir)
+	body := purgeSyncBody()
+	if findings := guards.Secrets(body); len(findings) != 0 {
+		t.Fatalf("the invented body matches the secret guard: %v", findings)
+	}
+	v := writeSQL(t, s, sqlstore.Change{Kind: "memory", Name: "locker", Body: []byte(body), Reason: "Keep the invented phrase."})
+	k := syncKey(1, 0x21)
+	folder, b := syncFolder(t, k)
+	connectT(t, dir, folder)
+	syncT(t, dir)
+	if len(purgeFilesWith(t, dir, []byte(purgeSyncMarker))) == 0 {
+		t.Fatal("the control found no body bytes in the first store")
+	}
+	if !bucketBodies(t, folder, []sealed.DataKey{k})[v.Body] {
+		t.Fatal("the control found no body in the bucket")
+	}
+	return dir, s, v, folder, b, k
+}
+
+// wantPurgedMachine checks the body, the unchanged version rows, and every file while the store stays open.
+func wantPurgedMachine(t *testing.T, dir string, s *sqlstore.Store, versions ...sqlstore.Version) {
+	t.Helper()
+	for _, v := range versions {
+		if _, err := s.Body(v.Body); !errors.Is(err, sqlstore.ErrPurged) {
+			t.Errorf("the body of %s after the purge: %v, want ErrPurged", v.ID, err)
+		}
+		if got, err := s.History(v.Doc); err != nil || !reflect.DeepEqual(got, []sqlstore.Version{v}) {
+			t.Errorf("the purge changed the history of %s: %v, %v", v.Doc, got, err)
+		}
+	}
+	if found := purgeFilesWith(t, dir, []byte(purgeSyncMarker)); len(found) != 0 {
+		t.Errorf("the body bytes remain in %v", found)
+	}
+}
+
+func TestAPurgeReachesTheOtherMachine(t *testing.T) {
+	first, a, v, folder, _, k := syncedPurgeStore(t)
+	wantBody, err := a.Body(v.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(t.TempDir(), "second")
+	joinT(t, second, syncRoot.Text(), folder)
+	b := openSQL(t, second)
+	if body, err := b.Body(v.Body); err != nil || !bytes.Equal(body, wantBody) {
+		t.Fatalf("the second machine did not receive the body: %v", err)
+	}
+	if len(purgeFilesWith(t, second, []byte(purgeSyncMarker))) == 0 {
+		t.Fatal("the control found no body bytes in the second store")
+	}
+
+	t.Setenv("MEMCORE_HOME", first)
+	purgeVersion(t, v)
+	wantPurgedMachine(t, first, a, v)
+	if body, err := b.Body(v.Body); err != nil || !bytes.Equal(body, wantBody) {
+		t.Fatalf("the second machine lost the body before its sync: %v", err)
+	}
+	// Exactly one sync must remove the body that this machine already fetched.
+	syncT(t, second)
+	wantPurgedMachine(t, first, a, v)
+	wantPurgedMachine(t, second, b, v)
+	if bucketBodies(t, folder, []sealed.DataKey{k})[v.Body] {
+		t.Error("the bucket still holds the body after the second machine's sync")
+	}
+}
+
+func TestALateDeliveryLosesThePurgedBody(t *testing.T) {
+	first, a, v, folder, b, k := syncedPurgeStore(t)
+	second := filepath.Join(t.TempDir(), "second")
+	other := openSQL(t, second)
+	late := writeSQL(t, other, sqlstore.Change{Kind: "memory", Name: "late-locker", Body: []byte(purgeSyncBody()), Reason: "Keep an offline copy."})
+	if late.Body != v.Body {
+		t.Fatal("the machines hold different bodies")
+	}
+	connectT(t, second, folder)
+	// A failed put leaves a sealed outgoing object on the machine that has not fetched the purge.
+	failure := errors.New("the invented put failed")
+	stalled := &hookedBucket{Bucket: b, put: func(string) error { return failure }}
+	if _, err := mailbox.Deliver(t.Context(), other, stalled, syncRoot); !errors.Is(err, failure) {
+		t.Fatalf("queue the late delivery: %v", err)
+	}
+	queued, ok, err := other.NextOutgoing()
+	if err != nil || !ok || len(queued.Bytes) < 64 {
+		t.Fatalf("the failed put left no sealed object: %v, %v", ok, err)
+	}
+	sealedMarker := queued.Bytes[len(queued.Bytes)/2 : len(queued.Bytes)/2+32]
+	for _, marker := range [][]byte{[]byte(purgeSyncMarker), sealedMarker} {
+		if len(purgeFilesWith(t, second, marker)) == 0 {
+			t.Fatal("the control found no plain or sealed bytes in the offline store")
+		}
+	}
+
+	t.Setenv("MEMCORE_HOME", first)
+	purgeVersion(t, v)
+	if bucketBodies(t, folder, []sealed.DataKey{k})[v.Body] {
+		t.Fatal("the first purge left the body in the bucket")
+	}
+	// Deliver without fetching, as a delivery that started before the other machine's purge can do.
+	if r, err := mailbox.Deliver(t.Context(), other, b, syncRoot); err != nil || r.Put != 1 {
+		t.Fatalf("deliver the late object: %+v, %v", r, err)
+	}
+	key := "live/" + queued.Name
+	if got, err := b.Get(t.Context(), key); err != nil || !bytes.Equal(got, queued.Bytes) {
+		t.Fatalf("the late delivery did not put the queued bytes: %v", err)
+	}
+	if !bucketBodies(t, folder, []sealed.DataKey{k})[v.Body] {
+		t.Fatal("the control found no late body in the bucket")
+	}
+
+	syncT(t, second)
+	wantPurgedMachine(t, first, a, v)
+	wantPurgedMachine(t, second, other, v, late)
+	if found := purgeFilesWith(t, second, sealedMarker); len(found) != 0 {
+		t.Errorf("the sealed outgoing bytes remain in %v", found)
+	}
+	if _, err := b.Get(t.Context(), key); !errors.Is(err, bucket.ErrNotFound) {
+		t.Errorf("the late object remains in the bucket: %v", err)
+	}
+	if bucketBodies(t, folder, []sealed.DataKey{k})[v.Body] {
+		t.Error("the late body remains in the bucket after one sync")
+	}
+	// A fresh store proves that the bucket kept both versions and the purge after replacing the late object.
+	joined := filepath.Join(t.TempDir(), "joined")
+	probe := openSQL(t, joined)
+	joinT(t, joined, syncRoot.Text(), folder)
+	wantPurgedMachine(t, joined, probe, v, late)
+}
+
+func TestAMachineThatJoinsAfterAPurgeGetsNoBody(t *testing.T) {
+	first, a, v, folder, _, k := syncedPurgeStore(t)
+	purgeVersion(t, v)
+	second := filepath.Join(t.TempDir(), "second")
+	b := openSQL(t, second)
+	joinT(t, second, syncRoot.Text(), folder)
+	wantPurgedMachine(t, first, a, v)
+	wantPurgedMachine(t, second, b, v)
+	if bucketBodies(t, folder, []sealed.DataKey{k})[v.Body] {
+		t.Error("the bucket holds the body after the new machine joins")
+	}
+}
