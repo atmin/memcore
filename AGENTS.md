@@ -13,7 +13,7 @@ Read [README.md](README.md) first. It indexes the design docs and the skills.
 
 - memcore is one Go module, and it builds with `CGO_ENABLED=0`.
 - `cmd/memcore` holds the entry point. `internal/` holds one package for each part in [Architecture](docs/architecture.md): `commands`, `store`, `readers`, `guards`, `thinking` and `ui`.
-- During the move to SQLite, `internal/sqlstore` holds the new store. With `MEMCORE_STORE=sqlite`, thirteen listed commands use it: `orient`, `show`, `history`, `remember`, `revise`, `forget`, `move`, `draft`, `verify`, `import`, `export`, `init` and `join`. The hidden command `sync` uses it too. Each listed command apart from `init` and `join` starts `sync` in a detached process at its end. It starts none without the file `bucket.json`, or when a sync started or ended less than 30 seconds ago.
+- During the move to SQLite, `internal/sqlstore` holds the new store. With `MEMCORE_STORE=sqlite`, fourteen listed commands use it: `orient`, `show`, `history`, `remember`, `revise`, `forget`, `purge`, `move`, `draft`, `verify`, `import`, `export`, `init` and `join`. The hidden command `sync` uses it too. Each listed command apart from `init`, `join` and `purge` starts `sync` in a detached process at its end. It starts none without the file `bucket.json`, or when a sync started or ended less than 30 seconds ago. With a bucket, `purge` holds the sync lock through a fetch, the local purge, a second fetch and a delivery.
 - `internal/bucket` gives the five requests of the sync on an S3 bucket or a local folder.
 - `internal/sealed` holds the keys and the sealed objects of the sync.
 - `internal/mailbox` delivers, fetches and compacts the rows of the store through a bucket. It runs behind `sync`.
