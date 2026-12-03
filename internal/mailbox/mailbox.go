@@ -1,7 +1,7 @@
 // Package mailbox delivers the rows that a machine wrote to a bucket, and fetches the rows of the other machines
 // from it, as sealed row objects. A fetch rewrites each object that holds a purged body into bundles under
 // archive/. The compaction, Compact, writes the rows of many objects into few bundles under archive/, and then
-// deletes those objects. No command uses it yet.
+// deletes those objects. The hidden command sync runs it, and init and join use it.
 package mailbox
 
 import (

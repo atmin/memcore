@@ -1,6 +1,6 @@
 // Package sqlstore stores documents as immutable versions in one SQLite file of each machine, memory.db, which
-// holds every row. With MEMCORE_STORE=sqlite, eleven commands use it: orient, show, history, remember, revise,
-// forget, move, draft, verify, import and export.
+// holds every row. With MEMCORE_STORE=sqlite, thirteen listed commands use it: orient, show, history, remember,
+// revise, forget, move, draft, verify, import, export, init and join. The hidden command sync uses it too.
 // At the cutover it replaces the package store.
 package sqlstore
 
