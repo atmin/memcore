@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atmin/memcore/internal/archive"
 	"github.com/atmin/memcore/internal/bucket"
 	"github.com/atmin/memcore/internal/mailbox"
 	"github.com/atmin/memcore/internal/sealed"
@@ -130,8 +131,21 @@ func syncT(t *testing.T, dir string) {
 	}
 }
 
-// syncLogLines returns the lines of sync.log in dir.
+// syncLogLines returns the lines of sync.log in dir that the bucket work wrote: every line but those of the archive
+// pass.
 func syncLogLines(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	for _, line := range allSyncLogLines(t, dir) {
+		if f := strings.Fields(line); len(f) < 2 || f[1] != "archive" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// allSyncLogLines returns the lines of sync.log in dir.
+func allSyncLogLines(t *testing.T, dir string) []string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(dir, "sync.log"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -271,15 +285,166 @@ func TestSyncFetchesDeliversAndCompacts(t *testing.T) {
 	}
 }
 
-func TestSyncWithoutABucketFileFails(t *testing.T) {
+// shopSession writes a session of Claude Code in the project /work/shop into the folder of Claude Code under home.
+func shopSession(t *testing.T, home string, texts ...string) {
+	t.Helper()
+	var b strings.Builder
+	for _, text := range texts {
+		b.WriteString(said("s1", "/work/shop", text))
+	}
+	writeT(t, filepath.Join(home, ".claude", "projects"), shopFolder+"/s1.jsonl", b.String())
+}
+
+// archivedTexts returns the texts of the lines of the transcripts of the session s1 in the archive of the store dir.
+func archivedTexts(t *testing.T, dir string) []string {
+	t.Helper()
+	a, err := archive.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	var out []string
+	for _, lines := range archived(t, a, "s1") {
+		out = append(out, textsOf(lines)...)
+	}
+	return out
+}
+
+func TestSyncArchivesAfterTheBucketWork(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	folder, _ := syncFolder(t, syncKey(1, 0x21))
+	connectT(t, dir, folder)
+	writeDoc(t, dir, "fact", "fact\n")
+	shopSession(t, home, "Use small commits.")
+	syncT(t, dir)
+	if got := archivedTexts(t, dir); !reflect.DeepEqual(got, []string{"Use small commits."}) {
+		t.Errorf("the archive holds %v after a sync", got)
+	}
+	lines := allSyncLogLines(t, dir)
+	if len(lines) != 2 || !strings.Contains(lines[0], " put=1 ") || !strings.Contains(lines[1], " archive transcripts=1 lines=1") {
+		t.Errorf("sync.log holds %q, want the line of the bucket, then the line of the archive", lines)
+	}
+}
+
+func TestSyncArchivesWithoutABucket(t *testing.T) {
+	home := newHome(t)
 	dir := sqlEnv(t)
 	writeDoc(t, dir, "fact", "fact\n")
-	out, err := runSync(t, dir)
-	if err == nil || !strings.Contains(err.Error(), "memcore init") || !strings.Contains(err.Error(), "memcore join") {
-		t.Errorf("sync without a bucket file returned %v, want an error that names init and join\n%s", err, out)
+	shopSession(t, home, "Use small commits.")
+	if out, err := runSync(t, dir); err != nil {
+		t.Errorf("sync without a bucket file returned %v, want no error\n%s", err, out)
 	}
-	if lines := syncLogLines(t, dir); len(lines) != 1 || !strings.HasSuffix(lines[0], "; stopped keys not found") {
-		t.Errorf("sync without a bucket file logged %q, want one line that stops at the keys", lines)
+	if got := archivedTexts(t, dir); !reflect.DeepEqual(got, []string{"Use small commits."}) {
+		t.Errorf("the archive holds %v after a sync without a bucket", got)
+	}
+	if lines := allSyncLogLines(t, dir); len(lines) != 1 || !strings.HasSuffix(lines[0], " archive transcripts=1 lines=1") {
+		t.Errorf("sync without a bucket file logged %q, want only the line of the archive", lines)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sync.ended")); err != nil {
+		t.Errorf("the sync wrote no sync.ended: %v", err)
+	}
+}
+
+func TestASecondArchivePassEndsAtOnce(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	folder, _ := syncFolder(t, syncKey(1, 0x21))
+	connectT(t, dir, folder)
+	writeDoc(t, dir, "fact", "fact\n")
+	shopSession(t, home, "Use small commits.")
+	unlock, ok, err := lockStoreFile(dir, "archive.lock")
+	if err != nil || !ok {
+		t.Fatalf("lock the archive: %v, %v", ok, err)
+	}
+	syncT(t, dir)
+	unlock()
+	if got := archivedTexts(t, dir); len(got) != 0 {
+		t.Errorf("a pass while another holds the lock archived %v", got)
+	}
+	lines := allSyncLogLines(t, dir)
+	if len(lines) != 1 || strings.Contains(lines[0], "archive") {
+		t.Errorf("sync.log holds %q, want only the line of the bucket", lines)
+	}
+}
+
+func TestAFailedArchivePassKeepsTheResultOfTheSync(t *testing.T) {
+	home := newHome(t)
+	for _, connected := range []bool{true, false} {
+		dir := sqlEnv(t)
+		if connected {
+			folder, _ := syncFolder(t, syncKey(1, 0x21))
+			connectT(t, dir, folder)
+		}
+		writeDoc(t, dir, "fact", "fact\n")
+		shopSession(t, home, "Use small commits.")
+		// A folder in the place of the file of the archive: the archive fails to open.
+		mkdirT(t, filepath.Join(dir, "archive.db"))
+		if out, err := runSync(t, dir); err != nil {
+			t.Errorf("a sync whose archive failed returned %v, want no error\n%s", err, out)
+		}
+		lines := allSyncLogLines(t, dir)
+		if len(lines) == 0 || !strings.HasSuffix(lines[len(lines)-1], " archive stopped open") {
+			t.Errorf("sync.log holds %q, want the line of the archive with the class open", lines)
+		}
+		if connected && (len(lines) != 2 || strings.Contains(lines[0], "stopped")) {
+			t.Errorf("sync.log holds %q, want a bucket line without a stop", lines)
+		}
+	}
+
+	// A failed bucket work keeps its error after a pass that succeeds.
+	dir := sqlEnv(t)
+	folder, b := syncFolder(t, syncKey(1, 0x21))
+	connectT(t, dir, folder)
+	writeDoc(t, dir, "fact", "fact\n")
+	withBucket(t, &hookedBucket{Bucket: b, put: func(string) error { return errors.New("the network is down") }})
+	if _, err := runSync(t, dir); err == nil {
+		t.Error("a sync whose bucket work failed returned no error")
+	}
+	if lines := allSyncLogLines(t, dir); len(lines) != 2 || !strings.HasSuffix(lines[0], "; stopped deliver request") || !strings.Contains(lines[1], " archive transcripts=") {
+		t.Errorf("sync.log holds %q, want the stop of the bucket work, then the line of the archive", lines)
+	}
+}
+
+func TestSyncLogsTheArchivePass(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	shopSession(t, home, "Use small commits.", "Squash before a push.")
+	syncT(t, dir)
+	syncT(t, dir)
+	shopSession(t, home, "Use small commits.", "Squash before a push.", "Tag the release.")
+	syncT(t, dir)
+	lines := allSyncLogLines(t, dir)
+	want := []string{" archive transcripts=1 lines=2", " archive transcripts=0 lines=0", " archive transcripts=1 lines=1"}
+	if len(lines) != len(want) {
+		t.Fatalf("sync.log holds %q, want %d lines", lines, len(want))
+	}
+	for i, w := range want {
+		if !strings.HasSuffix(lines[i], w) {
+			t.Errorf("the line %d of sync.log is %q, want it to end with %q", i, lines[i], w)
+		}
+		if _, err := time.Parse(time.RFC3339, strings.Fields(lines[i])[0]); err != nil {
+			t.Errorf("the line %d of sync.log starts with no time: %q", i, lines[i])
+		}
+	}
+	// A file that the pass cannot read stops it with the class read, and names no file.
+	file := filepath.Join(home, ".claude", "projects", shopFolder, "s1.jsonl")
+	appendT(t, file, said("s1", "/work/shop", "Ship it."))
+	lockOut(t, file)
+	syncT(t, dir)
+	lines = allSyncLogLines(t, dir)
+	if last := lines[len(lines)-1]; !strings.HasSuffix(last, " archive stopped read") || strings.Contains(last, "s1") {
+		t.Errorf("the last line of sync.log is %q, want the class read and no file", last)
+	}
+	// A folder of Claude Code that fails to read stops the pass with the class read too.
+	claude := filepath.Join(home, ".claude")
+	lockOut(t, claude)
+	t.Cleanup(func() { os.Chmod(claude, 0o755) })
+	syncT(t, dir)
+	lines = allSyncLogLines(t, dir)
+	if last := lines[len(lines)-1]; !strings.HasSuffix(last, " archive stopped read") {
+		t.Errorf("after a folder that fails to read, the last line of sync.log is %q, want the class read", last)
 	}
 }
 

@@ -89,16 +89,37 @@ func TestACommandStartsASync(t *testing.T) {
 	}
 }
 
-func TestNoSyncWithoutABucketFile(t *testing.T) {
+func TestACommandStartsNoSyncWithoutABucketOrTranscripts(t *testing.T) {
 	home := newHome(t)
 	dir := sqlEnv(t)
 	writeDoc(t, dir, "fact", "fact\n")
+	// The folders of the agents, with no transcript in them.
+	mkdirT(t, filepath.Join(home, ".claude", "skills"))
+	mkdirT(t, filepath.Join(home, ".codex", "memories"))
 	starts := syncStarts(t, nil)
 	if out, err := run(t, home, "", "orient"); err != nil {
 		t.Fatalf("orient: %v\n%s", err, out)
 	}
 	if len(*starts) != 0 {
-		t.Errorf("orient on a store without a bucket file started %v", *starts)
+		t.Errorf("orient on a store without a bucket file and without transcripts started %v", *starts)
+	}
+}
+
+func TestACommandStartsSyncForTranscripts(t *testing.T) {
+	for _, folder := range []string{".claude/projects", ".codex/sessions", ".codex/archived_sessions"} {
+		t.Run(folder, func(t *testing.T) {
+			home := newHome(t)
+			dir := sqlEnv(t)
+			writeDoc(t, dir, "fact", "fact\n")
+			mkdirT(t, filepath.Join(home, filepath.FromSlash(folder)))
+			starts := syncStarts(t, nil)
+			if out, err := run(t, home, "", "orient"); err != nil {
+				t.Fatalf("orient: %v\n%s", err, out)
+			}
+			if want := []string{dir + " sync"}; !reflect.DeepEqual(*starts, want) {
+				t.Errorf("orient on a store without a bucket file and with %s started %v, want %v", folder, *starts, want)
+			}
+		})
 	}
 }
 
@@ -282,5 +303,33 @@ func TestStartStoreBackgroundDetaches(t *testing.T) {
 		if id != streamID(null) {
 			t.Errorf("the standard stream %d of the child is %s, want the null device %s", i, id, streamID(null))
 		}
+	}
+}
+
+func TestStoreBackgroundEnvMakesTheAgentFoldersAbsolute(t *testing.T) {
+	in := []string{"PATH=/bin", "CLAUDECODE=1", "CLAUDE_CONFIG_DIR=conf/claude", "CODEX_HOME=/abs/codex", "HOME=home"}
+	want := "PATH=/bin CLAUDE_CONFIG_DIR=/work/conf/claude CODEX_HOME=/abs/codex HOME=home"
+	if got := strings.Join(storeBackgroundEnv(in, "/work"), " "); got != want {
+		t.Errorf("storeBackgroundEnv = %q, want %q", got, want)
+	}
+	in = []string{"CODEX_HOME=../codex"}
+	if got := strings.Join(storeBackgroundEnv(in, "/work/sub"), " "); got != "CODEX_HOME=/work/codex" {
+		t.Errorf("storeBackgroundEnv = %q, want the folder from the working directory", got)
+	}
+}
+
+func TestACommandStartsSyncForAnUnreadableFolderOfTranscripts(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	claude := mkdirT(t, filepath.Join(home, ".claude"))
+	lockOut(t, claude)
+	t.Cleanup(func() { os.Chmod(claude, 0o755) })
+	starts := syncStarts(t, nil)
+	if out, err := run(t, home, "", "orient"); err != nil {
+		t.Fatalf("orient: %v\n%s", err, out)
+	}
+	if want := []string{dir + " sync"}; !reflect.DeepEqual(*starts, want) {
+		t.Errorf("orient with a folder of Claude Code that fails to read started %v, want %v", *starts, want)
 	}
 }

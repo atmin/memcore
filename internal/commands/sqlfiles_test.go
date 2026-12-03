@@ -504,8 +504,8 @@ func TestASyncWithoutABucketBringsTheFiles(t *testing.T) {
 	home, dir, s := filesStore(t)
 	acceptSQL(t, s, writeCheck(t, s))
 
-	if out, err := runSync(t, dir); !errors.Is(err, errNoBucket) {
-		t.Errorf("a sync without a bucket returned %v, want errNoBucket\n%s", err, out)
+	if out, err := runSync(t, dir); err != nil {
+		t.Errorf("a sync without a bucket returned %v, want no error\n%s", err, out)
 	}
 
 	wantFile(t, dir, "bin/check", checkOne, 0o755)

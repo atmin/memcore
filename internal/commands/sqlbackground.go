@@ -39,7 +39,11 @@ func launchStoreBackground(dir string, args ...string) error {
 	cmd.Dir = dir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = null, null, null
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.Env = backgroundEnv(os.Environ())
+	wd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("find the working directory: %w", err)
+	}
+	cmd.Env = storeBackgroundEnv(os.Environ(), wd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start memcore %s in the background: %w", strings.Join(args, " "), err)
 	}
@@ -48,7 +52,8 @@ func launchStoreBackground(dir string, args ...string) error {
 
 // autoSync starts memcore sync in the background after the command of the store command, when all of these hold:
 //   - The command is not help, init, join, purge or sync, and its arguments ask for no help.
-//   - The store has a file of the bucket.
+//   - The store has a file of the bucket, or the machine holds transcripts: the folder projects of Claude Code, or
+//     the sessions of Codex.
 //   - No sync ended or started less than syncEvery ago, by sync.ended and sync.started.
 //
 // It never waits for the sync.
@@ -60,7 +65,7 @@ func autoSync(command string, args []string) error {
 	if err != nil {
 		return nil
 	}
-	if _, err := os.Stat(filepath.Join(dir, bucketFile)); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, bucketFile)); err != nil && !holdsTranscripts() {
 		return nil
 	}
 	// One call at a time checks and marks. A call that finds another call at it leaves the start to that call.
@@ -100,4 +105,25 @@ func lastSync(dir string) (time.Time, bool) {
 		}
 	}
 	return last, !last.IsZero()
+}
+
+// holdsTranscripts reports whether the machine holds transcripts for the archive: the folder projects of Claude
+// Code, or the sessions of Codex. A folder that fails to read counts too, so the sync logs the failure.
+func holdsTranscripts() bool {
+	claude, codex, err := transcriptSources()
+	return err != nil || claude != "" || codex != ""
+}
+
+// storeBackgroundEnv returns the environment of a sync in the background: backgroundEnv of env, with a relative
+// CLAUDE_CONFIG_DIR and CODEX_HOME made absolute from wd, the working directory of the caller. The sync runs in the
+// folder of the store, so a relative folder would name another one there.
+func storeBackgroundEnv(env []string, wd string) []string {
+	out := backgroundEnv(env)
+	for i, kv := range out {
+		name, value, _ := strings.Cut(kv, "=")
+		if (name == "CLAUDE_CONFIG_DIR" || name == "CODEX_HOME") && value != "" && !filepath.IsAbs(value) {
+			out[i] = name + "=" + filepath.Join(wd, value)
+		}
+	}
+	return out
 }

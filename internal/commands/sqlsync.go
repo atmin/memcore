@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/atmin/memcore/internal/archive"
 	"github.com/atmin/memcore/internal/bucket"
 	"github.com/atmin/memcore/internal/mailbox"
 	"github.com/atmin/memcore/internal/sealed"
@@ -23,9 +24,6 @@ const (
 	syncEnded = "sync.ended" // the time of the end of the last sync
 	syncLog   = "sync.log"   // one line for each sync
 )
-
-// errNoBucket is the error of a sync on a store that has no file of the bucket.
-var errNoBucket = errors.New("the store has no bucket: connect it with memcore init <bucket> or memcore join <bucket>")
 
 // lockStoreFile takes an exclusive flock on the file name in the folder of the store dir, as store.TryLockFile does
 // in a memory repo. It tries once, and returns false at once when another process holds the lock.
@@ -52,11 +50,18 @@ func lockStoreFile(dir, name string) (func(), bool, error) {
 	}, true, nil
 }
 
+// archiveLock is the lock of the archive pass, in the folder of the store.
+const archiveLock = "archive.lock"
+
 // runSQLSync runs one sync of the store with its bucket, under the lock sync.lock: a fetch, a delivery, and a
 // compaction when the fetch ended. It ends at once, with no request, when another sync, init or join holds the lock.
 // A failed request ends the run, and the next sync is the retry. Then it brings the folder files and the links up to
 // date, also after a run that stopped. It appends one line to sync.log, and writes the time of its end into
-// sync.ended. No command lists it: each command of the store starts it in the background.
+// sync.ended. A store with no file of the bucket skips the bucket work, and logs no line for it.
+//
+// After it releases sync.lock, it runs one archive pass under the lock archive.lock, and appends one line for the
+// pass to sync.log. A pass that another sync holds ends at once. A failed pass does not change the result of the
+// sync. No command lists it: each command of the store starts it in the background.
 func runSQLSync(env Env, args []string) error {
 	if len(args) != 0 {
 		return usageErr("usage: memcore sync, with " + storeSwitch + "=sqlite")
@@ -72,20 +77,119 @@ func runSQLSync(env Env, args []string) error {
 	if !ok {
 		return nil // another sync runs
 	}
-	defer unlock()
+	err = syncBucket(env, dir)
+	unlock()
+	archiveSync(env, dir)
+	return err
+}
+
+// archiveSync runs one archive pass for the store in dir under the lock archive.lock, and appends its line to
+// sync.log: the counts of the pass, or the class of the error that stopped it. It ends at once, and logs nothing,
+// when another pass holds the lock.
+func archiveSync(env Env, dir string) {
+	unlock, ok, err := lockStoreFile(dir, archiveLock)
+	if err == nil && !ok {
+		return // another pass runs
+	}
+	var r archiveReport
+	if err == nil {
+		defer unlock()
+		r, err = archiveStore(dir)
+	}
+	line := fmt.Sprintf("%s archive transcripts=%d lines=%d", time.Now().UTC().Format(time.RFC3339), r.transcripts, r.lines)
+	if err != nil {
+		class := "open"
+		var ae *archiveError
+		if errors.As(err, &ae) {
+			class = ae.class
+		}
+		line = fmt.Sprintf("%s archive stopped %s", time.Now().UTC().Format(time.RFC3339), class)
+	}
+	if err := appendSyncLog(dir, line); err != nil {
+		fmt.Fprintf(env.Err, "warning: %v\n", err)
+	}
+}
+
+// archiveStore opens the archive of the store in dir, and runs one archive pass over the source files of this
+// machine: the projects of Claude Code, and the sessions of Codex.
+func archiveStore(dir string) (archiveReport, error) {
+	claude, codex, err := transcriptSources()
+	if err != nil {
+		return archiveReport{}, &archiveError{"read", err}
+	}
+	a, err := archive.Open(dir)
+	if err != nil {
+		return archiveReport{}, &archiveError{"open", err}
+	}
+	defer a.Close()
+	return archivePass(a, claude, codex)
+}
+
+// transcriptSources returns the folder of the projects of Claude Code and the folder of Codex, each empty when the
+// machine holds no transcript of that agent. A folder that is missing holds none, and a folder that fails to read is
+// an error.
+func transcriptSources() (claude, codex string, err error) {
+	dir, err := claudeDir()
+	if err != nil {
+		return "", "", err
+	}
+	if ok, err := sourceFolder(filepath.Join(dir, "projects")); err != nil {
+		return "", "", err
+	} else if ok {
+		claude = filepath.Join(dir, "projects")
+	}
+	if codex, err = codexDir(); err != nil {
+		return "", "", err
+	}
+	held := false
+	for _, name := range []string{"sessions", "archived_sessions"} {
+		ok, err := sourceFolder(filepath.Join(codex, name))
+		if err != nil {
+			return "", "", err
+		}
+		held = held || ok
+	}
+	if !held {
+		codex = ""
+	}
+	return claude, codex, nil
+}
+
+// sourceFolder reports whether a folder exists at p. A missing path is no folder, and any other error of the read is an
+// error.
+func sourceFolder(p string) (bool, error) {
+	info, err := os.Stat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the folder of transcripts: %w", err)
+	}
+	return info.IsDir(), nil
+}
+
+// syncBucket runs the bucket work of one sync of the store in dir, and writes the time of its end into
+// sync.ended. Without a file of the bucket, it only brings the folder files up to date.
+func syncBucket(env Env, dir string) error {
 	defer func() {
 		if err := markSyncEnded(dir); err != nil {
 			fmt.Fprintf(env.Err, "warning: %v\n", err)
 		}
 	}()
 	cfg, err := readBucketFile(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		if err := syncStoreFiles(dir); err != nil {
+			if lerr := appendSyncLog(dir, time.Now().UTC().Format(time.RFC3339)+" failed files"); lerr != nil {
+				return lerr
+			}
+			return fmt.Errorf("the folder files failed: sync.log in %s holds the class files", dir)
+		}
+		return nil
+	}
 	r, stop := syncOnce(context.Background(), dir, cfg, err)
-	filesErr := syncStoreFiles(dir) // also without a bucket, so each run of sync brings the files up to date
+	filesErr := syncStoreFiles(dir) // also after a stop, so each run of sync brings the files up to date
 	if lerr := appendSyncLog(dir, syncLine(time.Now(), r, stop, filesErr)); lerr != nil {
 		return lerr
-	}
-	if errors.Is(err, fs.ErrNotExist) {
-		return errNoBucket
 	}
 	if stop != nil {
 		return fmt.Errorf("the sync stopped at %s with the class %s: sync.log in %s holds its counts", stop.step, stop.class, dir)
