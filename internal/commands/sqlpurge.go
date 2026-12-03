@@ -51,6 +51,7 @@ func runSQLPurge(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	env.event().Paths = versionPaths(v)
 	if v.Forgotten {
 		return inputErrf("the version %s is forgotten and has no body to purge", v.ID)
 	}

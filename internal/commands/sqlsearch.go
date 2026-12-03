@@ -38,6 +38,7 @@ func runSQLSearch(env Env, args []string) error {
 	if len(words) == 0 {
 		return usageErr(usage)
 	}
+	env.event().input(words...) // no line of the use log holds a word of a search
 	if memory {
 		return searchMemory(env, words)
 	}

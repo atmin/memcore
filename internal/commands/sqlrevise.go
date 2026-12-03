@@ -30,6 +30,7 @@ func runSQLRevise(env Env, args []string) error {
 	if len(pos) != 1 || strings.TrimSpace(*reason) == "" {
 		return usageErr("usage: memcore revise <path or name> --reason <text> < document")
 	}
+	env.event().Reason = *reason
 	s, err := openStore()
 	if err != nil {
 		return err
@@ -53,6 +54,7 @@ func runSQLRevise(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	env.event().Paths = []string{rel}
 	if err := refuseConflicts(s, "revise", endsHeadsOf(doc)); err != nil {
 		return err
 	}
@@ -133,7 +135,7 @@ func runSQLRevise(env Env, args []string) error {
 
 	c := storeChange{writes: []file{{path: rel, content: content, mode: mode}}, reason: *reason,
 		sessions: map[string][]string{rel: sessions}}
-	_, err = applyStore(s, w, c)
+	made, err := applyStore(s, w, c)
 	if errors.Is(err, errNoChange) {
 		fmt.Fprintf(env.Out, "Nothing to revise: %s already holds this text.\n", rel)
 		return nil
@@ -141,6 +143,7 @@ func runSQLRevise(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	env.event().Made = versionIDs(made)
 	fmt.Fprintf(env.Out, "Revised %s.\n", rel)
 	return nil
 }

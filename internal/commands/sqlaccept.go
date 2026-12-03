@@ -44,6 +44,7 @@ func runSQLAccept(env Env, args []string) error {
 		vs = append(vs, v)
 		ids = append(ids, v.ID)
 	}
+	env.event().Paths = versionPaths(vs...)
 	if err := s.Accept(ids); err != nil {
 		return err
 	}

@@ -8,7 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
+
+	"github.com/atmin/memcore/internal/sqlstore"
 )
 
 // storeLogFile is the use log of the SQLite store, in the folder of the store. It holds one event for each line,
@@ -109,4 +112,25 @@ func appendStoreEvent(dir string, e *Event) error {
 // the events, and the count of the broken lines.
 func readStoreLog(dir string) ([]Event, int, error) {
 	return readLogFile(filepath.Join(dir, storeLogFile))
+}
+
+// versionPaths returns the paths of the versions vs, each once and sorted, for the event of a command.
+func versionPaths(vs ...sqlstore.Version) []string {
+	var out []string
+	for _, v := range vs {
+		if p, err := sqlstore.PathOf(v.Level, v.Kind, v.Name); err == nil {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// versionIDs returns the ids of the versions vs, in their order, for the field Made of an event.
+func versionIDs(vs []sqlstore.Version) []string {
+	var out []string
+	for _, v := range vs {
+		out = append(out, v.ID)
+	}
+	return out
 }

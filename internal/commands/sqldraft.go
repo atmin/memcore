@@ -14,7 +14,7 @@ import (
 )
 
 // runSQLDraft starts a document of any kind from its template at its level, and stores it, as runDraft does, in
-// the SQLite store. The checks run on the work tree. It runs no git, and writes no event.
+// the SQLite store. The checks run on the work tree. It runs no git.
 func runSQLDraft(env Env, args []string) error {
 	flags := flag.NewFlagSet("draft", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -121,9 +121,11 @@ func runSQLDraft(env Env, args []string) error {
 		}
 	}
 	c := storeChange{writes: []file{{path: rel, content: []byte(d.content), mode: d.mode}}, reason: "draft: " + rel}
-	if _, err := applyStore(s, w, c); err != nil {
+	made, err := applyStore(s, w, c)
+	if err != nil {
 		return err
 	}
+	env.event().Paths, env.event().Made = []string{rel}, versionIDs(made)
 	fmt.Fprintf(env.Out, "Drafted %s. Fill it with memcore revise %s --reason <text>.\n", rel, rel)
 	return nil
 }

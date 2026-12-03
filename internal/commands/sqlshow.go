@@ -43,6 +43,9 @@ func runSQLShow(env Env, args []string) error {
 	if a, err = resolveArg(s, a); err != nil {
 		return err
 	}
+	if a.path != "" {
+		env.event().Paths = []string{a.path}
+	}
 	if a.path != "" && a.version == "" {
 		text, ok, err := showIndex(s, a.path)
 		if err != nil {
@@ -68,6 +71,9 @@ func runSQLShow(env Env, args []string) error {
 		if err != nil {
 			return err
 		}
+		if a.path == "" {
+			env.event().Paths = versionPaths(v)
+		}
 		return printVersion(env.Out, s, v)
 	}
 	heads, err := docHeads(s, doc)
@@ -76,6 +82,7 @@ func runSQLShow(env Env, args []string) error {
 	}
 	where := a.path
 	if where == "" {
+		env.event().Paths = versionPaths(heads...)
 		where = docPrefix + doc
 		if slices.ContainsFunc(heads, func(h sqlstore.Version) bool { return sqlstore.Waits(h.Kind) }) {
 			done, err := showWaiting(env.Out, s, where, []string{doc}, nil, nil)

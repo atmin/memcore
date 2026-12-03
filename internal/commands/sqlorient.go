@@ -91,7 +91,8 @@ func runSQLOrient(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	text, _, _ := o.full()
+	text, words, lines := o.full()
+	env.event().Words, env.event().Lines = words, lines
 	_, err = io.WriteString(env.Out, text)
 	return err
 }

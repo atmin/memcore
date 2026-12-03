@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
 
@@ -374,5 +375,274 @@ func TestTheStoreLogReadsAsTheGitLog(t *testing.T) {
 	}
 	if none, n, err := readStoreLog(t.TempDir()); err != nil || none != nil || n != 0 {
 		t.Errorf("readStoreLog of a folder without a log = %v, %d, %v; want nothing", none, n, err)
+	}
+}
+
+// headOf returns the head of the one document at a path of the store in dir.
+func headOf(t *testing.T, dir, level, kind, name string) sqlstore.Version {
+	t.Helper()
+	return headT(t, openSQL(t, dir), level, kind, name)
+}
+
+func TestStoreEventsNameTheirDocuments(t *testing.T) {
+	t.Setenv("CLAUDECODE", "")
+	tests := []struct {
+		name  string
+		args  func(t *testing.T, dir string) []string
+		stdin string
+		want  []string
+	}{
+		{"show", fixed("show", "memories/fact.md"), "", []string{"memories/fact.md"}},
+		{"show of an index", fixed("show", "README.md"), "", []string{"README.md"}},
+		{"show of an unclean path", fixed("show", "./memories//fact.md"), "", []string{"memories/fact.md"}},
+		{"show of an absent path", fixed("show", "memories/absent.md"), "", []string{"memories/absent.md"}},
+		{"history", fixed("history", "memories/fact.md"), "", []string{"memories/fact.md"}},
+		{"history by doc", func(t *testing.T, dir string) []string {
+			return []string{"history", "doc:" + headOf(t, dir, "", "memory", "fact").Doc}
+		}, "", []string{"memories/fact.md"}},
+		{"verify", fixed("verify", "memories/fact.md"), "", []string{"memories/fact.md"}},
+		{"remember", fixed("remember", "--new"), memoryText("other", "Read when you need another fact.", "Another fact."), []string{"dev/app/memories/other.md"}},
+		{"draft", fixed("draft", "note", "idea", "--description", "Read when you have an idea."), "", []string{"dev/app/notes/idea.md"}},
+		{"revise", fixed("revise", "fact", "--reason", "a test"), memoryText("fact", "Read when you need a fact.", "A new fact."), []string{"memories/fact.md"}},
+		{"forget", fixed("forget", "fact", "--reason", "a test"), "", []string{"memories/fact.md"}},
+		{"move", fixed("move", "fact", "renamed", "--reason", "a test"), "", []string{"memories/fact.md", "memories/renamed.md"}},
+		{"accept", func(t *testing.T, dir string) []string {
+			if out, err := run(t, os.Getenv("HOME"), "", "draft", "skill", "tidy", "--description", "Read when you tidy."); err != nil {
+				t.Fatalf("draft skill: %v\n%s", err, out)
+			}
+			return []string{"accept", headOf(t, dir, "", "skill", "tidy/SKILL.md").ID}
+		}, "", []string{"skills/tidy/SKILL.md"}},
+		{"purge", func(t *testing.T, dir string) []string {
+			return []string{"purge", "doc:" + headOf(t, dir, "", "memory", "fact").Doc + "@" + headOf(t, dir, "", "memory", "fact").ID}
+		}, "", []string{"memories/fact.md"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, dir, work := logStore(t)
+			args := tt.args(t, dir)
+			var asked string
+			out, err := runWith(t, Env{Dir: work, In: strings.NewReader(tt.stdin), Confirm: answer(false, &asked)}, args...)
+			e := lastStoreEvent(t, dir)
+			if e.Command != args[0] || !reflect.DeepEqual(e.Paths, tt.want) {
+				t.Errorf("%v (%v) logs %s with the paths %q, want %q\n%s", args, err, e.Command, e.Paths, tt.want, out)
+			}
+		})
+	}
+}
+
+// fixed returns the arguments args for a row of a table.
+func fixed(args ...string) func(*testing.T, string) []string {
+	return func(*testing.T, string) []string { return args }
+}
+
+func TestAStoreWriteLogsItsVersions(t *testing.T) {
+	_, dir, work := logStore(t)
+	if out, err := run(t, work, memoryText("other", "Read when you need another fact.", "Another fact."), "remember", "--new"); err != nil {
+		t.Fatalf("remember: %v\n%s", err, out)
+	}
+	if e, h := lastStoreEvent(t, dir), headOf(t, dir, "dev/app", "memory", "other"); !reflect.DeepEqual(e.Made, []string{h.ID}) {
+		t.Errorf("remember logs the versions %q, want [%s]", e.Made, h.ID)
+	}
+	if out, err := run(t, work, memoryText("fact", "Read when you need a fact.", "A new fact."), "revise", "fact", "--reason", "a test"); err != nil {
+		t.Fatalf("revise: %v\n%s", err, out)
+	}
+	if e, h := lastStoreEvent(t, dir), headOf(t, dir, "", "memory", "fact"); !reflect.DeepEqual(e.Made, []string{h.ID}) {
+		t.Errorf("revise logs the versions %q, want [%s]", e.Made, h.ID)
+	}
+	if out, err := run(t, work, "", "draft", "note", "idea", "--description", "Read when you have an idea."); err != nil {
+		t.Fatalf("draft: %v\n%s", err, out)
+	}
+	if e, h := lastStoreEvent(t, dir), headOf(t, dir, "dev/app", "note", "idea"); !reflect.DeepEqual(e.Made, []string{h.ID}) {
+		t.Errorf("draft logs the versions %q, want [%s]", e.Made, h.ID)
+	}
+	// A revise that changes nothing writes no version.
+	if out, err := run(t, work, memoryText("fact", "Read when you need a fact.", "A new fact."), "revise", "fact", "--reason", "a test"); err != nil {
+		t.Fatalf("revise: %v\n%s", err, out)
+	}
+	if e := lastStoreEvent(t, dir); e.Made != nil {
+		t.Errorf("a revise that changes nothing logs the versions %q, want none", e.Made)
+	}
+}
+
+// madeIDs returns the ids of the heads of the documents at the paths of the store in dir, sorted.
+func headIDsAt(t *testing.T, dir string, paths ...string) []string {
+	t.Helper()
+	s := openSQL(t, dir)
+	var ids []string
+	for _, p := range paths {
+		level, kind, name, err := sqlstore.ParsePath(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs, err := s.HeadsAt([]string{level})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range hs {
+			if h.Kind == kind && h.Name == name {
+				ids = append(ids, h.ID)
+			}
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func TestAMoveLogsTheVersionOfEachRewrittenDocument(t *testing.T) {
+	_, dir, work := logStore(t)
+	if out, err := run(t, work, memoryText("pointer", "Read when you look for the fact.", "See [[fact]]."), "remember", "--at", "~", "--new"); err != nil {
+		t.Fatalf("remember: %v\n%s", err, out)
+	}
+	if out, err := run(t, work, "", "move", "fact", "renamed", "--reason", "a test"); err != nil {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	e := lastStoreEvent(t, dir)
+	made := slices.Sorted(slices.Values(e.Made))
+	if want := headIDsAt(t, dir, "memories/renamed.md", "memories/pointer.md"); len(want) != 2 || !reflect.DeepEqual(made, want) {
+		t.Errorf("move logs the versions %q, want the heads %q of the moved and the rewritten document", e.Made, want)
+	}
+}
+
+func TestAForgetOfASkillLogsTheVersionOfEachFile(t *testing.T) {
+	_, dir, work := logStore(t)
+	s := openSQL(t, dir)
+	skill := writeSQL(t, s, sqlstore.Change{Kind: "skill", Name: "tidy/SKILL.md", Body: []byte("---\nname: tidy\ndescription: Read when you tidy.\n---\n\n# Tidy\n")})
+	helper := writeSQL(t, s, sqlstore.Change{Kind: "skill", Name: "tidy/steps.md", Body: []byte("# Steps\n")})
+	s.Close()
+	if out, err := run(t, work, "", "forget", "skills/tidy", "--reason", "a test"); err != nil {
+		t.Fatalf("forget: %v\n%s", err, out)
+	}
+	e := lastStoreEvent(t, dir)
+	if len(e.Made) != 2 {
+		t.Fatalf("forget of a skill logs the versions %q, want one for each of its 2 files", e.Made)
+	}
+	s = openSQL(t, dir)
+	for _, v := range []sqlstore.Version{skill, helper} {
+		heads, err := docHeads(s, v.Doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(heads) != 1 || !heads[0].Forgotten || !slices.Contains(e.Made, heads[0].ID) {
+			t.Errorf("forget logs %q, want the forget %v of %s", e.Made, heads, v.Name)
+		}
+	}
+}
+
+func TestImportLogsNoVersion(t *testing.T) {
+	_, dir, _ := logStore(t)
+	if e := lastStoreEvent(t, dir); e.Command != "import" || e.Made != nil || e.Paths != nil {
+		t.Errorf("import logs %+v, want no version and no path", e)
+	}
+}
+
+func TestAStoreWriteLogsItsReason(t *testing.T) {
+	_, dir, work := logStore(t)
+	for _, c := range []struct {
+		args  []string
+		stdin string
+	}{
+		{[]string{"revise", "fact", "--reason", "reason-revise"}, memoryText("fact", "Read when you need a fact.", "A new fact.")},
+		{[]string{"move", "fact", "renamed", "--reason", "reason-move"}, ""},
+		{[]string{"forget", "renamed", "--reason", "reason-forget"}, ""},
+	} {
+		if out, err := run(t, work, c.stdin, c.args...); err != nil {
+			t.Fatalf("%s: %v\n%s", c.args[0], err, out)
+		}
+		if e := lastStoreEvent(t, dir); e.Reason != "reason-"+c.args[0] {
+			t.Errorf("%s logs the reason %q, want reason-%s", c.args[0], e.Reason, c.args[0])
+		}
+	}
+}
+
+func TestStoreOrientLogsItsWords(t *testing.T) {
+	_, dir, work := logStore(t)
+	if out, err := run(t, work, "", "orient"); err != nil {
+		t.Fatalf("orient: %v\n%s", err, out)
+	}
+	e := lastStoreEvent(t, dir)
+	if e.Words["header"] == 0 || e.Words["~"] == 0 || e.Lines["~"] != 1 {
+		t.Errorf("orient logs the words %v and the lines %v, want counts for the header and ~, and 1 line of ~", e.Words, e.Lines)
+	}
+}
+
+func TestShowOfASessionLogsNoPath(t *testing.T) {
+	_, dir, work := logStore(t)
+	appendTranscript(t, dir, shopKey, shopHeader, "Plant the tomatoes.")
+	if out, err := run(t, work, "", "show", "session:s1"); err != nil {
+		t.Fatalf("show session: %v\n%s", err, out)
+	}
+	if e := lastStoreEvent(t, dir); e.Command != "show" || e.Paths != nil {
+		t.Errorf("show of a session logs %+v, want no path", e)
+	}
+}
+
+func TestShowByDocumentIDLogsThePathOfEachHead(t *testing.T) {
+	_, dir, work := logStore(t)
+	s := openSQL(t, dir)
+	v1 := headT(t, s, "", "memory", "fact")
+	body := "---\ndescription: Read when you need a fact.\n---\n\nTwo.\n"
+	writeSQL(t, s, sqlstore.Change{Parents: []string{v1.ID}, Kind: "memory", Name: "zeta", Body: []byte(body)})
+	writeSQL(t, s, sqlstore.Change{Parents: []string{v1.ID}, Kind: "memory", Name: "alpha", Body: []byte(body)})
+	writeSQL(t, s, sqlstore.Change{Parents: []string{v1.ID}, Kind: "memory", Name: "alpha", Body: []byte(body + "Three.\n")})
+	s.Close()
+	if out, err := run(t, work, "", "show", "doc:"+v1.Doc); err != nil {
+		t.Fatalf("show: %v\n%s", err, out)
+	}
+	if e, want := lastStoreEvent(t, dir), []string{"memories/alpha.md", "memories/zeta.md"}; !reflect.DeepEqual(e.Paths, want) {
+		t.Errorf("show by the document logs the paths %q, want %q", e.Paths, want)
+	}
+}
+
+func TestShowOfAnOldVersionLogsItsPath(t *testing.T) {
+	_, dir, work := logStore(t)
+	v1 := headOf(t, dir, "", "memory", "fact")
+	if out, err := run(t, work, "", "move", "fact", "renamed", "--reason", "a test"); err != nil {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	for _, c := range []struct{ arg, want string }{
+		{"memories/renamed.md@" + v1.ID[:12], "memories/renamed.md"},
+		{"doc:" + v1.Doc + "@" + v1.ID[:12], "memories/fact.md"},
+	} {
+		if out, err := run(t, work, "", "show", c.arg); err != nil {
+			t.Fatalf("show %s: %v\n%s", c.arg, err, out)
+		}
+		if e := lastStoreEvent(t, dir); !reflect.DeepEqual(e.Paths, []string{c.want}) {
+			t.Errorf("show %s logs the paths %q, want [%s]", c.arg, e.Paths, c.want)
+		}
+		hist := strings.Replace(c.arg, "@", " ", 1)
+		if out, err := run(t, work, "", append([]string{"history"}, strings.Fields(hist)...)...); err != nil {
+			t.Fatalf("history %s: %v\n%s", hist, err, out)
+		}
+		if e := lastStoreEvent(t, dir); !reflect.DeepEqual(e.Paths, []string{c.want}) {
+			t.Errorf("history %s logs the paths %q, want [%s]", hist, e.Paths, c.want)
+		}
+	}
+}
+
+func TestShowOfAPathInConflictLogsThePath(t *testing.T) {
+	_, dir, work := logStore(t)
+	s := openSQL(t, dir)
+	v1 := headT(t, s, "", "memory", "fact")
+	writeSQL(t, s, nextSQL(v1, "---\ndescription: Read when you need a fact.\n---\n\nTwo.\n"))
+	writeSQL(t, s, forgetSQL(v1))
+	s.Close()
+	if out, err := run(t, work, "", "show", "memories/fact.md"); err != nil {
+		t.Fatalf("show: %v\n%s", err, out)
+	}
+	if e := lastStoreEvent(t, dir); !reflect.DeepEqual(e.Paths, []string{"memories/fact.md"}) {
+		t.Errorf("show of a path in conflict logs the paths %q, want [memories/fact.md]", e.Paths)
+	}
+}
+
+func TestSearchLogsNoWord(t *testing.T) {
+	_, dir, work := logStore(t)
+	for _, args := range [][]string{{"search", "word-token-6620"}, {"search", "--memory", "word-token-6620"}, {"search", "--memory", "word-token-6620", "--bad"}, {"search", "--memory"}} {
+		run(t, work, "", args...)
+		if e := lastStoreEvent(t, dir); e.Command != "search" {
+			t.Errorf("%v logs %+v, want an event of search", args, e)
+		}
+	}
+	if log := readT(t, filepath.Join(dir, storeLogFile)); strings.Contains(log, "word-token-6620") {
+		t.Errorf("the use log of the store holds a word of search:\n%s", log)
 	}
 }

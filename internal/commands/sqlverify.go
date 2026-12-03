@@ -26,6 +26,7 @@ func runSQLVerify(env Env, args []string) error {
 			return err
 		}
 	}
+	env.event().Paths = []string{p}
 	s, err := openStore()
 	if err != nil {
 		return err

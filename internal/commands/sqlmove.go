@@ -19,7 +19,7 @@ import (
 // runSQLMove renames a memory, a note or a plan of the SQLite store, or moves it to a topic folder or another
 // level, and rewrites every link to it, in one transaction, as runMove does. The moved document keeps its id.
 // move doc:<id> ends a conflict of paths, and a conflict of heads whose heads lie at different paths. It runs no
-// git, and writes no event.
+// git.
 func runSQLMove(env Env, args []string) error {
 	flags := flag.NewFlagSet("move", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -31,6 +31,7 @@ func runSQLMove(env Env, args []string) error {
 	if len(pos) != 2 || strings.TrimSpace(*reason) == "" {
 		return usageErr("usage: memcore move <path or name> <new name or path> --reason <text>")
 	}
+	env.event().Reason = *reason
 	s, err := openStore()
 	if err != nil {
 		return err
@@ -77,6 +78,7 @@ func runSQLMove(env Env, args []string) error {
 			return err
 		}
 	}
+	env.event().Paths = []string{from}
 	if err := refuseConflicts(s, "move", ends); err != nil {
 		return err
 	}
@@ -95,6 +97,7 @@ func runSQLMove(env Env, args []string) error {
 	if to == from {
 		return inputErrf("%s and %s are the same path: move needs a new name or a new folder", from, to)
 	}
+	env.event().Paths = []string{from, to}
 	if newName != oldName {
 		if !docNameRE.MatchString(newName) {
 			return inputErrf("the name %s is not lower case with hyphens", newName)
@@ -219,9 +222,11 @@ func runSQLMove(env Env, args []string) error {
 		}
 		c.writes = append(c.writes, file{path: p, content: writes[p], mode: mode})
 	}
-	if _, err := applyStore(s, w, c); err != nil {
+	made, err := applyStore(s, w, c)
+	if err != nil {
 		return err
 	}
+	env.event().Made = versionIDs(made)
 	fmt.Fprintf(env.Out, "Moved %s to %s.\n", from, to)
 	return nil
 }

@@ -126,9 +126,11 @@ func runSQLRemember(env Env, args []string) error {
 	}
 	c := storeChange{writes: []file{{path: rel, content: content, mode: 0o644}}, reason: "remember: " + rel,
 		sessions: map[string][]string{rel: m.Sessions}}
-	if _, err := applyStore(s, w, c); err != nil {
+	made, err := applyStore(s, w, c)
+	if err != nil {
 		return err
 	}
+	env.event().Paths, env.event().Made = []string{rel}, versionIDs(made)
 
 	for _, warning := range m.Warnings() {
 		fmt.Fprintf(env.Out, "warning: %s\n", warning)

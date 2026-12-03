@@ -37,6 +37,9 @@ func runSQLHistory(env Env, args []string) error {
 	if a, err = resolveArg(s, a); err != nil {
 		return err
 	}
+	if a.path != "" {
+		env.event().Paths = []string{a.path}
+	}
 	ref := a.version
 	if second != "" {
 		if ref != "" {
@@ -61,7 +64,17 @@ func runSQLHistory(env Env, args []string) error {
 		if err != nil {
 			return err
 		}
+		if a.path == "" {
+			env.event().Paths = versionPaths(v)
+		}
 		return printChange(env.Out, s, v, byID)
+	}
+	if a.path == "" {
+		heads, err := docHeads(s, doc)
+		if err != nil {
+			return err
+		}
+		env.event().Paths = versionPaths(heads...)
 	}
 	var out strings.Builder
 	for _, v := range vs {

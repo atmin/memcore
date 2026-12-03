@@ -15,7 +15,7 @@ import (
 
 // runSQLForget forgets a document of the SQLite store, or each file of the folder of a skill, with the reason, as
 // runForget does. doc:<id> forgets exactly that one document, also at a path in conflict of paths, and never the
-// folder of a skill. It runs no git, and writes no event.
+// folder of a skill. It runs no git.
 func runSQLForget(env Env, args []string) error {
 	flags := flag.NewFlagSet("forget", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -27,6 +27,7 @@ func runSQLForget(env Env, args []string) error {
 	if len(pos) != 1 || strings.TrimSpace(*reason) == "" {
 		return usageErr("usage: memcore forget <path or name> --reason <text>")
 	}
+	env.event().Reason = *reason
 	s, err := openStore()
 	if err != nil {
 		return err
@@ -71,6 +72,7 @@ func runSQLForget(env Env, args []string) error {
 			}
 		}
 	}
+	env.event().Paths = []string{target}
 	if err := refuseConflicts(s, "forget", ends); err != nil {
 		return err
 	}
@@ -125,9 +127,11 @@ func runSQLForget(env Env, args []string) error {
 		return inputErrf("%s links to %s, so forget removed nothing: revise %s first", strings.Join(linked, ", "), target, series(linked))
 	}
 
-	if _, err := applyStore(s, w, storeChange{forgets: files, reason: *reason}); err != nil {
+	made, err := applyStore(s, w, storeChange{forgets: files, reason: *reason})
+	if err != nil {
 		return err
 	}
+	env.event().Made = versionIDs(made)
 	fmt.Fprintf(env.Out, "Forgot %s.\n", target)
 	return nil
 }
