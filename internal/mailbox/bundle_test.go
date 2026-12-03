@@ -213,7 +213,7 @@ func TestFetchWithoutADataKeyLeavesTheObject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch returned %v", err)
 	}
-	want := []Refused{{Key: leak, Reason: "holds a purged body, and no data key seals its rewrite"}}
+	want := []Refused{{Key: leak, Reason: "holds a purged body, and no data key seals its rewrite", Class: "seal"}}
 	if !reflect.DeepEqual(r.Refused, want) || r.Bundles != 0 || r.Deleted != 0 {
 		t.Errorf("Fetch reports %+v, want only the refused %+v", r, want)
 	}

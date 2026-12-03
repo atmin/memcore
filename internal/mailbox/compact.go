@@ -67,7 +67,7 @@ func runCompact(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root s
 		r.Got++
 		o, err := openObject(keys, key, data)
 		if err != nil {
-			r.Refused = append(r.Refused, Refused{Key: key, Reason: err.Error()})
+			r.Refused = append(r.Refused, refusedOf(key, err))
 			continue
 		}
 		read = append(read, key)

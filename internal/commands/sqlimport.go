@@ -28,6 +28,9 @@ func sqlCommand(name string) (func(Env, []string) error, bool) {
 	if name == "help" {
 		return runSQLHelp, true
 	}
+	if name == "sync" {
+		return runSQLSync, true // no list names it: each command of the store starts it
+	}
 	for _, c := range storeCommands() {
 		if c.Name == name {
 			return c.Run, true

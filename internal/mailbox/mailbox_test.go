@@ -386,14 +386,14 @@ func mustBody(t *testing.T, s *sqlstore.Store, hash string) []byte {
 	return b
 }
 
-// wantRefused checks that a fetch of b into a new store refuses the object key with a reason that holds reason,
-// and changes no row.
-func wantRefused(t *testing.T, b bucket.Bucket, key, reason string) {
+// wantRefused checks that a fetch of b into a new store refuses the object key with a reason that holds reason
+// and with class, and changes no row.
+func wantRefused(t *testing.T, b bucket.Bucket, key, reason, class string) {
 	t.Helper()
 	s := newStore(t)
 	r := fetch(t, s, b)
-	if len(r.Refused) != 1 || r.Refused[0].Key != key || !strings.Contains(r.Refused[0].Reason, reason) {
-		t.Errorf("Fetch refused %+v, want %s for %q", r.Refused, key, reason)
+	if len(r.Refused) != 1 || r.Refused[0].Key != key || !strings.Contains(r.Refused[0].Reason, reason) || r.Refused[0].Class != class {
+		t.Errorf("Fetch refused %+v, want %s for %q of the class %s", r.Refused, key, reason, class)
 	}
 	if hs := headsOf(t, s); len(hs) != 0 {
 		t.Errorf("the refused object inserted the heads %+v", hs)
@@ -421,14 +421,14 @@ func TestFetchRefusesAWrongName(t *testing.T) {
 	if err := b.Put(context.Background(), wrong, data); err != nil {
 		t.Fatal(err)
 	}
-	wantRefused(t, b, wrong, "hash")
+	wantRefused(t, b, wrong, "hash", "name")
 }
 
 func TestFetchRefusesAnObjectThatDoesNotOpen(t *testing.T) {
 	// A data key that no key object holds.
 	b := newBucket(t, testRoot, key1)
 	key := putPlain(t, b, key2, goodPlain())
-	wantRefused(t, b, key, sealed.ErrNoKey.Error())
+	wantRefused(t, b, key, sealed.ErrNoKey.Error(), "seal")
 
 	// A changed byte, under the hash of the changed bytes.
 	b = newBucket(t, testRoot, key1)
@@ -442,19 +442,19 @@ func TestFetchRefusesAnObjectThatDoesNotOpen(t *testing.T) {
 	if err := b.Put(context.Background(), changed, data); err != nil {
 		t.Fatal(err)
 	}
-	wantRefused(t, b, changed, sealed.ErrOpen.Error())
+	wantRefused(t, b, changed, sealed.ErrOpen.Error(), "seal")
 
 	// Bytes that are no zstd.
 	b = newBucket(t, testRoot, key1)
 	key = putSealed(t, b, key1, goodPlain())
-	wantRefused(t, b, key, "decompress")
+	wantRefused(t, b, key, "decompress", "rows")
 }
 
 func TestFetchRefusesARowThatIsWrongInItself(t *testing.T) {
 	b := newBucket(t, testRoot, key1)
 	plain := bytes.Replace(goodPlain(), []byte("0123456789abcdef0123456789abcdef"), []byte("0123456789ABCDEF0123456789ABCDEF"), 1)
 	key := putPlain(t, b, key1, plain)
-	wantRefused(t, b, key, sqlstore.ErrRowFormat.Error())
+	wantRefused(t, b, key, sqlstore.ErrRowFormat.Error(), "rows")
 
 	// The good object next to it is ingested.
 	good := putPlain(t, b, key1, goodPlain())
@@ -486,7 +486,7 @@ func TestFetchRefusesAnObjectThatExpandsOverTheLimit(t *testing.T) {
 	for name, compressed := range map[string][]byte{"one frame with its size": enc.EncodeAll(over, nil), "a stream": stream.Bytes()} {
 		b := newBucket(t, testRoot, key1)
 		key := putSealed(t, b, key1, compressed)
-		t.Run(name, func(t *testing.T) { wantRefused(t, b, key, "more than") })
+		t.Run(name, func(t *testing.T) { wantRefused(t, b, key, "more than", "size") })
 	}
 
 	// The limit itself passes the decompression.

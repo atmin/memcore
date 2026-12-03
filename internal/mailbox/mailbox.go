@@ -30,10 +30,39 @@ const maxPasses = 8
 // ErrNoRootKey means that the bucket holds key objects, and the root key opens none of them.
 var ErrNoRootKey = errors.New("the root key opens no key object of the bucket: run memcore join with the root key of the bucket")
 
-// Refused is an object that a fetch refused, and the reason.
+// Refused is an object that a fetch refused, the reason, and its class. The reason can quote the value of a field of
+// the object, and the class never does.
 type Refused struct {
 	Key    string
 	Reason string
+	Class  string // name, seal, size or rows
+}
+
+// The classes of a refused object.
+const (
+	className = "name" // the name of the object is not the hash of its bytes
+	classSeal = "seal" // no data key opens the object, or none seals its rewrite
+	classSize = "size" // the object or its plain bytes pass a limit
+	classRows = "rows" // the plain bytes are not the rows of a row object
+)
+
+// refusal is an error of openObject with the class of the refused object.
+type refusal struct {
+	class string
+	err   error
+}
+
+func (r *refusal) Error() string { return r.err.Error() }
+func (r *refusal) Unwrap() error { return r.err }
+
+// refusedOf returns the refused object key for the error err of openObject.
+func refusedOf(key string, err error) Refused {
+	class := classRows
+	var r *refusal
+	if errors.As(err, &r) {
+		class = r.class
+	}
+	return Refused{Key: key, Reason: err.Error(), Class: class}
 }
 
 // Report is the result of a delivery or a fetch.
@@ -179,7 +208,7 @@ func runFetch(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root sea
 			r.Got++
 			o, err := openObject(keys, key, data)
 			if err != nil {
-				r.Refused = append(r.Refused, Refused{Key: key, Reason: err.Error()})
+				r.Refused = append(r.Refused, refusedOf(key, err))
 				continue
 			}
 			objects = append(objects, o)
@@ -194,7 +223,7 @@ func runFetch(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, root sea
 		}
 		for _, key := range dirty {
 			if keyErr != nil {
-				r.Refused = append(r.Refused, Refused{Key: key, Reason: "holds a purged body, and no data key seals its rewrite"})
+				r.Refused = append(r.Refused, Refused{Key: key, Reason: "holds a purged body, and no data key seals its rewrite", Class: classSeal})
 				continue
 			}
 			if err := rewrite(ctx, st, b, k, byName[key], &r); err != nil {
@@ -237,22 +266,31 @@ func newObjects(ctx context.Context, st *sqlstore.Store, b bucket.Bucket, got ma
 func openObject(keys []sealed.DataKey, key string, data []byte) (sqlstore.IngestObject, error) {
 	_, name, _ := strings.Cut(key, "/")
 	if hash := sealed.Name(data); name != hash {
-		return sqlstore.IngestObject{}, fmt.Errorf("the name %s is not the hash %s of the bytes", name, hash)
+		return sqlstore.IngestObject{}, &refusal{className, fmt.Errorf("the name %s is not the hash %s of the bytes", name, hash)}
 	}
 	compressed, err := sealed.OpenRows(keys, data)
+	if errors.Is(err, sealed.ErrTooLarge) {
+		return sqlstore.IngestObject{}, &refusal{classSize, err}
+	}
 	if err != nil {
-		return sqlstore.IngestObject{}, err
+		return sqlstore.IngestObject{}, &refusal{classSeal, err}
 	}
 	plain, err := decompress(compressed)
+	if errors.Is(err, errTooLarge) {
+		return sqlstore.IngestObject{}, &refusal{classSize, err}
+	}
 	if err != nil {
-		return sqlstore.IngestObject{}, err
+		return sqlstore.IngestObject{}, &refusal{classRows, err}
 	}
 	rows, err := sqlstore.DecodeRows(plain)
 	if err != nil {
-		return sqlstore.IngestObject{}, err
+		return sqlstore.IngestObject{}, &refusal{classRows, err}
 	}
 	return sqlstore.IngestObject{Name: key, Rows: rows, Plain: int64(len(plain))}, nil
 }
+
+// errTooLarge is plain bytes of more than sqlstore.MaxObjectPlain bytes.
+var errTooLarge = errors.New("the plain bytes are too large")
 
 // decompress returns the plain bytes of compressed. It stops at sqlstore.MaxObjectPlain bytes, and refuses more.
 func decompress(compressed []byte) ([]byte, error) {
@@ -263,7 +301,7 @@ func decompress(compressed []byte) ([]byte, error) {
 	defer dec.Close()
 	plain, err := dec.DecodeAll(compressed, nil)
 	if errors.Is(err, zstd.ErrDecoderSizeExceeded) || errors.Is(err, zstd.ErrWindowSizeExceeded) || len(plain) > sqlstore.MaxObjectPlain {
-		return nil, fmt.Errorf("decompress: the plain bytes hold more than %d bytes", sqlstore.MaxObjectPlain)
+		return nil, fmt.Errorf("decompress: the plain bytes hold more than %d bytes: %w", sqlstore.MaxObjectPlain, errTooLarge)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("decompress: %w", err)
