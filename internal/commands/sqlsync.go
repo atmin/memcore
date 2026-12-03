@@ -98,6 +98,9 @@ var syncHook func(point string)
 // classHeld is the class of a stop at a lock that another process holds.
 const classHeld = "held"
 
+// classCleanup is the class of a stop of the step pass whose cleanup of the files of a removal failed.
+const classCleanup = "cleanup"
+
 // archiveSync runs what a sync runs after its row sync, for the store in dir. rows is the stop of the row sync of
 // the run, or nil.
 //
@@ -107,35 +110,44 @@ const classHeld = "held"
 // transcript work runs only after a row sync that did not stop, and after a pass of this run that read every source
 // file, apart from a broken compressed file of Codex. It takes sync.lock and then archive.lock, each with one try,
 // so every request under keys/, session/ and removed/ holds both. It fetches the transcripts, and then delivers each that
-// rests. A failed request stops it, and the next sync goes on.
-func archiveSync(env Env, dir string, rows *syncStop) {
+// rests. A failed request stops it, and the next sync goes on. It returns the report of the transcript work, and its
+// stop, or nil when the work ended or the store has no file of the bucket. purge session:<id> calls it too.
+func archiveSync(env Env, dir string, rows *syncStop) (mailbox.TranscriptReport, *syncStop) {
 	// The pass stores the state of each source file as it reads it, so a transcript rests when its files rested
 	// already at the start of the pass, however long the pass and the fetch take.
 	before := time.Now().Add(-transcriptRest).UnixNano()
 	pass := archivePassOnce(env, dir)
 	if _, err := os.Stat(filepath.Join(dir, bucketFile)); errors.Is(err, fs.ErrNotExist) {
-		return
+		return mailbox.TranscriptReport{}, nil
 	}
 	r, stop := transcriptWork(dir, rows, pass, before)
 	if err := appendSyncLog(dir, transcriptLogLine(time.Now(), r, stop)); err != nil {
 		fmt.Fprintf(env.Err, "warning: %v\n", err)
 	}
+	return r, stop
 }
 
-// archivePassOnce runs one archive pass for the store in dir under the lock archive.lock, appends its line to
-// sync.log, and releases the lock. It returns nil after a pass that read every source file, and else the stop of the
-// step pass: the class of its error, or held when another process holds the lock.
+// archivePassOnce runs one archive pass for the store in dir under the lock archive.lock. After a pass that read
+// every source file, it runs the cleanup of the files of each removal that waits for it. It appends its line to
+// sync.log, and releases the lock. A failed cleanup ends the line with "; cleanup failed", and the next sync tries it
+// again. It returns nil after a pass that read every source file and a cleanup that ended. Else it returns the stop of
+// the step pass: the class of the error of the pass, cleanup, or held when another process holds the lock. So no
+// request runs while the files may hold a line of a removed family.
 func archivePassOnce(env Env, dir string) *syncStop {
 	unlock, ok, err := lockStoreFile(dir, archiveLock)
 	if err == nil && !ok {
 		return &syncStop{"pass", classHeld} // another pass runs
 	}
 	var r archiveReport
+	var cleanErr error
 	if err == nil {
 		if syncHook != nil {
 			syncHook("pass")
 		}
 		r, err = archiveStore(dir)
+		if readEvery(err) {
+			cleanErr = scrubStore(dir)
+		}
 		unlock()
 	}
 	line := fmt.Sprintf("%s archive transcripts=%d lines=%d", time.Now().UTC().Format(time.RFC3339), r.transcripts, r.lines)
@@ -148,11 +160,17 @@ func archivePassOnce(env Env, dir string) *syncStop {
 		}
 		line = fmt.Sprintf("%s archive stopped %s", time.Now().UTC().Format(time.RFC3339), class)
 	}
+	if cleanErr != nil {
+		line += "; cleanup failed"
+	}
 	if err := appendSyncLog(dir, line); err != nil {
 		fmt.Fprintf(env.Err, "warning: %v\n", err)
 	}
 	if !readEvery(err) {
 		return &syncStop{"pass", class}
+	}
+	if cleanErr != nil {
+		return &syncStop{"pass", classCleanup}
 	}
 	return nil
 }
@@ -245,6 +263,17 @@ func transcriptLogLine(now time.Time, r mailbox.TranscriptReport, stop *syncStop
 		fmt.Fprintf(&w, "; stopped %s %s", stop.step, stop.class)
 	}
 	return w.String()
+}
+
+// scrubStore opens the archive of the store in dir, and ends the cleanup of the files of each removal that waits for
+// it.
+func scrubStore(dir string) error {
+	a, err := archive.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	return a.Scrub()
 }
 
 // archiveStore opens the archive of the store in dir, and runs one archive pass over the source files of this
@@ -347,7 +376,7 @@ func syncStoreFiles(dir string) error {
 // because the errors of a fetch can quote the value of a field.
 type syncStop struct {
 	step  string // keys, fetch, deliver or compact; for the transcript work also rows, pass and lock
-	class string // not found, no root key, hidden key, request or store; for a pass its class; held for a lock
+	class string // not found, no root key, hidden key, request or store; for a pass its class or cleanup; held for a lock
 }
 
 // syncOnce runs one sync of the store in dir with the bucket of cfg, or stops at cfgErr, the error of the read of

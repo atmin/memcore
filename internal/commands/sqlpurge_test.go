@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/atmin/memcore/internal/archive"
 	"github.com/atmin/memcore/internal/bucket"
 	"github.com/atmin/memcore/internal/guards"
 	"github.com/atmin/memcore/internal/mailbox"
@@ -936,5 +938,768 @@ func TestAMachineThatJoinsAfterAPurgeGetsNoBody(t *testing.T) {
 	wantPurgedMachine(t, second, b, v)
 	if bucketBodies(t, folder, []sealed.DataKey{k})[v.Body] {
 		t.Error("the bucket holds the body after the new machine joins")
+	}
+}
+
+// The markers of the tests of a purge of a session: a text of a whole line, and a word inside another line.
+const (
+	purgedText = "Plant the marmalade quokka seeds by the north wall."
+	purgedWord = "xylophonebadger"
+)
+
+// sessionKey returns the key of the session id of Claude Code in the project /work/shop.
+func sessionKey(id string) string {
+	return "claude/" + digest(shopFolder) + "/" + id + ".jsonl"
+}
+
+// writeSession writes the session id of Claude Code in the project /work/shop, with a line of the person for each
+// text, into the folder of Claude Code under home.
+func writeSession(t *testing.T, home, id string, texts ...string) {
+	t.Helper()
+	var b strings.Builder
+	for _, text := range texts {
+		b.WriteString(said(id, "/work/shop", text))
+	}
+	writeT(t, filepath.Join(home, ".claude", "projects"), shopFolder+"/"+id+".jsonl", b.String())
+}
+
+// purgeSessionRun runs purge session:<id> with the answer yes, and returns what it printed and its error.
+func purgeSessionRun(t *testing.T, id string) (string, error) {
+	t.Helper()
+	return runWith(t, Env{Dir: t.TempDir(), Confirm: answer(true, new(string))}, "purge", "session:"+id)
+}
+
+// purgeSessionT runs purge session:<id> with the answer yes, fails the test on an error, and returns what it
+// printed.
+func purgeSessionT(t *testing.T, id string) string {
+	t.Helper()
+	out, err := purgeSessionRun(t, id)
+	if err != nil {
+		t.Fatalf("purge session:%s: %v\n%s", id, err, out)
+	}
+	return out
+}
+
+// sessionKeys returns the keys of the transcripts of the session s1 in the archive of the store dir, sorted.
+func sessionKeys(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	a, err := archive.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	for key := range archived(t, a, "s1") {
+		out = append(out, key)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// purgedSessionStore sets up a store without a bucket whose archive holds the session s1 with the markers, a
+// variant of it with a short hash, and the session s2. It returns the home and the folder of the store.
+func purgedSessionStore(t *testing.T) (string, string) {
+	t.Helper()
+	home := newHome(t)
+	dir := sqlEnv(t)
+	writeSession(t, home, "s1", purgedText, "The "+purgedWord+" sleeps.")
+	writeSession(t, home, "s2", "Water the beans.")
+	syncT(t, dir)
+	importInto(t, dir, transcriptTree(t, map[string][]string{shopVariant: {purgedText, "Another " + purgedWord + "."}}))
+	if got := sessionKeys(t, dir); !reflect.DeepEqual(got, []string{shopVariant, shopKey}) && !reflect.DeepEqual(got, []string{shopKey, shopVariant}) {
+		t.Fatalf("the archive holds %v of s1, want the session and its variant", got)
+	}
+	return home, dir
+}
+
+// wantSessionGone checks the proof of a removal of the session s1 on the store dir: no search finds a marker, show
+// session:s1 finds nothing, and no file of the folder of the store holds a marker.
+func wantSessionGone(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("MEMCORE_HOME", dir)
+	for _, marker := range []string{purgedWord, "quokka"} {
+		if out := searchT(t, marker); !strings.Contains(out, "No line of a transcript holds every word.") {
+			t.Errorf("search %s on %s prints\n%s", marker, dir, out)
+		}
+	}
+	if out, err := run(t, t.TempDir(), "", "show", "session:s1"); err == nil {
+		t.Errorf("show session:s1 on %s prints\n%s", dir, out)
+	}
+	for _, marker := range []string{purgedText, purgedWord} {
+		if found := purgeFilesWith(t, dir, []byte(marker)); len(found) != 0 {
+			t.Errorf("the files %v of %s hold %q", found, dir, marker)
+		}
+	}
+}
+
+// wantSessionHeld checks that the files of the store dir hold the markers, as the control of a removal.
+func wantSessionHeld(t *testing.T, dir string) {
+	t.Helper()
+	for _, marker := range []string{purgedText, purgedWord} {
+		if len(purgeFilesWith(t, dir, []byte(marker))) == 0 {
+			t.Fatalf("the control found no %q in the files of %s", marker, dir)
+		}
+	}
+}
+
+func TestPurgeSessionRemovesTheFamily(t *testing.T) {
+	_, dir := purgedSessionStore(t)
+	wantSessionHeld(t, dir)
+	out := purgeSessionT(t, "s1")
+	if !strings.Contains(out, "Removed the session here: 2 transcripts.") {
+		t.Errorf("purge prints\n%s", out)
+	}
+	wantSessionGone(t, dir)
+	if got := archived(t, storeArchive(t, dir), "s2"); len(got) != 1 {
+		t.Errorf("the archive holds %v of s2, want the other session", got)
+	}
+}
+
+func TestPurgeSessionListsTheFamily(t *testing.T) {
+	_, dir := purgedSessionStore(t)
+	var out bytes.Buffer
+	asked := false
+	err := Run(Env{Dir: t.TempDir(), Out: &out, Err: &out, Confirm: func(prompt string) (bool, error) {
+		asked = true
+		if !strings.Contains(prompt, "[y/N]") {
+			t.Errorf("the prompt is %q, want the default refusal", prompt)
+		}
+		for _, want := range []string{"session:" + shopKey + ", 2 lines, in /work/shop", "session:" + shopVariant + ", 2 lines, in /work/shop"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("the list omits %q:\n%s", want, out.String())
+			}
+		}
+		if strings.Contains(out.String(), sessionKey("s2")) || strings.Contains(out.String(), purgedWord) {
+			t.Errorf("the list prints another session or a line:\n%s", out.String())
+		}
+		return false, nil
+	}}, "purge", []string{"session:s1"})
+	if err != nil || !asked {
+		t.Fatalf("purge asked %v and returned %v:\n%s", asked, err, out.String())
+	}
+	if got := sessionKeys(t, dir); len(got) != 2 {
+		t.Errorf("the archive holds %v after a refusal, want both transcripts", got)
+	}
+}
+
+func TestPurgeSessionNeedsAConfirm(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{"refusal", nil},
+		{"end of input", io.EOF},
+		{"redirected input without a terminal", guards.ErrNoPerson},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, dir := purgedSessionStore(t)
+			asked := 0
+			out, err := runWith(t, Env{Dir: t.TempDir(), In: strings.NewReader("yes\n"), Confirm: func(string) (bool, error) {
+				asked++
+				return false, tt.err
+			}}, "purge", "session:s1")
+			if !errors.Is(err, tt.err) || asked != 1 {
+				t.Errorf("purge asked %d times and returned %v, want %v", asked, err, tt.err)
+			}
+			if tt.err == nil && !strings.Contains(out, "Nothing removed.") {
+				t.Errorf("a refused purge prints\n%s", out)
+			}
+			if got := sessionKeys(t, dir); len(got) != 2 {
+				t.Errorf("the archive holds %v, want both transcripts", got)
+			}
+			wantSessionHeld(t, dir)
+		})
+	}
+}
+
+func TestPurgeSessionRefusesAnAgent(t *testing.T) {
+	_, dir := purgedSessionStore(t)
+	t.Setenv("CLAUDECODE", "1")
+	starts := syncStarts(t, nil)
+	_, err := runWith(t, Env{Dir: t.TempDir(), Confirm: func(string) (bool, error) {
+		t.Error("an agent was asked to confirm")
+		return true, nil
+	}}, "purge", "session:s1")
+	if !errors.Is(err, guards.ErrNoPerson) {
+		t.Errorf("an agent's purge returned %v, want ErrNoPerson", err)
+	}
+	if got := sessionKeys(t, dir); len(got) != 2 {
+		t.Errorf("the archive holds %v, want both transcripts", got)
+	}
+	if len(*starts) != 0 {
+		t.Errorf("an agent's purge started %v", *starts)
+	}
+}
+
+func TestPurgeSessionOfSeveralRootsListsTheKeys(t *testing.T) {
+	_, dir := purgedSessionStore(t)
+	out, err := runWith(t, Env{Dir: t.TempDir(), Confirm: func(string) (bool, error) {
+		t.Error("purge of several sessions asked for a confirm")
+		return true, nil
+	}}, "purge", "session:s")
+	var ie *inputError
+	if !errors.As(err, &ie) || !strings.Contains(err.Error(), "2 sessions") {
+		t.Errorf("purge session:s returned %v, want an input error that names two sessions", err)
+	}
+	for _, key := range []string{shopKey, shopVariant, sessionKey("s2")} {
+		if !strings.Contains(out, "session:"+key+"\n") {
+			t.Errorf("purge omits the key %s:\n%s", key, out)
+		}
+	}
+	if got := sessionKeys(t, dir); len(got) != 2 {
+		t.Errorf("the archive holds %v, want both transcripts", got)
+	}
+}
+
+func TestPurgeSessionOfAnUnknownId(t *testing.T) {
+	dir := sqlEnv(t)
+	for _, archived := range []bool{false, true} {
+		if archived {
+			archiveLines(t, dir, "Use small commits.")
+		}
+		_, err := runWith(t, Env{Dir: t.TempDir(), Confirm: func(string) (bool, error) {
+			t.Error("purge of an unknown id asked for a confirm")
+			return true, nil
+		}}, "purge", "session:nosuch")
+		var ie *inputError
+		if !errors.As(err, &ie) || !strings.Contains(err.Error(), "names no transcript") {
+			t.Errorf("with an archive %v, purge session:nosuch returned %v, want its input error", archived, err)
+		}
+		if !archived {
+			if _, err := os.Stat(filepath.Join(dir, archive.File)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("purge created the archive, or its check failed: %v", err)
+			}
+		}
+	}
+	if got := archivedTexts(t, dir); len(got) != 1 {
+		t.Errorf("the archive holds %v, want the transcript", got)
+	}
+}
+
+func TestPurgeSessionNamesWhatItDoesNotReach(t *testing.T) {
+	purgedSessionStore(t)
+	out := purgeSessionT(t, "s1")
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "session file of the agent") && strings.Contains(line, "backups") && strings.Contains(line, "old git repo") {
+			return
+		}
+	}
+	t.Errorf("purge omits its limits:\n%s", out)
+}
+
+func TestTheEventOfAPurgeOfASessionHoldsNoKey(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	writeSession(t, home, "sess-alpha1", "Plant the tomatoes.")
+	writeSession(t, home, "sess-alpha2", "Water the beans.")
+	syncT(t, dir)
+	wantNoKey := func(when string) {
+		t.Helper()
+		e := lastStoreEvent(t, dir)
+		if e.Command != "purge" || len(e.Paths) != 0 {
+			t.Errorf("after %s, the event is %+v, want the command purge and no path", when, e)
+		}
+		line, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{"sess-alpha", digest(shopFolder), "/work/shop"} {
+			if strings.Contains(string(line), s) {
+				t.Errorf("after %s, the event holds %q: %s", when, s, line)
+			}
+		}
+	}
+	if _, err := purgeSessionRun(t, "sess-alpha"); err == nil {
+		t.Fatal("purge of two sessions returned no error")
+	}
+	wantNoKey("the error of two sessions")
+	if e := lastStoreEvent(t, dir); e.Outcome != "error" {
+		t.Errorf("the event of the error is %+v", e)
+	}
+	purgeSessionT(t, "sess-alpha1")
+	wantNoKey("a yes")
+	if e := lastStoreEvent(t, dir); e.Outcome != "ok" {
+		t.Errorf("the event of the removal is %+v", e)
+	}
+	if _, err := purgeSessionRun(t, "sess-alpha1"); err == nil {
+		t.Fatal("purge of a removed session returned no error")
+	}
+	wantNoKey("the error of an unknown session")
+}
+
+func TestPurgeSessionLeavesNoByteInTheFiles(t *testing.T) {
+	home, dir, folder, _ := transcriptStore(t, purgedText, "The "+purgedWord+" sleeps.")
+	restNow(t)
+	writeSession(t, home, "s2", "Water the beans.")
+	syncT(t, dir)
+	importInto(t, dir, transcriptTree(t, map[string][]string{shopVariant: {purgedText, "Another " + purgedWord + "."}}))
+	syncT(t, dir)
+	wantSessionHeld(t, dir)
+	purgeSessionT(t, "s1")
+	wantSessionGone(t, dir)
+	for _, marker := range []string{purgedText, purgedWord, shopKey} {
+		if found := purgeFilesWith(t, folder, []byte(marker)); len(found) != 0 {
+			t.Errorf("the files %v of the bucket hold %q", found, marker)
+		}
+	}
+}
+
+func TestPurgeSessionRemovesBeforeAnyRequest(t *testing.T) {
+	_, dir, _, folder := transcriptStore(t, purgedText, "The "+purgedWord+" sleeps.")
+	restNow(t)
+	syncT(t, dir)
+	checked := false
+	check := func(string) error {
+		if !checked {
+			checked = true
+			if got := archivedTexts(t, dir); len(got) != 0 {
+				t.Errorf("the first request runs while the archive holds %v", got)
+			}
+			for _, marker := range []string{purgedText, purgedWord} {
+				if found := purgeFilesWith(t, dir, []byte(marker)); len(found) != 0 {
+					t.Errorf("the first request runs while the files %v hold %q", found, marker)
+				}
+			}
+		}
+		return nil
+	}
+	withBucket(t, &hookedBucket{Bucket: folder, put: check, get: check, list: check})
+	purgeSessionT(t, "s1")
+	if !checked {
+		t.Error("the purge sent no request")
+	}
+}
+
+func TestPurgeSessionWithoutABucketSendsNoRequest(t *testing.T) {
+	_, dir := purgedSessionStore(t)
+	// The sync of the fixture made the file of the lock.
+	if err := os.Remove(filepath.Join(dir, syncLock)); err != nil {
+		t.Fatal(err)
+	}
+	withBucket(t, noRequests{t: t})
+	starts := syncStarts(t, nil)
+	before := allSyncLogLines(t, dir)
+	purgeSessionT(t, "s1")
+	wantSessionGone(t, dir)
+	if len(*starts) != 0 {
+		t.Errorf("the purge started %v", *starts)
+	}
+	if got := allSyncLogLines(t, dir); !reflect.DeepEqual(got, before) {
+		t.Errorf("sync.log holds %q after the purge, want %q: no pass and no transcript work", got, before)
+	}
+	if _, err := os.Stat(filepath.Join(dir, syncLock)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the purge took the lock of the sync: %v", err)
+	}
+}
+
+func TestPurgeSessionDeletesTheObjectsAndPutsTheRemoval(t *testing.T) {
+	home, dir, path, folder := transcriptStore(t, purgedText)
+	restNow(t)
+	writeSession(t, home, "s2", "Water the beans.")
+	syncT(t, dir)
+	importInto(t, dir, transcriptTree(t, map[string][]string{shopVariant: {"Pick the peas."}}))
+	syncT(t, dir)
+	if got := listKeys(t, folder, "session/"); len(got) != 3 {
+		t.Fatalf("session/ holds %v, want three transcripts", got)
+	}
+	starts := syncStarts(t, nil)
+	out := purgeSessionT(t, "s1")
+	if !strings.Contains(out, "The bucket holds the removal") {
+		t.Errorf("purge prints\n%s", out)
+	}
+	objects := listKeys(t, folder, "session/")
+	if len(objects) != 1 {
+		t.Fatalf("session/ holds %v, want the object of s2", objects)
+	}
+	if got := listKeys(t, folder, "removed/"); len(got) != 1 {
+		t.Errorf("removed/ holds %v, want one removal object", got)
+	}
+	if line := lastTranscriptLine(t, dir); !strings.Contains(line, " deleted=2 removals=1 ") || strings.Contains(line, "stopped") {
+		t.Errorf("the line of the transcript work is %q, want two deletes and one removal", line)
+	}
+	if len(*starts) != 0 {
+		t.Errorf("the purge started %v", *starts)
+	}
+	// A second machine that joins later gets s2 and nothing of s1.
+	other := filepath.Join(t.TempDir(), "other")
+	connectT(t, other, path)
+	syncT(t, other)
+	if got := sessionKeys(t, other); len(got) != 0 {
+		t.Errorf("the other machine holds %v of s1", got)
+	}
+}
+
+func TestPurgeSessionDeliversNoTranscriptThatDoesNotRest(t *testing.T) {
+	home, dir, _, folder := transcriptStore(t, purgedText)
+	writeSession(t, home, "s2", "Water the beans.")
+	old := transcriptRest
+	transcriptRest = 0
+	syncT(t, dir)
+	transcriptRest = old
+	t.Cleanup(func() { transcriptRest = old })
+	if got := listKeys(t, folder, "session/"); len(got) != 2 {
+		t.Fatalf("session/ holds %v, want both sessions", got)
+	}
+	// s2 goes on after its last archive pass.
+	writeSession(t, home, "s2", "Water the beans.", "Pick the peas.")
+	purgeSessionT(t, "s1")
+	if got := listKeys(t, folder, "session/"); len(got) != 1 {
+		t.Errorf("session/ holds %v, want only the older object of s2", got)
+	}
+	if line := lastTranscriptLine(t, dir); !strings.Contains(line, " put=0 ") {
+		t.Errorf("the line of the transcript work is %q, want no transcript put", line)
+	}
+	if got := archived(t, storeArchive(t, dir), "s2"); len(got) != 1 || len(got[sessionKey("s2")]) != 2 {
+		t.Errorf("the archive holds %v of s2, want the pass of the purge to read its growth", got)
+	}
+}
+
+func TestPurgeSessionSurvivesAFailedRequest(t *testing.T) {
+	_, dir, _, folder := transcriptStore(t, purgedText)
+	restNow(t)
+	syncT(t, dir)
+	withBucket(t, &hookedBucket{Bucket: folder, put: func(key string) error {
+		if strings.HasPrefix(key, "removed/") {
+			return errors.New("the invented request failed with " + purgedWord)
+		}
+		return nil
+	}})
+	out, err := purgeSessionRun(t, "s1")
+	if err == nil {
+		t.Fatalf("purge with a failed request returned no error:\n%s", out)
+	}
+	text := out + err.Error()
+	if !strings.Contains(text, "bucket") || !strings.Contains(text, "next sync") || strings.Contains(err.Error(), purgedWord) || strings.Contains(err.Error(), shopKey) {
+		t.Errorf("purge omits its pending bucket work, or quotes a key or the request:\n%s", text)
+	}
+	wantSessionGone(t, dir)
+	withBucket(t, folder)
+	syncT(t, dir)
+	if got := listKeys(t, folder, "removed/"); len(got) != 1 {
+		t.Errorf("removed/ holds %v after the next sync, want the removal", got)
+	}
+	if got := listKeys(t, folder, "session/"); len(got) != 0 {
+		t.Errorf("session/ holds %v after the next sync, want nothing", got)
+	}
+}
+
+// holdArchiveReader opens a read transaction on the archive of the store dir, so a checkpoint cannot truncate the
+// write-ahead log. It returns the function that ends the transaction.
+func holdArchiveReader(t *testing.T, dir string) func() {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "archive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM line`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	release := func() {
+		tx.Rollback()
+		db.Close()
+	}
+	t.Cleanup(release)
+	return release
+}
+
+func TestPurgeSessionSendsNoRequestWhileTheCleanupFails(t *testing.T) {
+	_, dir, _, folder := transcriptStore(t, purgedText, "The "+purgedWord+" sleeps.")
+	restNow(t)
+	syncT(t, dir)
+	release := holdArchiveReader(t, dir)
+	var requests []string
+	record := func(key string) error {
+		requests = append(requests, key)
+		return nil
+	}
+	withBucket(t, &hookedBucket{Bucket: folder, put: record, get: record, list: record})
+	out, err := purgeSessionRun(t, "s1")
+	if err == nil {
+		t.Fatalf("purge with a failed cleanup returned no error:\n%s", out)
+	}
+	if text := out + err.Error(); !strings.Contains(text, "bucket may still hold") || !strings.Contains(text, "next sync") {
+		t.Errorf("purge omits its pending cleanup and bucket work:\n%s", text)
+	}
+	if len(requests) != 0 {
+		t.Errorf("the purge sent %v while the cleanup failed", requests)
+	}
+	if got := archivedTexts(t, dir); len(got) != 0 {
+		t.Errorf("the archive holds %v after the purge", got)
+	}
+	if line := lastTranscriptLine(t, dir); !strings.HasSuffix(line, "; stopped pass cleanup") {
+		t.Errorf("the line of the transcript work is %q, want the stop of the cleanup", line)
+	}
+	release()
+	withBucket(t, folder)
+	syncT(t, dir)
+	wantSessionGone(t, dir)
+	if got := listKeys(t, folder, "removed/"); len(got) != 1 {
+		t.Errorf("removed/ holds %v after the next sync, want the removal", got)
+	}
+	if got := listKeys(t, folder, "session/"); len(got) != 0 {
+		t.Errorf("session/ holds %v after the next sync, want nothing", got)
+	}
+}
+
+func TestPurgeSessionSaysTheBucketMayHoldARefusedObject(t *testing.T) {
+	_, dir, _, folder := transcriptStore(t, purgedText)
+	restNow(t)
+	syncT(t, dir)
+	if err := folder.Put(context.Background(), "session/broken", []byte("no object")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := purgeSessionRun(t, "s1")
+	if err == nil {
+		t.Fatalf("purge with a refused object returned no error:\n%s", out)
+	}
+	text := out + err.Error()
+	if !strings.Contains(text, "bucket may still hold") || !strings.Contains(text, "next sync") || strings.Contains(out, "no transcript of the session") {
+		t.Errorf("purge claims a clean bucket despite a refused object:\n%s", text)
+	}
+	wantSessionGone(t, dir)
+	if got := listKeys(t, folder, "removed/"); len(got) != 1 {
+		t.Errorf("removed/ holds %v, want the removal", got)
+	}
+}
+
+func TestPurgeSessionFailsWhileAPassRuns(t *testing.T) {
+	_, dir := purgedSessionStore(t)
+	unlock, ok, err := lockStoreFile(dir, archiveLock)
+	if err != nil || !ok {
+		t.Fatalf("take the lock: %v, %v", ok, err)
+	}
+	out, err := purgeSessionRun(t, "s1")
+	unlock()
+	if !errors.Is(err, errPassRuns) {
+		t.Errorf("purge while a pass runs returned %v, want errPassRuns:\n%s", err, out)
+	}
+	if got := sessionKeys(t, dir); len(got) != 2 {
+		t.Errorf("the archive holds %v, want both transcripts", got)
+	}
+}
+
+func TestPurgeSessionWhileASyncRunsRemovesLocally(t *testing.T) {
+	_, dir, _, folder := transcriptStore(t, purgedText)
+	restNow(t)
+	syncT(t, dir)
+	unlock, ok, err := lockStoreFile(dir, syncLock)
+	if err != nil || !ok {
+		t.Fatalf("take the lock: %v, %v", ok, err)
+	}
+	s := &sessionRequests{Bucket: folder}
+	withBucket(t, s)
+	out, err := purgeSessionRun(t, "s1")
+	unlock()
+	if err == nil || !strings.Contains(err.Error(), "bucket") || !strings.Contains(err.Error(), "next sync") {
+		t.Errorf("purge while a sync runs returned %v, want the pending bucket work:\n%s", err, out)
+	}
+	if len(s.requests) != 0 {
+		t.Errorf("the purge sent %v while the sync held its lock", s.requests)
+	}
+	wantSessionGone(t, dir)
+	withBucket(t, folder)
+	syncT(t, dir)
+	if got := listKeys(t, folder, "removed/"); len(got) != 1 {
+		t.Errorf("removed/ holds %v after the next sync, want the removal", got)
+	}
+	if got := listKeys(t, folder, "session/"); len(got) != 0 {
+		t.Errorf("session/ holds %v after the next sync, want nothing", got)
+	}
+}
+
+func TestInitFailsWhileAPurgeOfASessionRuns(t *testing.T) {
+	_, dir, _, folder := transcriptStore(t, purgedText)
+	restNow(t)
+	syncT(t, dir)
+	var initErr error
+	ran := false
+	withBucket(t, &hookedBucket{Bucket: folder, put: func(key string) error {
+		if strings.HasPrefix(key, "removed/") && !ran {
+			ran = true
+			_, initErr = runStoreInit(t, dir, newFolderPath(t))
+			t.Setenv("MEMCORE_HOME", dir)
+		}
+		return nil
+	}})
+	purgeSessionT(t, "s1")
+	if !ran {
+		t.Fatal("the purge put no removal object")
+	}
+	if !errors.Is(initErr, errLocked) {
+		t.Errorf("init inside the purge returned %v, want errLocked", initErr)
+	}
+}
+
+func TestThePassSkipsARemovedSession(t *testing.T) {
+	home, dir := purgedSessionStore(t)
+	purgeSessionT(t, "s1")
+	writeSession(t, home, "s1", purgedText, "The "+purgedWord+" sleeps.", "It grows.")
+	syncT(t, dir)
+	wantSessionGone(t, dir)
+	if got := archived(t, storeArchive(t, dir), "s2"); len(got) != 1 {
+		t.Errorf("the archive holds %v of s2", got)
+	}
+}
+
+func TestThePassSkipsARemovedSessionWithAnImportedVariant(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	importInto(t, dir, transcriptTree(t, map[string][]string{shopVariant: {purgedText, "Another " + purgedWord + "."}}))
+	writeSession(t, home, "s1", "Plant the tomatoes.")
+	syncT(t, dir)
+	if got := sessionKeys(t, dir); len(got) != 2 {
+		t.Fatalf("the archive holds %v, want the variant and the session", got)
+	}
+	// The person names the variant with a short hash.
+	purgeSessionT(t, shopVariant)
+	writeSession(t, home, "s1", "Plant the tomatoes.", "The "+purgedWord+" grows.")
+	syncT(t, dir)
+	wantSessionGone(t, dir)
+}
+
+func TestHelpOfPurgeNamesTheSession(t *testing.T) {
+	sqlEnv(t)
+	out, err := run(t, t.TempDir(), "", "help", "purge")
+	if err != nil || !strings.Contains(out, "session:<id>") || !strings.Contains(out, "<path>@<version> | doc:<id>@<version>") {
+		t.Errorf("help purge: %v\n%s", err, out)
+	}
+}
+
+func TestPurgeOfADocumentIsUnchanged(t *testing.T) {
+	dir, s, v, _ := purgeStore(t)
+	archiveLines(t, dir, "Use small commits.")
+	out := purgeVersion(t, v)
+	if !strings.Contains(out, "Purged the body "+v.Body) {
+		t.Errorf("purge prints\n%s", out)
+	}
+	if _, err := s.Body(v.Body); !errors.Is(err, sqlstore.ErrPurged) {
+		t.Errorf("the body after purge: %v, want ErrPurged", err)
+	}
+	if got := archivedTexts(t, dir); len(got) != 1 {
+		t.Errorf("the archive holds %v after the purge of a document, want the transcript", got)
+	}
+	if e := lastStoreEvent(t, dir); e.Command != "purge" || !reflect.DeepEqual(e.Paths, []string{"memories/locker.md"}) {
+		t.Errorf("the event of the purge is %+v", e)
+	}
+}
+
+func TestARemovalReachesTheOtherMachine(t *testing.T) {
+	a, b, _, folder := twoMachines(t)
+	restNow(t)
+	writeSession(t, a.home, "s1", purgedText, "The "+purgedWord+" sleeps.")
+	a.sync(t)
+	b.sync(t)
+	wantSessionHeld(t, b.dir)
+	a.use(t)
+	purgeSessionT(t, "s1")
+	wantSessionGone(t, a.dir)
+	if got := listKeys(t, folder, "session/"); len(got) != 0 {
+		t.Errorf("session/ holds %v after the purge, want nothing", got)
+	}
+	wantSessionHeld(t, b.dir)
+	b.sync(t)
+	wantSessionGone(t, b.dir)
+	if got := listKeys(t, folder, "removed/"); len(got) != 1 {
+		t.Errorf("removed/ holds %v, want the removal object", got)
+	}
+}
+
+func TestALateTranscriptOfARemovedSessionIsDeleted(t *testing.T) {
+	a, b, path, folder := twoMachines(t)
+	restNow(t)
+	writeSession(t, a.home, "s1", purgedText)
+	a.sync(t)
+	b.sync(t)
+	// A machine that was offline holds the session, and has not fetched the removal.
+	offline := filepath.Join(t.TempDir(), "offline")
+	connectT(t, offline, path)
+	oa := storeArchive(t, offline)
+	if _, err := oa.Append(shopKey, shopHeader, []archive.Line{{Time: "2026-11-04T10:00:00Z", Who: "you", Text: purgedText}, {Time: "2026-11-04T10:01:00Z", Who: "you", Text: "The " + purgedWord + " is late."}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	a.use(t)
+	purgeSessionT(t, "s1")
+	// It delivers without a fetch, as a delivery that started before the purge.
+	if r, err := mailbox.DeliverTranscripts(t.Context(), oa, openSQL(t, offline), folder, syncRoot, 1<<62); err != nil || r.Put != 1 {
+		t.Fatalf("the late delivery reports %+v, %v", r, err)
+	}
+	if got := listKeys(t, folder, "session/"); len(got) != 1 {
+		t.Fatalf("session/ holds %v, want the late object", got)
+	}
+	b.sync(t)
+	if got := listKeys(t, folder, "session/"); len(got) != 0 {
+		t.Errorf("session/ holds %v after the sync of the other machine, want nothing", got)
+	}
+	wantSessionGone(t, b.dir)
+	a.sync(t)
+	wantSessionGone(t, a.dir)
+}
+
+func TestAMachineThatJoinsAfterARemovalGetsNoTranscript(t *testing.T) {
+	newHome(t)
+	t.Setenv("MEMCORE_STORE", "sqlite")
+	first := machine{dir: filepath.Join(t.TempDir(), "first"), home: t.TempDir()}
+	second := machine{dir: filepath.Join(t.TempDir(), "second"), home: t.TempDir()}
+	folder := newFolderPath(t)
+	first.use(t)
+	initT(t, first.dir, folder)
+	restNow(t)
+	writeSession(t, first.home, "s1", purgedText, "The "+purgedWord+" sleeps.")
+	writeSession(t, first.home, "s2", "Water the beans.")
+	first.sync(t)
+	first.use(t)
+	purgeSessionT(t, "s1")
+	// The second machine holds the session in its own files of Claude Code.
+	writeSession(t, second.home, "s1", purgedText, "The "+purgedWord+" sleeps.")
+	second.use(t)
+	joinT(t, second.dir, rootKeyOf(t, first.dir).Text(), folder)
+	second.sync(t)
+	wantSessionGone(t, second.dir)
+	if got := archived(t, storeArchive(t, second.dir), "s2"); len(got) != 1 {
+		t.Errorf("the second machine holds %v of s2, want the other session", got)
+	}
+	b, err := bucket.NewFolder(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := listKeys(t, b, "session/"); len(got) != 1 {
+		t.Errorf("session/ holds %v, want only s2", got)
+	}
+}
+
+func TestARefilledBucketGetsTheRemoval(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	folder := newFolderPath(t)
+	initT(t, dir, folder)
+	restNow(t)
+	writeSession(t, home, "s1", purgedText)
+	syncT(t, dir)
+	purgeSessionT(t, "s1")
+	b, err := bucket.NewFolder(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := listKeys(t, b, "removed/"); len(got) != 1 {
+		t.Fatalf("removed/ holds %v, want the removal", got)
+	}
+	// The bucket is lost, and the person fills an empty one.
+	for _, key := range listKeys(t, b, "") {
+		if err := b.Delete(t.Context(), key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initT(t, dir, folder)
+	syncT(t, dir)
+	if got := listKeys(t, b, "removed/"); len(got) != 1 {
+		t.Errorf("removed/ holds %v after the refill and a sync, want the removal again", got)
+	}
+	if got := listKeys(t, b, "session/"); len(got) != 0 {
+		t.Errorf("session/ holds %v, want nothing", got)
 	}
 }

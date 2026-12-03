@@ -1297,23 +1297,6 @@ func TestTheTranscriptWorkAppendsNoEvent(t *testing.T) {
 	}
 }
 
-func TestPurgeStillRefusesASession(t *testing.T) {
-	dir := sqlEnv(t)
-	archiveLines(t, dir, "Use small commits.")
-	asked := ""
-	_, err := runWith(t, Env{Dir: t.TempDir(), Confirm: answer(true, &asked)}, "purge", "session:s1")
-	var ie *inputError
-	if !errors.As(err, &ie) || !strings.Contains(err.Error(), "names a transcript") {
-		t.Errorf("purge session:s1 returned %v, want its input error", err)
-	}
-	if asked != "" {
-		t.Errorf("purge asked %q", asked)
-	}
-	if got := archivedTexts(t, dir); len(got) != 1 {
-		t.Errorf("the archive holds %v after the refused purge, want the transcript", got)
-	}
-}
-
 func TestALongFetchDeliversNoSessionThatWasActiveAtThePass(t *testing.T) {
 	_, dir, _, folder := transcriptStore(t, "Use small commits.")
 	old := transcriptRest

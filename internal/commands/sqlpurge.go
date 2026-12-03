@@ -16,12 +16,13 @@ import (
 )
 
 // runSQLPurge removes the body of an explicit version after the person confirms. It lists every version
-// that names the body before it asks, and keeps those version rows after the purge.
+// that names the body before it asks, and keeps those version rows after the purge. With session:<id>, runPurgeSession
+// removes a session from the archive of transcripts instead.
 func runSQLPurge(env Env, args []string) error {
 	if err := guards.Agent(); err != nil {
 		return err
 	}
-	const usage = "usage: memcore purge <path>@<version> | doc:<id>@<version>, with " + storeSwitch + "=sqlite"
+	const usage = "usage: memcore purge <path>@<version> | doc:<id>@<version> | session:<id>, with " + storeSwitch + "=sqlite"
 	if len(args) != 1 {
 		return usageErr(usage)
 	}
@@ -30,7 +31,7 @@ func runSQLPurge(env Env, args []string) error {
 		return err
 	}
 	if a.session != "" {
-		return inputErrf("%s names a transcript: purge takes a document, and show prints a transcript", args[0])
+		return runPurgeSession(env, a.session)
 	}
 	s, err := openStore()
 	if err != nil {

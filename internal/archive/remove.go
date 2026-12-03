@@ -19,6 +19,10 @@ const removalMagic = "memcore removal 1"
 // ErrRemoved means that the root of the key of a transcript is removed, so the archive stores none of its lines.
 var ErrRemoved = errors.New("the family of the transcript is removed")
 
+// ErrCleanup means that a removal is committed, and that the cleanup of the files waits. The next Scrub tries
+// again.
+var ErrCleanup = errors.New("the family is removed, but the cleanup of its files waits for the next sync")
+
 // failScrub fails the VACUUM of a cleanup, when a test sets it.
 var failScrub func() error
 
@@ -113,14 +117,14 @@ func familyOf(q querier, root string) ([]Transcript, error) {
 // transaction stores the row of removed with the smaller time, deletes each transcript of the family with its lines
 // and their words in the index, and drops the rows of object of the transcript objects of the family. So the next
 // fetch meets those objects as new. After the commit, Scrub removes the deleted bytes from the files. A failed
-// cleanup keeps the removal, and returns the count with an error.
+// cleanup keeps the removal, and returns the count with an error that wraps ErrCleanup.
 func (a *Archive) Remove(root string, when int64) (int, error) {
 	n, err := a.remove("", root, when)
 	if err != nil {
 		return 0, err
 	}
 	if err := a.Scrub(); err != nil {
-		return n, fmt.Errorf("the family is removed, but its file cleanup is pending: %w", err)
+		return n, fmt.Errorf("%w: %w", ErrCleanup, err)
 	}
 	return n, nil
 }
@@ -133,7 +137,7 @@ func (a *Archive) ReceiveRemoval(name, root string, when int64) (int, error) {
 		return 0, err
 	}
 	if err := a.Scrub(); err != nil {
-		return n, fmt.Errorf("the family is removed, but its file cleanup is pending: %w", err)
+		return n, fmt.Errorf("%w: %w", ErrCleanup, err)
 	}
 	return n, nil
 }
