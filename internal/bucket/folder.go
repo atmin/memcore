@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 )
 
 // A Folder is a bucket on a local folder. A key folder/name is the file name in the folder folder.
@@ -116,7 +117,8 @@ func (f *Folder) Get(ctx context.Context, key string) ([]byte, error) {
 	return body, nil
 }
 
-// List reads the folders, and returns each file with a valid name. It skips a temporary file of Put.
+// List reads the folders, and returns each file with a valid name. It removes temporary files of Put older
+// than one hour, and skips younger ones, which may belong to an active put.
 func (f *Folder) List(ctx context.Context, prefix string) ([]Object, error) {
 	if err := checkPrefix(prefix); err != nil {
 		return nil, err
@@ -144,6 +146,7 @@ func (f *Folder) List(ctx context.Context, prefix string) ([]Object, error) {
 	}
 
 	var objects []Object
+	before := time.Now().Add(-time.Hour)
 	for _, folder := range folders {
 		entries, err := readDir(root, folder)
 		if errors.Is(err, fs.ErrNotExist) && prefix != "" {
@@ -154,6 +157,11 @@ func (f *Folder) List(ctx context.Context, prefix string) ([]Object, error) {
 		}
 		for _, e := range entries {
 			if checkPart(e.Name()) != nil {
+				if isPutTemporary(e.Name()) {
+					if err := removeOldTemporary(root, folder+"/"+e.Name(), before); err != nil {
+						return nil, fmt.Errorf("list %q: %w", prefix, err)
+					}
+				}
 				continue
 			}
 			// The size comes from the root, not from DirEntry.Info, which reads the path outside the root.
@@ -173,6 +181,37 @@ func (f *Folder) List(ctx context.Context, prefix string) ([]Object, error) {
 	}
 	slices.SortFunc(objects, func(a, b Object) int { return strings.Compare(a.Key, b.Key) })
 	return objects, nil
+}
+
+// isPutTemporary matches the name that put makes: a dot, a valid object name, a dot, and eight random bytes.
+func isPutTemporary(name string) bool {
+	if !strings.HasPrefix(name, ".") {
+		return false
+	}
+	object, random, ok := strings.Cut(name[1:], ".")
+	if !ok || checkPart(object) != nil || len(random) != 16 {
+		return false
+	}
+	_, err := hex.DecodeString(random)
+	return err == nil
+}
+
+// removeOldTemporary removes an old regular file through the root. Another list or put may have removed it.
+func removeOldTemporary(root *os.Root, name string, before time.Time) error {
+	info, err := root.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the temporary file: %w", err)
+	}
+	if !info.Mode().IsRegular() || !info.ModTime().Before(before) {
+		return nil
+	}
+	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove the old temporary file: %w", err)
+	}
+	return nil
 }
 
 func readDir(root *os.Root, name string) ([]fs.DirEntry, error) {

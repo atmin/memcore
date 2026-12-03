@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/atmin/memcore/internal/bucket"
 	"github.com/atmin/memcore/internal/bucket/buckettest"
@@ -218,5 +219,73 @@ func TestFolderThatIsGoneIsAnError(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a method made the folder again: %v", err)
+	}
+}
+
+func TestListRemovesAnOldTemporaryFile(t *testing.T) {
+	for _, prefix := range []string{"", "live/", "archive/", "keys/"} {
+		t.Run(prefix, func(t *testing.T) {
+			dir := t.TempDir()
+			f := newFolder(t, dir)
+			folder := "live"
+			if prefix != "" {
+				folder = prefix[:len(prefix)-1]
+			}
+			if err := f.Put(t.Context(), folder+"/a", []byte("whole")); err != nil {
+				t.Fatal(err)
+			}
+			tmp := filepath.Join(dir, folder, ".a.0123456789abcdef")
+			if err := os.WriteFile(tmp, []byte("abandoned put"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-2 * time.Hour)
+			if err := os.Chtimes(tmp, old, old); err != nil {
+				t.Fatal(err)
+			}
+			// An old hidden file with another name is no temporary file of Put.
+			keep := filepath.Join(dir, folder, ".notes")
+			if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(keep, old, old); err != nil {
+				t.Fatal(err)
+			}
+			objects, err := f.List(t.Context(), prefix)
+			if err != nil || len(objects) != 1 || objects[0].Key != folder+"/a" {
+				t.Errorf("List(%q) = %v, %v, want only the whole object", prefix, objects, err)
+			}
+			if _, err := os.Stat(tmp); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the old temporary file remains: %v", err)
+			}
+			if body, err := os.ReadFile(keep); err != nil || string(body) != "keep" {
+				t.Errorf("List changed another hidden file: %q, %v", body, err)
+			}
+		})
+	}
+}
+
+func TestListKeepsAYoungTemporaryFile(t *testing.T) {
+	for _, prefix := range []string{"", "live/"} {
+		t.Run(prefix, func(t *testing.T) {
+			dir := t.TempDir()
+			f := newFolder(t, dir)
+			if err := os.Mkdir(filepath.Join(dir, "live"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			tmp := filepath.Join(dir, "live", ".a.0123456789abcdef")
+			if err := os.WriteFile(tmp, []byte("active put"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			young := time.Now().Add(-30 * time.Minute)
+			if err := os.Chtimes(tmp, young, young); err != nil {
+				t.Fatal(err)
+			}
+			if objects, err := f.List(t.Context(), prefix); err != nil || len(objects) != 0 {
+				t.Errorf("List(%q) = %v, %v, want no object", prefix, objects, err)
+			}
+			if body, err := os.ReadFile(tmp); err != nil || string(body) != "active put" {
+				t.Errorf("List changed the young temporary file: %q, %v", body, err)
+			}
+		})
 	}
 }

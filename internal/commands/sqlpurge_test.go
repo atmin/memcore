@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -16,7 +17,10 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/atmin/memcore/internal/bucket"
 	"github.com/atmin/memcore/internal/guards"
+	"github.com/atmin/memcore/internal/mailbox"
+	"github.com/atmin/memcore/internal/sealed"
 	"github.com/atmin/memcore/internal/sqlstore"
 )
 
@@ -496,4 +500,275 @@ func TestPurgeIsListedForThePerson(t *testing.T) {
 		}
 	}
 	t.Fatal("the store commands omit purge")
+}
+
+// purgeBucket connects the invented document to a folder bucket without fetching or delivering it.
+func purgeBucket(t *testing.T) (string, *sqlstore.Store, sqlstore.Version, string, *bucket.Folder, sealed.DataKey) {
+	t.Helper()
+	dir, s, v, _ := purgeStore(t)
+	k := syncKey(1, 0x21)
+	folder, b := syncFolder(t, k)
+	connectT(t, dir, folder)
+	return dir, s, v, folder, b, k
+}
+
+// deliverPurgeBody delivers the local rows without fetching, and returns their one object key.
+func deliverPurgeBody(t *testing.T, s *sqlstore.Store, b bucket.Bucket) string {
+	t.Helper()
+	if r, err := mailbox.Deliver(t.Context(), s, b, syncRoot); err != nil || r.Put != 1 {
+		t.Fatalf("deliver the fixture: %+v, %v", r, err)
+	}
+	keys := listKeys(t, b, "live/")
+	if len(keys) != 1 {
+		t.Fatalf("the fixture holds %d live objects, want one", len(keys))
+	}
+	return keys[0]
+}
+
+// purgeDelivered checks only newly delivered live objects in a separate folder, without changing the source.
+func purgeDelivered(t *testing.T, b bucket.Bucket, before []string, hash string) {
+	t.Helper()
+	_, copy := syncFolder(t)
+	for _, key := range append(listKeys(t, b, "keys/"), listKeys(t, b, "live/")...) {
+		if slices.Contains(before, key) {
+			continue
+		}
+		data, err := b.Get(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := copy.Put(t.Context(), key, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := openSQL(t, t.TempDir())
+	if r, err := mailbox.Fetch(t.Context(), s, copy, syncRoot); err != nil || !r.Ended || len(r.Refused) != 0 || r.Deleted != 0 {
+		t.Fatalf("read the delivery: %+v, %v", r, err)
+	}
+	if _, err := s.Body(hash); !errors.Is(err, sqlstore.ErrPurged) {
+		t.Errorf("the delivery holds no purge row: %v", err)
+	}
+}
+
+func TestPurgeRewritesTheObjectsOfTheBody(t *testing.T) {
+	_, s, v, folder, b, k := purgeBucket(t)
+	live := deliverPurgeBody(t, s, b)
+	data, err := b.Get(t.Context(), live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := "archive/" + strings.TrimPrefix(live, "live/")
+	if err := b.Put(t.Context(), archive, data); err != nil {
+		t.Fatal(err)
+	}
+	// An unrelated object must keep its bytes and key.
+	keepBody := []byte("An ordinary invented fact.\n")
+	keep := putRows(t, b, k, sqlstore.RowSet{Bodies: [][]byte{keepBody}})
+	keepBytes, err := b.Get(t.Context(), keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bodies := bucketBodies(t, folder, []sealed.DataKey{k}); !bodies[v.Body] {
+		t.Fatal("the bucket fixture has no body to purge")
+	}
+	if ingested, err := s.Ingested([]string{live, archive}); err != nil || len(ingested) != 0 {
+		t.Fatalf("the fixture already fetched its own objects: %v, %v", ingested, err)
+	}
+	purgeVersion(t, v)
+	for _, key := range []string{live, archive} {
+		if _, err := b.Get(t.Context(), key); !errors.Is(err, bucket.ErrNotFound) {
+			t.Errorf("the old object %s remains: %v", key, err)
+		}
+	}
+	if bodies := bucketBodies(t, folder, []sealed.DataKey{k}); bodies[v.Body] || !bodies[sqlstore.BodyHash(keepBody)] {
+		t.Errorf("the rewritten bucket has the wrong bodies: %v", bodies)
+	}
+	if got, err := b.Get(t.Context(), keep); err != nil || !bytes.Equal(got, keepBytes) {
+		t.Errorf("purge changed the unrelated object: %v", err)
+	}
+	// The rewrites preserve the version rows, even though the body is gone.
+	probe := openSQL(t, t.TempDir())
+	if _, err := mailbox.Fetch(t.Context(), probe, b, syncRoot); err != nil {
+		t.Fatal(err)
+	}
+	if vs, err := probe.History(v.Doc); err != nil || !reflect.DeepEqual(vs, []sqlstore.Version{v}) {
+		t.Errorf("the rewrites lost the version: %v, %v", vs, err)
+	}
+}
+
+func TestPurgeDeliversThePurgeRow(t *testing.T) {
+	_, _, v, _, b, _ := purgeBucket(t)
+	starts := syncStarts(t, nil)
+	purgeVersion(t, v)
+	purgeDelivered(t, b, nil, v.Body)
+	if len(*starts) != 0 {
+		t.Errorf("purge also started a background sync: %v", *starts)
+	}
+}
+
+func TestPurgeUnderTheLockOfTheSync(t *testing.T) {
+	dir, s, v, _, b, _ := purgeBucket(t)
+	unlock, ok, err := lockStoreFile(dir, syncLock)
+	if err != nil || !ok {
+		t.Fatalf("take the test lock: %v, %v", ok, err)
+	}
+	withBucket(t, noRequests{t: t})
+	out, err := runWith(t, Env{Dir: t.TempDir(), Confirm: answer(true, new(string))}, "purge", "doc:"+v.Doc+"@"+v.ID)
+	unlock()
+	if !errors.Is(err, errLocked) {
+		t.Errorf("purge under another sync returned %v:\n%s", err, out)
+	}
+	if _, err := s.Body(v.Body); err != nil {
+		t.Fatalf("purge wrote while another sync held the lock: %v", err)
+	}
+	// Every request of the first fetch, the rewrite and the delivery must hold the same lock.
+	deliverPurgeBody(t, s, b)
+	checkLock := func(string) error {
+		unlock, ok, err := lockStoreFile(dir, syncLock)
+		if err != nil {
+			return err
+		}
+		if ok {
+			unlock()
+			t.Error("a purge request runs without the sync lock")
+		}
+		return nil
+	}
+	withBucket(t, &purgeHookBucket{hookedBucket: &hookedBucket{Bucket: b, list: checkLock, get: checkLock, put: checkLock}, delete: checkLock})
+	purgeVersion(t, v)
+	unlock, ok, err = lockStoreFile(dir, syncLock)
+	if err != nil || !ok {
+		t.Fatalf("purge left the sync lock held: %v, %v", ok, err)
+	}
+	unlock()
+}
+
+// purgeHookBucket adds a delete hook to the hooks of the sync tests.
+type purgeHookBucket struct {
+	*hookedBucket
+	delete func(string) error
+}
+
+func (b *purgeHookBucket) Delete(ctx context.Context, key string) error {
+	if b.delete != nil {
+		if err := b.delete(key); err != nil {
+			return err
+		}
+	}
+	return b.Bucket.Delete(ctx, key)
+}
+
+func TestPurgeSurvivesAFailedRequest(t *testing.T) {
+	for _, step := range []string{"first fetch", "second fetch", "rewrite", "delete", "delivery"} {
+		t.Run(step, func(t *testing.T) {
+			dir, s, v, folder, b, k := purgeBucket(t)
+			oldKey := deliverPurgeBody(t, s, b)
+			failed := false
+			failure := errors.New("the invented request failed with apricot lantern")
+			isPurged := func() bool {
+				_, err := s.Body(v.Body)
+				return errors.Is(err, sqlstore.ErrPurged)
+			}
+			h := &purgeHookBucket{hookedBucket: &hookedBucket{Bucket: b}}
+			h.list = func(prefix string) error {
+				if prefix == "live/" && (step == "first fetch" && !isPurged() || step == "second fetch" && isPurged()) {
+					failed = true
+					return failure
+				}
+				return nil
+			}
+			h.put = func(key string) error {
+				if step == "rewrite" && strings.HasPrefix(key, "archive/") || step == "delivery" && strings.HasPrefix(key, "live/") {
+					if !isPurged() {
+						t.Error("the failure precedes the purge row")
+					}
+					failed = true
+					return failure
+				}
+				return nil
+			}
+			h.delete = func(string) error {
+				if step == "delete" {
+					failed = true
+					return failure
+				}
+				return nil
+			}
+			withBucket(t, h)
+			out, err := runWith(t, Env{Dir: t.TempDir(), Confirm: answer(true, new(string))}, "purge", "doc:"+v.Doc+"@"+v.ID)
+			if !failed || err == nil {
+				t.Fatalf("purge failed a request=%v, error=%v:\n%s", failed, err, out)
+			}
+			if !isPurged() {
+				t.Error("a failed request undid the local purge")
+			}
+			text := out + err.Error()
+			if !strings.Contains(text, "bucket") || !strings.Contains(text, "body") || !strings.Contains(text, "next sync") || strings.Contains(text, "apricot lantern") {
+				t.Errorf("purge omits its pending bucket work or quotes the request error:\n%s", text)
+			}
+			if step != "delivery" {
+				purgeDelivered(t, b, []string{oldKey}, v.Body)
+			}
+			withBucket(t, b)
+			syncT(t, dir)
+			if bodies := bucketBodies(t, folder, []sealed.DataKey{k}); bodies[v.Body] {
+				t.Error("the next sync left the body in the bucket")
+			}
+			purgeDelivered(t, b, []string{oldKey}, v.Body)
+		})
+	}
+}
+
+func TestPurgeAfterAFetchThatDidNotEnd(t *testing.T) {
+	_, s, v, _, b, k := purgeBucket(t)
+	oldKey := deliverPurgeBody(t, s, b)
+	lists := 0
+	withBucket(t, &hookedBucket{Bucket: b, list: func(prefix string) error {
+		if prefix == "live/" {
+			lists++
+			putRows(t, b, k, sqlstore.RowSet{Bodies: [][]byte{[]byte(fmt.Sprintf("An invented fact %d.\n", lists))}})
+		}
+		return nil
+	}})
+	out := purgeVersion(t, v)
+	if lists < 8 || !strings.Contains(out, "next sync") {
+		t.Errorf("purge after %d lists omits the unfinished fetch:\n%s", lists, out)
+	}
+	if _, err := s.Body(v.Body); !errors.Is(err, sqlstore.ErrPurged) {
+		t.Errorf("an unfinished fetch prevented the purge: %v", err)
+	}
+	purgeDelivered(t, b, []string{oldKey}, v.Body)
+}
+
+func TestPurgeWithARefusedObject(t *testing.T) {
+	_, s, v, _, b, k := purgeBucket(t)
+	oldKey := deliverPurgeBody(t, s, b)
+	bad := putMalformed(t, b, k, "invented-refused-value")
+	out := purgeVersion(t, v)
+	if !strings.Contains(out, "next sync") || strings.Contains(out, "invented-refused-value") {
+		t.Errorf("purge omits the refused object or quotes its field:\n%s", out)
+	}
+	if _, err := s.Body(v.Body); !errors.Is(err, sqlstore.ErrPurged) {
+		t.Errorf("a refused object prevented the purge: %v", err)
+	}
+	if _, err := b.Get(t.Context(), bad); err != nil {
+		t.Errorf("purge removed the refused object: %v", err)
+	}
+	purgeDelivered(t, b, []string{oldKey, bad}, v.Body)
+}
+
+func TestPurgeWithoutABucketSendsNoRequest(t *testing.T) {
+	dir, s, v, _ := purgeStore(t)
+	withBucket(t, noRequests{t: t})
+	starts := syncStarts(t, nil)
+	purgeVersion(t, v)
+	if _, err := s.Body(v.Body); !errors.Is(err, sqlstore.ErrPurged) {
+		t.Errorf("a store without a bucket kept the body: %v", err)
+	}
+	if len(*starts) != 0 {
+		t.Errorf("a store without a bucket started %v", *starts)
+	}
+	if _, err := os.Stat(filepath.Join(dir, syncLock)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a local purge took a sync lock: %v", err)
+	}
 }
