@@ -61,7 +61,12 @@ func Late(name string, args []string) bool {
 // before Run locates the memory repo, and Run does nothing else for it.
 func Run(env Env, name string, args []string) error {
 	if run, ok := sqlCommand(name); ok {
-		return runSQL(env, name, args, run)
+		err := runSQL(env, name, args, run)
+		// A failed start warns, and keeps the result of the command.
+		if serr := autoSync(name, args); serr != nil {
+			fmt.Fprintf(env.Err, "warning: %v\n", serr)
+		}
+		return err
 	}
 	var cmd *Command
 	for _, c := range Table() {

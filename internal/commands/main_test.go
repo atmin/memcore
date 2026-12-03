@@ -14,6 +14,9 @@ import (
 
 // TestMain isolates git from the configuration and the agent of the machine.
 func TestMain(m *testing.M) {
+	if runTestChild() {
+		os.Exit(0) // the child of a test of launchStoreBackground
+	}
 	flag.Parse()
 	for k, v := range map[string]string{
 		"GIT_CONFIG_GLOBAL":   os.DevNull,
@@ -43,6 +46,7 @@ func TestMain(m *testing.M) {
 	os.Setenv("HOME", empty)
 	// No test starts a process in the background. recordStarts records the starts of one test.
 	startBackground = func(string, ...string) error { return nil }
+	startStoreBackground = func(string, ...string) error { return nil }
 	buildFixture(initFixture)
 	ran, code := runInProcs()
 	if !ran {

@@ -19,8 +19,8 @@ import (
 const storeSwitch = "MEMCORE_STORE"
 
 // sqlCommand returns the command of the SQLite store with name, when the switch is on. Run calls it before
-// it locates the memory repo. So such a command runs no git, writes no line of the use log, writes no ref, and
-// starts no background work.
+// it locates the memory repo. So such a command runs no git, writes no line of the use log and writes no ref. Its
+// only background work is the sync that autoSync starts.
 func sqlCommand(name string) (func(Env, []string) error, bool) {
 	if os.Getenv(storeSwitch) != "sqlite" {
 		return nil, false
