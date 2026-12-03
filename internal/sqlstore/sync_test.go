@@ -5,12 +5,409 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/atmin/memcore/internal/sealed"
 )
+
+func TestPurgeRemovesTheBody(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "fact", "an invented fact\n"))
+	write(t, s, first("note", "copy", "an invented fact\n"))
+	if err := s.Purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"content", "summary"} {
+		if n := count(t, s.db, table+" WHERE hash = ?", v.Body); n != 0 {
+			t.Errorf("%s holds %d rows of the body", table, n)
+		}
+	}
+	if _, err := s.Body(v.Body); !errors.Is(err, ErrPurged) {
+		t.Errorf("Body returned %v, want ErrPurged", err)
+	}
+}
+
+func TestPurgeBeforeTheBodyArrives(t *testing.T) {
+	s := newStore(t)
+	rows := secretRows()
+	v := rows.Versions[0]
+	// An incomplete fetch can bring the version before the object with its body.
+	ingest(t, s, object(RowSet{Versions: rows.Versions}))
+	if got := storedRow(t, s, v.ID); !reflect.DeepEqual(got, v) {
+		t.Fatalf("the stored version is %+v, want %+v", got, v)
+	}
+	if _, err := s.Body(v.Body); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("the body before its arrival returned %v, want ErrNotFound", err)
+	}
+	if err := s.Purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := marks(t, s), []string{"purged " + v.Body}; !reflect.DeepEqual(got, want) {
+		t.Errorf("marks are %v, want %v", got, want)
+	}
+	late := object(RowSet{Bodies: rows.Bodies})
+	dirty, _, err := s.IngestPass([]IngestObject{late})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(dirty, []string{late.Name}) || isIngested(t, s, late.Name) {
+		t.Errorf("the late object was not refused: dirty objects are %v", dirty)
+	}
+	for _, table := range []string{"content", "summary"} {
+		if n := count(t, s.db, table+" WHERE hash = ?", v.Body); n != 0 {
+			t.Errorf("%s holds %d rows of the body", table, n)
+		}
+	}
+	if _, err := s.Body(v.Body); !errors.Is(err, ErrPurged) {
+		t.Errorf("the late body returned %v, want ErrPurged", err)
+	}
+	if got := storedRow(t, s, v.ID); !reflect.DeepEqual(got, v) {
+		t.Errorf("the purge changed the version: %+v", got)
+	}
+}
+
+func TestPurgeKeepsTheVersionRows(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "fact", "a fact\n"))
+	write(t, s, next(v, "a later fact\n"))
+	before := dumpAll(t, s)
+	if err := s.Purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"version", "head", "parent", "provenance"} {
+		if got := dump(t, s, table); !reflect.DeepEqual(got, before[table]) {
+			t.Errorf("purge changed %s", table)
+		}
+	}
+}
+
+func TestPurgeMarksItsRow(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "fact", "a fact\n"))
+	clearMarks(t, s)
+	if err := s.Purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := marks(t, s), []string{"purged " + v.Body}; !reflect.DeepEqual(got, want) {
+		t.Errorf("marks are %v, want %v", got, want)
+	}
+	take(t, s)
+	if got := allRows(outgoingRows(t, s)); !sameRows(got, RowSet{Purges: []Purge{{Hash: v.Body, Time: 7}}}) {
+		t.Errorf("outgoing rows are %+v", got)
+	}
+}
+
+func TestPurgeEmptiesTheOutgoingTable(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "fact", "a fact\n"))
+	kept := write(t, s, first("note", "kept", "a kept fact\n"))
+	take(t, s)
+	if err := s.Purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"outgoing", "outgoing_row"} {
+		if n := count(t, s.db, table); n != 0 {
+			t.Errorf("%s holds %d rows", table, n)
+		}
+	}
+	want := sortedTexts("version "+v.ID, "version "+kept.ID, "content "+kept.Body, "purged "+v.Body)
+	if got := marks(t, s); !reflect.DeepEqual(got, want) {
+		t.Errorf("marks are %v, want %v", got, want)
+	}
+}
+
+func TestPurgeForgetsTheObjectsOfTheBody(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "fact", "a fact\n"))
+	for _, name := range []string{"live/one", "archive/two"} {
+		ingest(t, s, IngestObject{Name: name, Rows: RowSet{Bodies: [][]byte{[]byte("a fact\n")}}})
+	}
+	ingest(t, s, IngestObject{Name: "live/kept", Rows: RowSet{Bodies: [][]byte{[]byte("kept\n")}}})
+	if err := s.Purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	if got := texts(t, s.db, "SELECT name FROM ingested ORDER BY name"); !reflect.DeepEqual(got, []string{"live/kept"}) {
+		t.Errorf("ingested holds %v", got)
+	}
+	if n := count(t, s.db, "ingested_body WHERE hash = ?", v.Body); n != 0 {
+		t.Errorf("ingested_body holds %d rows of the purged body", n)
+	}
+}
+
+func TestPurgeIsOneTransaction(t *testing.T) {
+	for _, table := range []string{"purged", "content", "summary", "outgoing", "ingested", "undelivered", "meta"} {
+		t.Run(table, func(t *testing.T) {
+			s := newStore(t)
+			v := write(t, s, first("memory", "fact", "a fact\n"))
+			ingest(t, s, object(RowSet{Bodies: [][]byte{[]byte("a fact\n")}}))
+			take(t, s)
+			op := "DELETE"
+			if table == "purged" || table == "undelivered" || table == "meta" {
+				op = "INSERT"
+			}
+			if _, err := s.db.Exec("CREATE TRIGGER fail_purge BEFORE " + op + " ON " + table + " BEGIN SELECT RAISE(ABORT, 'test failure'); END"); err != nil {
+				t.Fatal(err)
+			}
+			before := dumpAll(t, s)
+			meta := dump(t, s, "meta")
+			if err := s.Purge(v.Body, 7); err == nil {
+				t.Fatal("purge passed a failed statement")
+			}
+			if !reflect.DeepEqual(dumpAll(t, s), before) || !reflect.DeepEqual(dump(t, s, "meta"), meta) {
+				t.Fatal("a failed purge changed rows")
+			}
+		})
+	}
+}
+
+func TestPurgeOfAPurgedHashChangesNothing(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "fact", "a fact\n"))
+	if err := s.Purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	take(t, s)
+	before := dumpAll(t, s)
+	if err := s.Purge(v.Body, 1); !errors.Is(err, ErrPurged) {
+		t.Errorf("a repeated purge returned %v, want ErrPurged", err)
+	}
+	if !reflect.DeepEqual(dumpAll(t, s), before) || purgeTime(t, s, v.Body) != 7 {
+		t.Fatal("a repeated purge changed rows")
+	}
+}
+
+// purgeMarker repeats at each 512 bytes, so a page border cannot hide all its copies.
+const purgeMarker = "invented-motif!!"
+
+func markedBody() string {
+	return strings.Repeat(purgeMarker+strings.Repeat(".", 512-len(purgeMarker)), 128)
+}
+
+func filesWith(t *testing.T, dir string, marker []byte) []string {
+	t.Helper()
+	var found []string
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			if bytes.Contains(b, marker) {
+				found = append(found, entry.Name())
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+func TestNoFileOfTheStoreHoldsAPurgedBody(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("script", "motif", markedBody()))
+	if got := filesWith(t, s.dir, []byte(purgeMarker)); len(got) == 0 {
+		t.Fatal("the control found no marker before the purge")
+	}
+	if err := s.Purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	if got := filesWith(t, s.dir, []byte(purgeMarker)); len(got) != 0 {
+		t.Fatalf("the marker remains in %v", got)
+	}
+}
+
+func TestAnIngestedPurgeLeavesNoBytes(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("script", "motif", markedBody()))
+	if len(filesWith(t, s.dir, []byte(purgeMarker))) == 0 {
+		t.Fatal("the control found no marker")
+	}
+	ingest(t, s, object(RowSet{Purges: []Purge{{Hash: v.Body, Time: 7}}}))
+	if got := filesWith(t, s.dir, []byte(purgeMarker)); len(got) != 0 {
+		t.Fatalf("the marker remains in %v", got)
+	}
+}
+
+func TestNoFileHoldsADroppedOutgoingObject(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprint(remote), func(t *testing.T) {
+			s := newStore(t)
+			v := write(t, s, first("script", "motif", markedBody()))
+			key, err := sealed.NewDataKey(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.TakeOutgoing(func(plain []byte) ([]byte, string, error) {
+				b, err := sealed.SealRows(key, plain)
+				return b, sealed.Name(b), err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			b := allOutgoing(t, s)[0].Bytes
+			marker := b[len(b)/2 : len(b)/2+32]
+			if len(filesWith(t, s.dir, marker)) == 0 {
+				t.Fatal("the control found no sealed bytes")
+			}
+			if remote {
+				ingest(t, s, object(RowSet{Purges: []Purge{{Hash: v.Body, Time: 7}}}))
+			} else if err := s.Purge(v.Body, 7); err != nil {
+				t.Fatal(err)
+			}
+			if got := filesWith(t, s.dir, marker); len(got) != 0 {
+				t.Fatalf("the sealed bytes remain in %v", got)
+			}
+		})
+	}
+}
+
+// holdRead pins a snapshot in a second connection until the returned function runs.
+func holdRead(t *testing.T, s *Store) func() {
+	t.Helper()
+	db := dbOf(t, s)
+	if _, err := db.Exec("BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM content").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	// One connection keeps the test's shorter busy timeout for the checkpoint.
+	s.db.SetMaxOpenConns(1)
+	if _, err := s.db.Exec("PRAGMA busy_timeout(1)"); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := db.Exec("ROLLBACK"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestACleanupThatIsBusyStaysPending(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(fmt.Sprint(remote), func(t *testing.T) {
+			s := newStore(t)
+			v := write(t, s, first("script", "motif", markedBody()))
+			release := holdRead(t, s)
+			defer release()
+			var err error
+			if remote {
+				_, _, err = s.IngestPass([]IngestObject{object(RowSet{Purges: []Purge{{Hash: v.Body, Time: 7}}})})
+			} else {
+				err = s.Purge(v.Body, 7)
+			}
+			if err == nil {
+				t.Fatal("a busy cleanup reported success")
+			}
+			if count(t, s.db, "meta WHERE key = 'scrub pending'") != 1 {
+				t.Fatal("a busy cleanup lost its pending key")
+			}
+			if _, err := s.Body(v.Body); !errors.Is(err, ErrPurged) {
+				t.Errorf("a busy cleanup undid the purge: %v", err)
+			}
+		})
+	}
+}
+
+func TestAPendingCleanupRunsAtTheNextOpen(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("script", "motif", markedBody()))
+	// Commit only the transaction, as when a process stops before its cleanup.
+	if err := s.purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	if count(t, s.db, "meta WHERE key = 'scrub pending'") != 1 {
+		t.Fatal("the transaction left no pending key")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if count(t, reopened.db, "meta WHERE key = 'scrub pending'") != 0 {
+		t.Fatal("Open left the pending key")
+	}
+	if got := filesWith(t, s.dir, []byte(purgeMarker)); len(got) != 0 {
+		t.Fatalf("Open left the marker in %v", got)
+	}
+}
+
+func TestACleanupKeepsTheKeyOfALaterPurge(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "first", "a fact\n"))
+	later := write(t, s, first("script", "later", markedBody()))
+	if err := s.purge(v.Body, 7); err != nil {
+		t.Fatal(err)
+	}
+	var token string
+	if err := s.db.QueryRow("SELECT value FROM meta WHERE key = 'scrub pending'").Scan(&token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("VACUUM"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := openFile(filepath.Join(s.dir, storeFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := (&Store{db: other}).purge(later.Body, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.finishScrub(token); err != nil {
+		t.Fatal(err)
+	}
+	var nextToken string
+	if err := s.db.QueryRow("SELECT value FROM meta WHERE key = 'scrub pending'").Scan(&nextToken); err != nil {
+		t.Fatal("the earlier cleanup removed the later key:", err)
+	}
+	if nextToken == token {
+		t.Fatal("the later purge reused the earlier key")
+	}
+	if err := s.scrub(); err != nil {
+		t.Fatal(err)
+	}
+	if got := filesWith(t, s.dir, []byte(purgeMarker)); len(got) != 0 {
+		t.Fatalf("the later cleanup left the marker in %v", got)
+	}
+}
+
+func TestVersionsOfBody(t *testing.T) {
+	s := newStore(t)
+	v := write(t, s, first("memory", "fact", "a fact\n"))
+	c := next(v, "a fact\n")
+	c.Reason = "keep the reason"
+	second := write(t, s, c)
+	other := write(t, s, first("note", "copy", "a fact\n"))
+	write(t, s, first("note", "different", "another fact\n"))
+	want := []Version{v, second, other}
+	slices.SortFunc(want, func(a, b Version) int { return strings.Compare(a.ID, b.ID) })
+	for _, purged := range []bool{false, true} {
+		if purged {
+			if err := s.Purge(v.Body, 7); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := s.VersionsOfBody(v.Body)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("VersionsOfBody returned %+v, %v; want %+v", got, err, want)
+		}
+	}
+}
 
 // marks returns the undelivered rows of s, as "table key", sorted.
 func marks(t *testing.T, s *Store) []string {

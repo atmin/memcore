@@ -137,6 +137,9 @@ func (s *Store) IngestPass(objects []IngestObject) (dirty, again []string, err e
 	if err != nil {
 		return nil, nil, fmt.Errorf("ingest %d objects: %w", len(objects), err)
 	}
+	if err := s.scrub(); err != nil {
+		return nil, nil, fmt.Errorf("ingested %d objects, but the file cleanup is pending: %w", len(objects), err)
+	}
 	return dirty, again, nil
 }
 
@@ -219,6 +222,9 @@ func insertPurge(tx *sql.Tx, p Purge) (bool, error) {
 // removePurgedBody removes the body hash, its summaries and its mark. It removes from the ingested objects each
 // object that held the body, so a later pass gets it again, and returns their names.
 func removePurgedBody(tx *sql.Tx, hash string) ([]string, error) {
+	if _, err := tx.Exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", scrubKey, randomID()); err != nil {
+		return nil, fmt.Errorf("record the cleanup of the purged body %s: %w", hash, err)
+	}
 	for _, q := range []string{
 		`DELETE FROM content WHERE hash = ?`,
 		`DELETE FROM summary WHERE hash = ?`,

@@ -134,6 +134,10 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("read the machine id: %w", err)
 	}
+	if err := s.scrub(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("finish the pending cleanup: %w", err)
+	}
 	return s, nil
 }
 
