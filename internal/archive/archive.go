@@ -24,7 +24,9 @@ import (
 const File = "archive.db"
 
 // schema creates the tables of the archive. It is idempotent. line_fts indexes the column text of the table line,
-// and holds no copy of it.
+// and holds no copy of it. object holds the state of the sync of transcripts: each transcript object of the bucket
+// that this machine put or ingested, with its folder in the name, the key of the local transcript that holds its
+// lines, the count of its lines, and whether this machine put it.
 const schema = `
 CREATE TABLE IF NOT EXISTS transcript (
   id INTEGER PRIMARY KEY,
@@ -54,6 +56,14 @@ CREATE TABLE IF NOT EXISTS source_file (
 );
 CREATE INDEX IF NOT EXISTS line_transcript ON line (transcript, n);
 CREATE INDEX IF NOT EXISTS transcript_session ON transcript (session);
+CREATE TABLE IF NOT EXISTS object (
+  name TEXT PRIMARY KEY NOT NULL,
+  key TEXT NOT NULL,
+  lines INTEGER NOT NULL,
+  own INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS object_key ON object (key);
+CREATE INDEX IF NOT EXISTS source_file_key ON source_file (key);
 `
 
 // Header is the first line of a trimmed transcript.
@@ -112,8 +122,8 @@ func Open(dir string) (*Archive, error) {
 	}
 	path := filepath.Join(dir, File)
 	// The connection text of the store: a file URI with an escaped path, a write lock at the start of each
-	// transaction, and a busy file that waits instead of failing.
-	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=mmap_size(1073741824)&_txlock=immediate"
+	// transaction, a busy file that waits instead of failing, and a delete that overwrites the deleted bytes.
+	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=mmap_size(1073741824)&_pragma=secure_delete(1)&_txlock=immediate"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
@@ -122,7 +132,28 @@ func Open(dir string) (*Archive, error) {
 		db.Close()
 		return nil, fmt.Errorf("create the schema of the archive: %w", err)
 	}
+	if err := secureDelete(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Archive{db: db}, nil
+}
+
+// secureDelete sets the FTS5 option secure-delete of line_fts when it is not set, so a delete from the index also
+// removes the words from its pages.
+func secureDelete(db *sql.DB) error {
+	var v int
+	err := db.QueryRow(`SELECT v FROM line_fts_config WHERE k = 'secure-delete'`).Scan(&v)
+	if err == nil && v == 1 {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read the option secure-delete of the index: %w", err)
+	}
+	if _, err := db.Exec(`INSERT INTO line_fts (line_fts, rank) VALUES ('secure-delete', 1)`); err != nil {
+		return fmt.Errorf("set the option secure-delete of the index: %w", err)
+	}
+	return nil
 }
 
 // Close closes the file of the archive.
