@@ -64,6 +64,7 @@ func bucketRows(t *testing.T, b bucket.Bucket, prefix string) (sqlstore.RowSet, 
 		out.Purges = append(out.Purges, rs.Purges...)
 		out.Sessions = append(out.Sessions, rs.Sessions...)
 		out.Versions = append(out.Versions, rs.Versions...)
+		out.Accepts = append(out.Accepts, rs.Accepts...)
 	}
 	return out, len(keys)
 }

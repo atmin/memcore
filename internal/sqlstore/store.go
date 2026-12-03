@@ -24,7 +24,8 @@ const storeFile = "memory.db"
 
 // schema creates the tables of the store. It is idempotent. The tables parent and head derive from the table
 // version: parent holds one row for each parent of each version, and head holds each version that no stored
-// version names as a parent.
+// version names as a parent. The table accept holds one row for each accepted version, and the table accepted
+// derives from it: it holds the accepted version of each document, as head holds the heads.
 const schema = `
 CREATE TABLE IF NOT EXISTS version (
   id TEXT PRIMARY KEY NOT NULL,
@@ -44,10 +45,14 @@ CREATE TABLE IF NOT EXISTS purged (hash TEXT PRIMARY KEY NOT NULL, time INTEGER 
 CREATE TABLE IF NOT EXISTS provenance (doc TEXT NOT NULL, session TEXT NOT NULL, PRIMARY KEY (doc, session));
 CREATE TABLE IF NOT EXISTS parent (child TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY (child, parent));
 CREATE TABLE IF NOT EXISTS head (version TEXT PRIMARY KEY NOT NULL, doc TEXT NOT NULL, level TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, forgotten INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS accept (version TEXT PRIMARY KEY NOT NULL, machine TEXT NOT NULL, time INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS accepted (version TEXT PRIMARY KEY NOT NULL, doc TEXT NOT NULL, level TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, forgotten INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS version_doc ON version (doc);
 CREATE INDEX IF NOT EXISTS parent_parent ON parent (parent);
 CREATE INDEX IF NOT EXISTS head_doc ON head (doc);
 CREATE INDEX IF NOT EXISTS head_path ON head (level, kind, name);
+CREATE INDEX IF NOT EXISTS accepted_doc ON accepted (doc);
+CREATE INDEX IF NOT EXISTS accepted_path ON accepted (level, kind, name);
 `
 
 // metaSchema creates the table that holds the machine id.
@@ -426,6 +431,10 @@ func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 	if err := insertVersion(tx, v); err != nil {
 		return Version{}, err
 	}
+	// A fetch may have brought the accept of the version, or of a child, before the version.
+	if err := refreshAccepted(tx, map[string]bool{v.Doc: true}); err != nil {
+		return Version{}, err
+	}
 	if added {
 		// A fetch may have stored versions of the body under other kinds before the body.
 		if err := addSummaries(tx, v.Body); err != nil {
@@ -438,9 +447,10 @@ func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 	return v, addSessions(tx, v.Doc, c.Sessions, true)
 }
 
-// Rebuild makes the derived tables parent and head again from the table version, in one transaction. It
-// makes the table summary again for each pair of a body and a kind that a version holds, because the
-// description of a body depends on its kind. It makes no summary for a purged body.
+// Rebuild makes the derived tables parent and head again from the table version, and the table accepted from the
+// tables accept and parent, in one transaction. It makes the table summary again for each pair of a body and a
+// kind that a version holds, because the description of a body depends on its kind. It makes no summary for a
+// purged body.
 func (s *Store) Rebuild() error {
 	if err := s.rebuild(); err != nil {
 		return fmt.Errorf("rebuild the derived tables: %w", err)
@@ -455,7 +465,7 @@ func (s *Store) rebuild() error {
 		return fmt.Errorf("begin: %w", err)
 	}
 	defer tx.Rollback()
-	for _, table := range []string{"parent", "head", "summary"} {
+	for _, table := range []string{"parent", "head", "accepted", "summary"} {
 		if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
 			return fmt.Errorf("empty the table %s: %w", table, err)
 		}
@@ -474,6 +484,9 @@ func (s *Store) rebuild() error {
 	if _, err := tx.Exec(`INSERT INTO head (version, doc, level, kind, name, forgotten)
 		SELECT id, doc, level, kind, name, forgotten FROM version WHERE id NOT IN (SELECT parent FROM parent)`); err != nil {
 		return fmt.Errorf("insert the heads: %w", err)
+	}
+	if err := fillAccepted(tx, `1`); err != nil {
+		return err
 	}
 	type pair struct{ hash, kind string }
 	var pairs []pair

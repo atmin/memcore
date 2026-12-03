@@ -14,7 +14,7 @@ import (
 const rowsHeader = "memcore object 1\n"
 
 // rowTables are the tables of a row object, in the order of their records.
-var rowTables = []string{"content", "purged", "provenance", "version"}
+var rowTables = []string{"content", "purged", "provenance", "version", "accept"}
 
 // The indexes of rowTables.
 const (
@@ -22,6 +22,7 @@ const (
 	tablePurged
 	tableProvenance
 	tableVersion
+	tableAccept
 )
 
 // ErrRowFormat means that bytes are not the plain bytes of a row object that EncodeRows writes.
@@ -44,10 +45,11 @@ type RowSet struct {
 	Purges   []Purge
 	Sessions []Provenance
 	Versions []Version // the receiver computes each id
+	Accepts  []Acceptance
 }
 
 // record is the encoded record of one row, with its table, the key of its row, and the row: a []byte of a body,
-// a Purge, a Provenance or a Version.
+// a Purge, a Provenance, a Version or an Acceptance.
 type record struct {
 	table int
 	key   string
@@ -57,7 +59,8 @@ type record struct {
 
 // EncodeRows returns the plain bytes of a row object that holds rs. The records are sorted by table, and inside
 // a table by key. A row that rs holds twice is written once: of two versions with one id, the row that the merge
-// rule keeps, and of two purges of one hash, the smaller time.
+// rule keeps, of two purges of one hash, the smaller time, and of two accepts of one version, the smaller tuple of
+// time and machine.
 func EncodeRows(rs RowSet) []byte {
 	recs := records(rs)
 	n := len(rowsHeader)
@@ -106,6 +109,13 @@ func records(rs RowSet) []record {
 	versions = slices.CompactFunc(versions, func(a, b Version) bool { return a.ID == b.ID })
 	for _, v := range versions {
 		out = append(out, record{tableVersion, v.ID, appendRecord(nil, "version", versionFields(v)), v})
+	}
+
+	accepts := slices.Clone(rs.Accepts)
+	slices.SortFunc(accepts, func(a, b Acceptance) int { return cmp.Or(strings.Compare(a.Version, b.Version), compareAccepts(a, b)) })
+	accepts = slices.CompactFunc(accepts, func(a, b Acceptance) bool { return a.Version == b.Version })
+	for _, a := range accepts {
+		out = append(out, record{tableAccept, a.Version, appendRecord(nil, "accept", acceptFields(a)), a})
 	}
 	return out
 }
@@ -157,6 +167,7 @@ var fieldNames = [][]string{
 	tablePurged:     names(purgeFields(Purge{})),
 	tableProvenance: names(sessionFields("", "")),
 	tableVersion:    names(versionFields(Version{})),
+	tableAccept:     names(acceptFields(Acceptance{})),
 }
 
 // names returns the names of fields.
@@ -240,6 +251,13 @@ func decodeRows(b []byte) (RowSet, error) {
 			}
 			key = v.ID
 			rs.Versions = append(rs.Versions, v)
+		case tableAccept:
+			a, err := acceptRow(values)
+			if err != nil {
+				return RowSet{}, err
+			}
+			key = a.Version
+			rs.Accepts = append(rs.Accepts, a)
 		}
 		if table < prevTable {
 			return RowSet{}, rowError("a record of %s comes after a record of %s", rowTables[table], rowTables[prevTable])

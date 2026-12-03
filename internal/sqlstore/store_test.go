@@ -102,6 +102,8 @@ func TestOpenCreatesTheSchema(t *testing.T) {
 		"meta":       {"key", "value"},
 		"parent":     {"child", "parent"},
 		"head":       {"version", "doc", "level", "kind", "name", "forgotten"},
+		"accept":     {"version", "machine", "time"},
+		"accepted":   {"version", "doc", "level", "kind", "name", "forgotten"},
 		// The local tables of the sync.
 		"undelivered":   {"tbl", "key"},
 		"outgoing":      {"name", "bytes"},

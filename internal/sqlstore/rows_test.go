@@ -50,7 +50,7 @@ func decode(t *testing.T, b []byte) RowSet {
 // sameRows reports whether a and b hold the same rows, in any order.
 func sameRows(a, b RowSet) bool {
 	return bytes.Equal(EncodeRows(a), EncodeRows(b)) && len(a.Bodies) == len(b.Bodies) && len(a.Purges) == len(b.Purges) &&
-		len(a.Sessions) == len(b.Sessions) && len(a.Versions) == len(b.Versions)
+		len(a.Sessions) == len(b.Sessions) && len(a.Versions) == len(b.Versions) && len(a.Accepts) == len(b.Accepts)
 }
 
 func TestRowsRoundTrip(t *testing.T) {
@@ -64,6 +64,7 @@ func TestRowsRoundTrip(t *testing.T) {
 		{"a body with line feeds and zero bytes", RowSet{Bodies: [][]byte{[]byte("\n\x00\nversion 12\n")}}},
 		{"one purge", RowSet{Purges: []Purge{{Hash: secretHash, Time: 0}}}},
 		{"one session", RowSet{Sessions: []Provenance{{Doc: refDoc, Session: "a session with spaces\nand a line feed"}}}},
+		{"one accept", RowSet{Accepts: []Acceptance{{Version: refOther, Machine: rowsMachine, Time: 3}}}},
 		{"rows of each table", sampleRows()},
 	}
 	for _, tt := range tests {
@@ -283,6 +284,10 @@ func TestDecodeRowsRefuses(t *testing.T) {
 		{"a version record over the limit", head + textRecord("version", versionText("reason", strings.Repeat("r", maxRecord))...)},
 		{"a session record over the limit", head + textRecord("provenance", "doc", refDoc, "session", strings.Repeat("s", maxRecord))},
 		{"a body over the limit", head + textRecord("content", "bytes", strings.Repeat("b", maxBody+1))},
+		{"an accept of a version id that is no hex", head + textRecord("accept", "version", refDoc, "machine", rowsMachine, "time", "1")},
+		{"an accept of a machine id that is no hex", head + textRecord("accept", "version", refOther, "machine", "elsewhere", "time", "1")},
+		{"an accept time that is no number", head + textRecord("accept", "version", refOther, "machine", rowsMachine, "time", "x")},
+		{"an accept before a version", head + textRecord("accept", "version", refOther, "machine", rowsMachine, "time", "1") + good},
 	}
 	for _, tt := range tests {
 		rs, err := DecodeRows([]byte(tt.text))

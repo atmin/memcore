@@ -126,8 +126,8 @@ type IngestObject struct {
 // IngestPass inserts the rows of objects, the rows of other machines, in one transaction. First it inserts every
 // purge, keeps the smaller time of a purge, and removes each body that a new purge names. A new purge also marks
 // the rows of every outgoing object as undelivered again, and empties the outgoing tables. Then it inserts the
-// other rows, and refuses each body whose hash is purged. A version that the store holds keeps the row of the
-// merge rule. It records each object as ingested, with the count of its plain bytes and the hashes of its bodies,
+// other rows, and refuses each body whose hash is purged. A version and an accept that the store holds keep the row
+// of the merge rule. It makes the accepted versions of each document of a new version or a new accept again. It records each object as ingested, with the count of its plain bytes and the hashes of its bodies,
 // unless the object held a purged body. It marks no row as undelivered.
 //
 // It returns dirty, the names of the objects of the pass that held a purged body, and again, the names of the
@@ -174,8 +174,9 @@ func (s *Store) ingestPass(objects []IngestObject) (dirty, again []string, err e
 		again = append(again, names...)
 	}
 	touched := map[string]bool{} // the bodies whose summaries a new body or a new version may complete
+	docs := map[string]bool{}    // the documents whose accepted versions a new version or a new accept may change
 	for _, o := range objects {
-		clean, err := ingestRows(tx, o.Rows, touched)
+		clean, err := ingestRows(tx, o.Rows, touched, docs)
 		if err != nil {
 			return nil, nil, fmt.Errorf("the object %s: %w", o.Name, err)
 		}
@@ -191,6 +192,9 @@ func (s *Store) ingestPass(objects []IngestObject) (dirty, again []string, err e
 		if err := addSummaries(tx, hash); err != nil {
 			return nil, nil, err
 		}
+	}
+	if err := refreshAccepted(tx, docs); err != nil {
+		return nil, nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, fmt.Errorf("commit: %w", err)
@@ -248,9 +252,12 @@ func removePurgedBody(tx *sql.Tx, hash string) ([]string, error) {
 	return names, nil
 }
 
-// ingestRows inserts the bodies, the sessions and the versions of rows. It adds to touched the hash of each new
-// body and of the body of each new version. It reports whether the rows held no purged body.
-func ingestRows(tx *sql.Tx, rows RowSet, touched map[string]bool) (bool, error) {
+// ingestRows inserts the bodies, the sessions, the versions and the accepts of rows. It adds to touched the hash of
+// each new body and of the body of each new version, and to docs the document of each new version and of each new
+// accept whose version the store holds. An accept may arrive before its version, or before an ancestor of its
+// version, so a new version changes the accepted versions of its document too. It reports whether the rows held no
+// purged body.
+func ingestRows(tx *sql.Tx, rows RowSet, touched, docs map[string]bool) (bool, error) {
 	clean := true
 	for _, b := range rows.Bodies {
 		hash := BodyHash(b)
@@ -287,6 +294,26 @@ func ingestRows(tx *sql.Tx, rows RowSet, touched map[string]bool) (bool, error) 
 		}
 		if added && !v.Forgotten {
 			touched[v.Body] = true
+		}
+		if added {
+			docs[v.Doc] = true
+		}
+	}
+	for _, a := range rows.Accepts {
+		added, err := mergeAccept(tx, a)
+		if err != nil {
+			return false, err
+		}
+		if !added {
+			continue
+		}
+		var doc string
+		found, err := queryOne(tx, &doc, `SELECT doc FROM version WHERE id = ?`, a.Version)
+		if err != nil {
+			return false, fmt.Errorf("find the document of the accepted version %s: %w", a.Version, err)
+		}
+		if found {
+			docs[doc] = true
 		}
 	}
 	return clean, nil
@@ -520,7 +547,7 @@ func (s *Store) takeOutgoing(seal func(plain []byte) ([]byte, string, error)) (i
 // length, so its order is the order of the document and the session.
 func undeliveredMarks(q querier) ([]mark, error) {
 	rows, err := q.Query(`SELECT tbl, key FROM undelivered ORDER BY CASE tbl
-		WHEN 'content' THEN 0 WHEN 'purged' THEN 1 WHEN 'provenance' THEN 2 WHEN 'version' THEN 3 ELSE 4 END, key`)
+		WHEN 'content' THEN 0 WHEN 'purged' THEN 1 WHEN 'provenance' THEN 2 WHEN 'version' THEN 3 WHEN 'accept' THEN 4 ELSE 5 END, key`)
 	if err != nil {
 		return nil, fmt.Errorf("read the marks: %w", err)
 	}
@@ -631,6 +658,16 @@ func markedRecord(tx *sql.Tx, m mark, full bool, room int) ([]byte, bool, error)
 			return nil, false, wrapIf(err, "read the version %s", m.key)
 		}
 		return fits(appendRecord(nil, "version", versionFields(v)))
+	case "accept":
+		a := Acceptance{Version: m.key}
+		err := tx.QueryRow(`SELECT machine, time FROM accept WHERE version = ?`, m.key).Scan(&a.Machine, &a.Time)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("read the accept of %s: %w", m.key, err)
+		}
+		return fits(appendRecord(nil, "accept", acceptFields(a)))
 	}
 	return nil, false, nil
 }
@@ -683,6 +720,7 @@ func (s *Store) MarkAll() error {
 		`INSERT OR IGNORE INTO undelivered (tbl, key) SELECT 'purged', hash FROM purged`,
 		`INSERT OR IGNORE INTO undelivered (tbl, key) SELECT 'provenance', doc || ' ' || session FROM provenance`,
 		`INSERT OR IGNORE INTO undelivered (tbl, key) SELECT 'version', id FROM version`,
+		`INSERT OR IGNORE INTO undelivered (tbl, key) SELECT 'accept', version FROM accept`,
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			return fmt.Errorf("mark every row: %w", err)
@@ -786,6 +824,8 @@ func CutRows(rs RowSet) []RowSet {
 				part.Sessions = append(part.Sessions, row)
 			case Version:
 				part.Versions = append(part.Versions, row)
+			case Acceptance:
+				part.Accepts = append(part.Accepts, row)
 			}
 		}
 		out = append(out, part)

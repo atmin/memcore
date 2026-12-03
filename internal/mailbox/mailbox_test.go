@@ -762,3 +762,49 @@ func TestADeliveryKeepsAQueuedObjectOfAKnownKey(t *testing.T) {
 		}
 	}
 }
+
+// wantShown checks that a fresh store that fetches b shows v at its path, and returns the store.
+func wantShown(t *testing.T, b bucket.Bucket, v sqlstore.Version) *sqlstore.Store {
+	t.Helper()
+	fresh := newStore(t)
+	fetch(t, fresh, b)
+	got, err := fresh.Shown(v.Level, v.Kind, v.Name)
+	if err != nil || got.ID != v.ID {
+		t.Errorf("a fresh store shows %s, %v at the %s %s; want the accepted %s", got.ID, err, v.Kind, v.Name, v.ID)
+	}
+	return fresh
+}
+
+func TestAnAcceptSurvivesACompaction(t *testing.T) {
+	s, b := newStore(t), newBucket(t, testRoot, key1)
+	putLive(t, b, 0, maxLive)
+	v := write(t, s, first("script", "check", "#!/bin/sh\n# Run when you check.\n"))
+	if err := s.Accept([]string{v.ID}); err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, s, b)
+	fetch(t, s, b)
+	if r := compact(t, s, b); r.Deleted != maxLive+1 {
+		t.Fatalf("Compact reports %+v, want %d deletes", r, maxLive+1)
+	}
+	if rs, _ := bucketRows(t, b, ""); len(rs.Accepts) != 1 || rs.Accepts[0].Version != v.ID {
+		t.Errorf("after the compaction, the bucket holds the accepts %+v, want the accept of %s", rs.Accepts, v.ID)
+	}
+	wantShown(t, b, v)
+}
+
+func TestAnAcceptSurvivesTheRewriteOfAPurge(t *testing.T) {
+	s, b := newStore(t), newBucket(t, testRoot, key1)
+	rows := leakRows()
+	greet := rows.Versions[1]
+	rows.Accepts = []sqlstore.Acceptance{{Version: greet.ID, Machine: testMachine, Time: 2}}
+	leak := putRows(t, b, rows)
+	putRows(t, b, purgeRows(secretHash))
+	if r := fetch(t, s, b); r.Bundles != 1 || r.Deleted != 1 {
+		t.Fatalf("Fetch reports %+v, want the rewrite of the object %s", r, leak)
+	}
+	if rs, _ := bucketRows(t, b, ""); !reflect.DeepEqual(rs.Accepts, rows.Accepts) {
+		t.Errorf("after the rewrite, the bucket holds the accepts %+v, want %+v", rs.Accepts, rows.Accepts)
+	}
+	wantShown(t, b, greet)
+}

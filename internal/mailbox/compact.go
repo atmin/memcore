@@ -179,6 +179,7 @@ func (c *compaction) add(rows sqlstore.RowSet) error {
 	c.pending.Purges = append(c.pending.Purges, rows.Purges...)
 	c.pending.Sessions = append(c.pending.Sessions, rows.Sessions...)
 	c.pending.Versions = append(c.pending.Versions, rows.Versions...)
+	c.pending.Accepts = append(c.pending.Accepts, rows.Accepts...)
 	parts := sqlstore.CutRows(c.pending)
 	if len(parts) < 2 {
 		c.pending = sqlstore.RowSet{}
@@ -223,6 +224,7 @@ func joinRows(sets []sqlstore.RowSet) sqlstore.RowSet {
 		out.Purges = append(out.Purges, rs.Purges...)
 		out.Sessions = append(out.Sessions, rs.Sessions...)
 		out.Versions = append(out.Versions, rs.Versions...)
+		out.Accepts = append(out.Accepts, rs.Accepts...)
 	}
 	return out
 }
