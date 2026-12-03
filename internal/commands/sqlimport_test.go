@@ -153,7 +153,7 @@ func headT(t *testing.T, s *sqlstore.Store, level, kind, name string) sqlstore.V
 }
 
 // storeCommandNames are the commands of the SQLite store, in the order that orient and help list them.
-var storeCommandNames = []string{"orient", "show", "history", "remember", "revise", "forget", "purge", "move", "draft", "verify", "import", "export", "init", "join"}
+var storeCommandNames = []string{"orient", "show", "history", "remember", "revise", "forget", "purge", "move", "draft", "verify", "review", "accept", "import", "export", "init", "join"}
 
 func TestSwitchOffHidesTheCommands(t *testing.T) {
 	_, repo, _ := newMemory(t)

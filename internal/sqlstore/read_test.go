@@ -272,3 +272,30 @@ func TestRenderedBodyStoresTheSameBody(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionsByPrefix(t *testing.T) {
+	s := newStore(t)
+	v1 := write(t, s, first("script", "check", "1\n"))
+	v2 := write(t, s, Change{Parents: []string{v1.ID}, Kind: "script", Name: "check", Body: []byte("2\n")})
+	for _, v := range []Version{v1, v2} {
+		for _, n := range []int{6, 12, 64} {
+			got, err := s.VersionsByPrefix(v.ID[:n])
+			if err != nil || len(got) != 1 || got[0].ID != v.ID {
+				t.Errorf("VersionsByPrefix of %d characters of %s returned %v, %v", n, v.ID, got, err)
+			}
+		}
+	}
+	if got, err := s.VersionsByPrefix(""); err != nil || len(got) != 2 {
+		t.Errorf("VersionsByPrefix of no characters returned %v, %v; want both versions", got, err)
+	}
+	other := "0"
+	if v1.ID[0] == '0' || v2.ID[0] == '0' {
+		other = "f"
+		if v1.ID[0] == 'f' || v2.ID[0] == 'f' {
+			other = "8"
+		}
+	}
+	if got, err := s.VersionsByPrefix(other + "00000"); err != nil || len(got) != 0 {
+		t.Errorf("VersionsByPrefix of an unknown prefix returned %v, %v; want none", got, err)
+	}
+}

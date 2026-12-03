@@ -2,9 +2,14 @@ package commands
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/atmin/memcore/internal/guards"
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
@@ -299,4 +304,409 @@ func TestShowOfAWaitingHeadWithAnUnavailableBody(t *testing.T) {
 			t.Errorf("show prints\n%s\nwant\n%s", got, want)
 		}
 	})
+}
+
+// reviewT runs review, and fails the test on an error.
+func reviewT(t *testing.T) string {
+	t.Helper()
+	out, err := run(t, t.TempDir(), "", "review")
+	if err != nil {
+		t.Fatalf("review: %v\n%s", err, out)
+	}
+	return out
+}
+
+// acceptT runs accept with refs, and fails the test on an error.
+func acceptT(t *testing.T, refs ...string) string {
+	t.Helper()
+	out, err := run(t, t.TempDir(), "", append([]string{"accept"}, refs...)...)
+	if err != nil {
+		t.Fatalf("accept %v: %v\n%s", refs, err, out)
+	}
+	return out
+}
+
+// waitLine is the first line that review prints for the head v at the path p, without its time and machine.
+func waitLine(p string, v sqlstore.Version) string {
+	return p + " has a version that is not accepted: " + v.ID[:12] + " "
+}
+
+// wantIn checks that out holds each of parts.
+func wantIn(t *testing.T, what, out string, parts ...string) {
+	t.Helper()
+	for _, p := range parts {
+		if !strings.Contains(out, p) {
+			t.Errorf("%s does not print %q:\n%s", what, p, out)
+		}
+	}
+}
+
+// unaccepted returns the ids of the unaccepted heads of s.
+func unaccepted(t *testing.T, s *sqlstore.Store) []string {
+	t.Helper()
+	us, err := s.Unaccepted()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, u := range us {
+		ids = append(ids, u.ID)
+	}
+	return ids
+}
+
+// nothingWaits is the print of review when nothing waits for the person.
+const nothingWaits = "Nothing waits for a review.\n"
+
+func TestReviewListsAnUnacceptedHead(t *testing.T) {
+	_, s := reviewStore(t)
+	v := writeCheck(t, s)
+	wantIn(t, "review", reviewT(t), waitLine("bin/check", v))
+	acceptSQL(t, s, v)
+	if out := reviewT(t); out != nothingWaits {
+		t.Errorf("review after the accept prints\n%s\nwant\n%s", out, nothingWaits)
+	}
+}
+
+func TestReviewPrintsTheChangedLines(t *testing.T) {
+	_, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	acceptSQL(t, s, v1)
+	v2 := nextCheck(t, s, v1)
+
+	out := reviewT(t)
+
+	wantIn(t, "review", out, waitLine("bin/check", v2), "--- bin/check@"+v1.ID[:12]+"\n", "+++ bin/check@"+v2.ID[:12]+"\n",
+		"-# Run when you check.\n", "+# Run when you check twice.\n", "-echo one\n", "+echo two\n")
+	if strings.Contains(out, "+#!/bin/sh") || strings.Contains(out, "executable") {
+		t.Errorf("review prints an unchanged line or flag:\n%s", out)
+	}
+}
+
+func TestReviewPrintsANewDocumentWhole(t *testing.T) {
+	_, s := reviewStore(t)
+	v := writeCheck(t, s)
+
+	wantIn(t, "review", reviewT(t), waitLine("bin/check", v), "Its document has no accepted version.\n", "It sets the executable flag.\n",
+		"--- /dev/null\n", "+++ bin/check@"+v.ID[:12]+"\n", "+#!/bin/sh\n", "+# Run when you check.\n", "+echo one\n")
+}
+
+func TestReviewListsEachConflict(t *testing.T) {
+	_, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	a := writeSQL(t, s, sqlstore.Change{Parents: []string{v1.ID}, Kind: "script", Name: "check", Exec: true, Body: []byte("#!/bin/sh\n# Run when you check.\necho a\n")})
+	b := writeSQL(t, s, sqlstore.Change{Parents: []string{v1.ID}, Kind: "script", Name: "check", Exec: true, Body: []byte("#!/bin/sh\n# Run when you check.\necho b\n")})
+	acceptSQL(t, s, a, b)
+	for _, body := range []string{"echo one\n", "echo two\n"} {
+		r := writeSQL(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "run", Exec: true, Body: []byte("#!/bin/sh\n# Run when you run.\n" + body)})
+		acceptSQL(t, s, r)
+	}
+	for _, body := range []string{"One fact.", "Another fact."} {
+		writeSQL(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "fact", Body: []byte(memoryText("fact", "Read when you need the fact.", body))})
+	}
+
+	out := reviewT(t)
+
+	wantIn(t, "review", out, "The store has 5 conflicts:\n",
+		"- a conflict of heads: the document "+v1.Doc,
+		"- a conflict of paths: 2 documents hold the memory fact in ~,",
+		"- a conflict of paths: 2 documents hold the script run in ~,",
+		"- a conflict of accepted versions: the document "+v1.Doc+" has 2 accepted versions",
+		"- a conflict of accepted versions: 2 documents hold the script run in ~,")
+	if strings.Contains(out, "is not accepted") {
+		t.Errorf("review lists a head, though every head of a kind that waits is accepted:\n%s", out)
+	}
+}
+
+func TestReviewListsAHeadWithAPurgedBody(t *testing.T) {
+	_, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	acceptSQL(t, s, v1)
+	v2 := nextCheck(t, s, v1)
+	if err := s.Purge(v2.Body, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	wantIn(t, "review", reviewT(t), waitLine("bin/check", v2), "Its body is purged.\n")
+}
+
+func TestReviewListsAHeadWhoseBodyHasNotArrived(t *testing.T) {
+	source, err := sqlstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	v1 := writeCheck(t, source)
+	v2 := nextCheck(t, source, v1)
+	_, s := reviewStore(t)
+	rows := sqlstore.RowSet{Versions: []sqlstore.Version{v1, v2}, Bodies: [][]byte{[]byte(checkOne)}}
+	if _, _, err := s.IngestPass([]sqlstore.IngestObject{{Name: "live/rows", Rows: rows}}); err != nil {
+		t.Fatal(err)
+	}
+	acceptSQL(t, s, v1)
+
+	wantIn(t, "review", reviewT(t), waitLine("bin/check", v2), "Its body has not arrived.\n")
+}
+
+func TestReviewGoesOnAfterAPurgedAcceptedBody(t *testing.T) {
+	_, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	acceptSQL(t, s, v1)
+	v2 := nextCheck(t, s, v1)
+	if err := s.Purge(v1.Body, 1); err != nil {
+		t.Fatal(err)
+	}
+	other := writeSQL(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "other", Exec: true, Body: []byte("#!/bin/sh\n# Run when you need another.\n")})
+
+	wantIn(t, "review", reviewT(t), waitLine("bin/check", v2), "Its accepted version "+v1.ID+" has a body that is purged, so it prints whole.\n",
+		"--- /dev/null\n", "+echo two\n", waitLine("bin/other", other))
+}
+
+func TestReviewPrintsAChangeOfTheExecutableFlag(t *testing.T) {
+	_, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	acceptSQL(t, s, v1)
+	v2 := writeSQL(t, s, nextSQL(v1, checkOne))
+
+	out := reviewT(t)
+
+	wantIn(t, "review", out, waitLine("bin/check", v2), "It clears the executable flag.\n")
+	if strings.Contains(out, "---") {
+		t.Errorf("review prints changed lines for an unchanged text:\n%s", out)
+	}
+}
+
+func TestReviewPrintsAWaitingForget(t *testing.T) {
+	_, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	acceptSQL(t, s, v1)
+	gone := writeSQL(t, s, forgetSQL(v1))
+
+	wantIn(t, "review", reviewT(t), waitLine("bin/check", gone), "It forgets the document.\n",
+		"--- bin/check@"+v1.ID[:12]+"\n", "+++ /dev/null\n", "-#!/bin/sh\n", "-echo one\n")
+}
+
+func TestReviewPrintsAHeadOfAnAcceptedConflictWhole(t *testing.T) {
+	_, s := reviewStore(t)
+	a, b := acceptedConflict(t, s)
+	afterA := writeSQL(t, s, sqlstore.Change{Parents: []string{a.ID}, Kind: "script", Name: "check", Exec: true, Body: []byte(checkTwo)})
+	var runs []sqlstore.Version
+	for _, body := range []string{"echo one\n", "echo two\n"} {
+		r := writeSQL(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "run", Exec: true, Body: []byte("#!/bin/sh\n# Run when you run.\n" + body)})
+		acceptSQL(t, s, r)
+		runs = append(runs, r)
+	}
+	afterRun := writeSQL(t, s, sqlstore.Change{Parents: []string{runs[0].ID}, Kind: "script", Name: "run", Exec: true, Body: []byte("#!/bin/sh\n# Run when you run.\necho three\n")})
+
+	out := reviewT(t)
+
+	for _, tt := range []struct {
+		head     sqlstore.Version
+		p        string
+		accepted []sqlstore.Version
+	}{{afterA, "bin/check", []sqlstore.Version{a, b}}, {afterRun, "bin/run", runs}} {
+		block := out[strings.Index(out, waitLine(tt.p, tt.head)):]
+		block = block[:strings.Index(block, "\n\n")+1]
+		wantIn(t, "the block of "+tt.p, block, "--- /dev/null\n", "+#!/bin/sh\n")
+		for _, v := range tt.accepted {
+			wantIn(t, "the line of the conflict of "+tt.p, block, v.ID)
+		}
+		if strings.Contains(block, "--- "+tt.p+"@") {
+			t.Errorf("review prints %s against an accepted version in conflict:\n%s", tt.p, block)
+		}
+	}
+}
+
+func TestReviewPrintsTheUndeliveredLine(t *testing.T) {
+	newHome(t)
+	sqlEnv(t)
+	dir := connectedStore(t)
+	old := time.Now().Add(-2 * time.Hour)
+	ageVersions(t, dir, old)
+
+	want := fmt.Sprintf("1 version is undelivered since %s: see sync.log in %s.\n", old.Local().Format(undeliveredTime), dir)
+	if out := reviewT(t); out != want {
+		t.Errorf("review prints\n%s\nwant\n%s", out, want)
+	}
+}
+
+func TestReviewWithNothingToReview(t *testing.T) {
+	_, s := reviewStore(t)
+	if out := reviewT(t); out != nothingWaits {
+		t.Errorf("review of an empty store prints\n%s\nwant\n%s", out, nothingWaits)
+	}
+	writeSQL(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "fact", Body: []byte(memoryText("fact", "Read when you need the fact.", "A fact."))})
+	if out := reviewT(t); out != nothingWaits {
+		t.Errorf("review of a store with a memory prints\n%s\nwant\n%s", out, nothingWaits)
+	}
+}
+
+func TestAcceptShowsTheVersion(t *testing.T) {
+	home, s := reviewStore(t)
+	v := writeCheck(t, s)
+
+	out := acceptT(t, v.ID[:12])
+
+	if want := "Accepted bin/check@" + v.ID[:12] + ".\n"; out != want {
+		t.Errorf("accept prints\n%s\nwant\n%s", out, want)
+	}
+	if got := showT(t, "bin/check"); got != checkOne {
+		t.Errorf("show after the accept prints\n%s\nwant\n%s", got, checkOne)
+	}
+	wantIn(t, "orient", indexPart(t, mustOrient(t, home)), "- bin/check: Run when you check.")
+}
+
+func TestAcceptTakesSeveralVersions(t *testing.T) {
+	_, s := reviewStore(t)
+	v := writeCheck(t, s)
+	skill := writeSQL(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "skill", Name: "check/SKILL.md", Body: []byte("---\nname: check\ndescription: Read when you check.\n---\n")})
+
+	acceptT(t, v.ID, skill.ID[:8])
+
+	if ids := unaccepted(t, s); len(ids) != 0 {
+		t.Errorf("the heads %v wait after the accept of both", ids)
+	}
+}
+
+func TestAcceptOfAMixedBatchAcceptsNothing(t *testing.T) {
+	_, s := reviewStore(t)
+	v := writeCheck(t, s)
+	fact := writeSQL(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "fact", Body: []byte(memoryText("fact", "Read when you need the fact.", "A fact."))})
+
+	out, err := run(t, t.TempDir(), "", "accept", v.ID, fact.ID)
+
+	if err == nil || !strings.Contains(err.Error(), "needs no accept") {
+		t.Errorf("accept of a script and a memory returned %v, want a refusal of the memory\n%s", err, out)
+	}
+	if ids := unaccepted(t, s); len(ids) != 1 || ids[0] != v.ID {
+		t.Errorf("the waiting heads are %v, want the script %s", ids, v.ID)
+	}
+}
+
+func TestAcceptRefusesAnAgent(t *testing.T) {
+	dir := sqlEnv(t)
+	t.Setenv("CLAUDECODE", "1")
+
+	out, err := run(t, t.TempDir(), "", "accept", "123456")
+
+	if !errors.Is(err, guards.ErrNoPerson) {
+		t.Errorf("an agent's accept returned %v, want ErrNoPerson\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "memory.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an agent's accept opened the store, or its check failed: %v", err)
+	}
+}
+
+func TestAcceptRefusesAnUnknownVersion(t *testing.T) {
+	_, s := reviewStore(t)
+	v := writeCheck(t, s)
+
+	out, err := run(t, t.TempDir(), "", "accept", v.ID, "abcdef123456")
+
+	if err == nil || !strings.Contains(err.Error(), "no version has an id that starts with abcdef123456") {
+		t.Errorf("accept of an unknown version returned %v\n%s", err, out)
+	}
+	if ids := unaccepted(t, s); len(ids) != 1 {
+		t.Errorf("the waiting heads are %v, want the script of the refused batch", ids)
+	}
+	if out, err := run(t, t.TempDir(), "", "accept", "not-hex"); err == nil {
+		t.Errorf("accept of a reference that is no hex returned no error\n%s", out)
+	}
+	if out, err := run(t, t.TempDir(), "", "accept"); err == nil {
+		t.Errorf("accept with no version returned no error\n%s", out)
+	}
+}
+
+func TestAWriteAfterTheReviewStaysUnaccepted(t *testing.T) {
+	home, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	acceptSQL(t, s, v1)
+	v2 := nextCheck(t, s, v1)
+	wantIn(t, "review", reviewT(t), waitLine("bin/check", v2))
+	const thrice = "#!/bin/sh\n# Run when you check thrice.\necho three\n"
+	if out, err := run(t, home, thrice, "revise", "bin/check", "--reason", "Three."); err != nil {
+		t.Fatalf("revise: %v\n%s", err, out)
+	}
+
+	acceptT(t, v2.ID[:12])
+
+	ids := unaccepted(t, s)
+	if len(ids) != 1 || ids[0] == v2.ID {
+		t.Fatalf("the waiting heads are %v, want the version of the revise", ids)
+	}
+	v3 := sqlstore.Version{ID: ids[0]}
+	if got, want := showT(t, "bin/check"), checkTwo+notAcceptedLine("bin/check", v3)+thrice; got != want {
+		t.Errorf("show prints\n%s\nwant\n%s", got, want)
+	}
+}
+
+// acceptedConflict writes the script check with two accepted versions that have no order between them.
+func acceptedConflict(t *testing.T, s *sqlstore.Store) (a, b sqlstore.Version) {
+	t.Helper()
+	v1 := writeCheck(t, s)
+	a = writeSQL(t, s, sqlstore.Change{Parents: []string{v1.ID}, Kind: "script", Name: "check", Exec: true, Body: []byte("#!/bin/sh\n# Run when you check.\necho a\n")})
+	b = writeSQL(t, s, sqlstore.Change{Parents: []string{v1.ID}, Kind: "script", Name: "check", Exec: true, Body: []byte("#!/bin/sh\n# Run when you check.\necho b\n")})
+	acceptSQL(t, s, a, b)
+	return a, b
+}
+
+// acceptedConflicts returns the conflicts of accepted versions of s.
+func acceptedConflicts(t *testing.T, s *sqlstore.Store) []sqlstore.Conflict {
+	t.Helper()
+	cs, err := s.AcceptedConflicts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cs
+}
+
+func TestAcceptEndsAConflictOfAcceptedVersions(t *testing.T) {
+	_, s := reviewStore(t)
+	a, b := acceptedConflict(t, s)
+	if cs := acceptedConflicts(t, s); len(cs) != 1 {
+		t.Fatalf("the accepted conflicts are %+v, want one", cs)
+	}
+	const merged = "#!/bin/sh\n# Run when you check.\necho a b\n"
+	m := writeSQL(t, s, sqlstore.Change{Parents: []string{a.ID, b.ID}, Kind: "script", Name: "check", Exec: true, Body: []byte(merged)})
+
+	acceptT(t, m.ID[:12])
+
+	if cs := acceptedConflicts(t, s); len(cs) != 0 {
+		t.Errorf("the accepted conflicts after the accept of the merge are %+v, want none", cs)
+	}
+	if out := reviewT(t); out != nothingWaits {
+		t.Errorf("review prints\n%s\nwant\n%s", out, nothingWaits)
+	}
+	if got := showT(t, "bin/check"); got != merged {
+		t.Errorf("show prints\n%s\nwant\n%s", got, merged)
+	}
+}
+
+func TestReviseAfterAMergeOfAnAcceptedConflict(t *testing.T) {
+	home, s := reviewStore(t)
+	a, b := acceptedConflict(t, s)
+	m := writeSQL(t, s, sqlstore.Change{Parents: []string{a.ID, b.ID}, Kind: "script", Name: "check", Exec: true, Body: []byte("#!/bin/sh\n# Run when you check.\necho a b\n")})
+	const revised = "#!/bin/sh\n# Run when you check.\necho a and b\n"
+
+	if out, err := run(t, home, revised, "revise", "bin/check", "--reason", "Both."); err != nil {
+		t.Fatalf("revise of the one head of an accepted conflict: %v\n%s", err, out)
+	}
+
+	h, err := s.Head("", "script", "check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Parents) != 1 || h.Parents[0] != m.ID {
+		t.Fatalf("the revise wrote %+v, want a version after the merge %s", h, m.ID)
+	}
+	if cs := acceptedConflicts(t, s); len(cs) != 1 {
+		t.Errorf("the accepted conflicts before the accept are %+v, want one", cs)
+	}
+	acceptT(t, h.ID[:12])
+	if cs := acceptedConflicts(t, s); len(cs) != 0 {
+		t.Errorf("the accepted conflicts after the accept are %+v, want none", cs)
+	}
+	if got := showT(t, "bin/check"); got != revised {
+		t.Errorf("show prints\n%s\nwant\n%s", got, revised)
+	}
 }

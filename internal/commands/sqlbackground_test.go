@@ -56,6 +56,8 @@ func TestACommandStartsASync(t *testing.T) {
 		{[]string{"forget", "renamed", "--reason", "a test"}, ""},
 		{[]string{"draft", "note", "idea", "--description", "Read when you have an idea."}, ""},
 		{[]string{"verify", "memories"}, ""},
+		{[]string{"review"}, ""},
+		{[]string{"accept", "abcdef123456"}, ""},
 		{[]string{"import", tree}, ""},
 		{[]string{"export", filepath.Join(t.TempDir(), "export")}, ""},
 	}

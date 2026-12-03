@@ -72,9 +72,14 @@ func runSQLHistory(env Env, args []string) error {
 	return err
 }
 
-// historyLine is the line of a version in the print of history: the first 12 characters of its id, its time, its
-// machine, its session when it has one, its reason when it has one, and its change.
+// historyLine is the line of a version in the print of history: its label, and its change.
 func historyLine(v sqlstore.Version, change string) string {
+	return versionLabel(v) + ": " + change + "\n"
+}
+
+// versionLabel names a version as history and review print it: the first 12 characters of its id, its time, its
+// machine, its session when it has one, and its reason when it has one.
+func versionLabel(v sqlstore.Version) string {
 	line := fmt.Sprintf("%s %s, on the machine %s", v.ID[:12], versionTime(v.Time), v.Machine)
 	if v.Session != "" {
 		line += ", in the session " + v.Session
@@ -82,7 +87,7 @@ func historyLine(v sqlstore.Version, change string) string {
 	if v.Reason != "" {
 		line += ", for the reason " + strconv.Quote(v.Reason)
 	}
-	return line + ": " + change + "\n"
+	return line
 }
 
 // firstParent returns the first parent of v, and false for a first version.

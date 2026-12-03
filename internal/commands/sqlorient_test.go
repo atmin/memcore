@@ -120,8 +120,8 @@ func wantStoreCommands(t *testing.T, print string) {
 			listed = append(listed, name)
 		}
 	}
-	if len(storeCommandNames) != 14 || strings.Join(listed, ",") != strings.Join(storeCommandNames, ",") {
-		t.Errorf("the print lists the commands %v, want the fourteen %v:\n%s", listed, storeCommandNames, print)
+	if len(storeCommandNames) != 16 || strings.Join(listed, ",") != strings.Join(storeCommandNames, ",") {
+		t.Errorf("the print lists the commands %v, want the sixteen %v:\n%s", listed, storeCommandNames, print)
 	}
 	gitOnly := regexp.MustCompile(`\b(push|recover|drop|ui)\b`)
 	for _, line := range strings.Split(print, "\n") {

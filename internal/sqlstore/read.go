@@ -95,6 +95,16 @@ func (s *Store) History(doc string) ([]Version, error) {
 	return history(all), nil
 }
 
+// VersionsByPrefix returns each version, of any document, whose id starts with prefix, ordered by id. A prefix
+// is lower-case hex, as a version id is.
+func (s *Store) VersionsByPrefix(prefix string) ([]Version, error) {
+	vs, err := s.versions(`id >= ? AND id < ? ORDER BY id`, prefix, prefix+"g") // "g" sorts after every hex digit
+	if err != nil {
+		return nil, fmt.Errorf("find the versions whose id starts with %s: %w", prefix, err)
+	}
+	return vs, nil
+}
+
 // history orders the versions of one document from its heads back: a version comes after all its children.
 func history(versions []Version) []Version {
 	all := make(map[string]Version, len(versions))
