@@ -106,7 +106,7 @@ const classHeld = "held"
 // nothing. Then, with a file of the bucket, it runs the transcript work, and appends its line to sync.log. The
 // transcript work runs only after a row sync that did not stop, and after a pass of this run that read every source
 // file, apart from a broken compressed file of Codex. It takes sync.lock and then archive.lock, each with one try,
-// so every request under keys/ and session/ holds both. It fetches the transcripts, and then delivers each that
+// so every request under keys/, session/ and removed/ holds both. It fetches the transcripts, and then delivers each that
 // rests. A failed request stops it, and the next sync goes on.
 func archiveSync(env Env, dir string, rows *syncStop) {
 	// The pass stores the state of each source file as it reads it, so a transcript rests when its files rested
@@ -227,6 +227,7 @@ func addTranscriptReport(total *mailbox.TranscriptReport, r mailbox.TranscriptRe
 	total.Got += r.Got
 	total.Put += r.Put
 	total.Deleted += r.Deleted
+	total.Removals += r.Removals
 	total.Large += r.Large
 	total.Refused = append(total.Refused, r.Refused...)
 }
@@ -235,8 +236,8 @@ func addTranscriptReport(total *mailbox.TranscriptReport, r mailbox.TranscriptRe
 // refused object with its class, and the stop. It holds no key of a transcript, and no text of an error.
 func transcriptLogLine(now time.Time, r mailbox.TranscriptReport, stop *syncStop) string {
 	var w strings.Builder
-	fmt.Fprintf(&w, "%s transcripts got=%d put=%d deleted=%d removals=0 large=%d refused=%d",
-		now.UTC().Format(time.RFC3339), r.Got, r.Put, r.Deleted, r.Large, len(r.Refused))
+	fmt.Fprintf(&w, "%s transcripts got=%d put=%d deleted=%d removals=%d large=%d refused=%d",
+		now.UTC().Format(time.RFC3339), r.Got, r.Put, r.Deleted, r.Removals, r.Large, len(r.Refused))
 	for _, o := range r.Refused {
 		fmt.Fprintf(&w, "; refused %s %s", o.Key, o.Class)
 	}
