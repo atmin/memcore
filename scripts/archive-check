@@ -1,0 +1,43 @@
+#!/bin/sh
+# Run by hand after an import of transcripts: a search of a phrase in the archive, and the time that it took.
+# Usage: scripts/archive-check <memcore> <phrase>
+#
+# <memcore> is the path of a built memcore. Set MEMCORE_HOME to the folder of the store that holds the archive,
+# such as the temporary folder of the import. The check fails when the search finds nothing. The search should take
+# under 50 ms. No test runs this script.
+set -eu
+
+if [ $# -ne 2 ]; then
+	echo "usage: scripts/archive-check <memcore> <phrase>" >&2
+	exit 2
+fi
+memcore=$1
+phrase=$2
+case $memcore in
+*/*) ;;
+*) memcore=./$memcore ;; # a bare name means the file here, not a memcore on PATH
+esac
+[ -x "$memcore" ] || { echo "archive-check: $memcore is no executable" >&2; exit 2; }
+MEMCORE_STORE=sqlite
+export MEMCORE_STORE
+
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+# One process takes both times, right around the search, and writes the output of the search into $out.
+ms=$(perl -MTime::HiRes=time -e '
+	my $file = shift;
+	open(my $saved, ">&", \*STDOUT) or die "archive-check: $!\n";
+	open(STDOUT, ">", $file) or die "archive-check: $!\n";
+	my $start = time;
+	my $rc = system(@ARGV);
+	my $ms = (time - $start) * 1000;
+	open(STDOUT, ">&", $saved) or die "archive-check: $!\n";
+	die "archive-check: the search failed\n" if $rc != 0;
+	printf "%.1f\n", $ms;
+' "$out" "$memcore" search "$phrase")
+cat "$out"
+if ! grep -q '^session:' "$out"; then
+	echo "archive-check: the search of \"$phrase\" found nothing" >&2
+	exit 1
+fi
+echo "archive-check: the search took $ms ms"
