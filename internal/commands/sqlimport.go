@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/atmin/memcore/internal/guards"
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
@@ -102,10 +103,12 @@ func isLeftover(name string, dir bool) bool {
 	return false
 }
 
-// importReport counts what an import did, and holds each path that it skipped with the reason.
+// importReport counts what an import did, and holds each path that it skipped with the reason, and the versions
+// of a kind that waits that it accepts.
 type importReport struct {
 	first, next, unchanged, leftovers, indexes, kept int
 	skipped                                          [][2]string // the path and the reason
+	accept                                           []string    // the versions of a kind that waits that the files hold
 }
 
 // skip records a path that the import does not import, with the reason.
@@ -113,8 +116,63 @@ func (r *importReport) skip(rel, reason string) {
 	r.skipped = append(r.skipped, [2]string{rel, reason})
 }
 
-// runSQLImport reads a tree into the SQLite store, and prints the report.
+// filesFolder is the folder in the folder of the store that holds each accepted skill and script as a file.
+const filesFolder = "files"
+
+// checkNotFiles refuses a tree that is the folder files of the store dir or lies inside it, also through a
+// symbolic link: memcore writes that folder from the store, so a file there is never the source. what names the
+// command for the message.
+func checkNotFiles(dir, tree, what string) error {
+	files, err := resolvePath(filepath.Join(dir, filesFolder))
+	if err != nil {
+		return err
+	}
+	t, err := resolvePath(tree)
+	if err != nil {
+		return err
+	}
+	inside, err := within(files, t)
+	if err != nil {
+		return err
+	}
+	if !inside {
+		// A file system that ignores case finds the folder under another spelling too.
+		if inside, err = underFolder(files, t); err != nil {
+			return err
+		}
+	}
+	if inside {
+		return inputErrf("%s lies in the folder %s, which memcore writes from the store: %s takes another folder", tree, filepath.Join(dir, filesFolder), what)
+	}
+	return nil
+}
+
+// underFolder reports whether the folder dir, or one of its existing ancestors, is the same folder as root on the
+// file system, by os.SameFile. A folder root that does not exist holds nothing.
+func underFolder(root, dir string) (bool, error) {
+	want, err := os.Stat(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the folder %s: %w", root, err)
+	}
+	for p := dir; ; p = filepath.Dir(p) {
+		if info, err := os.Stat(p); err == nil && os.SameFile(info, want) {
+			return true, nil
+		}
+		if filepath.Dir(p) == p {
+			return false, nil
+		}
+	}
+}
+
+// runSQLImport reads a tree into the SQLite store, accepts each skill, script and conventions file that it reads,
+// and prints the report. Only the person runs it, since it accepts.
 func runSQLImport(env Env, args []string) error {
+	if err := guards.Agent(); err != nil {
+		return err
+	}
 	root, err := treeArg(env, "import", args)
 	if err != nil {
 		return err
@@ -135,6 +193,9 @@ func runSQLImport(env Env, args []string) error {
 		return err
 	} else if inside {
 		return fmt.Errorf("the store folder %s lies inside %s, so the import would write into the tree that it reads: set MEMCORE_HOME to a folder outside it", dir, root)
+	}
+	if err := checkNotFiles(dir, root, "import"); err != nil {
+		return err
 	}
 	s, err := sqlstore.Open(dir)
 	if err != nil {
@@ -182,7 +243,8 @@ func within(root, p string) (bool, error) {
 type docPath struct{ level, kind, name string }
 
 // importTree walks root with the standard library, and imports each document. It skips the folder .git, each
-// level index and each leftover, and reports every other file that it does not import.
+// level index and each leftover, and reports every other file that it does not import. At the end it accepts each
+// version of a kind that waits that a file holds: the person runs import on a tree that the person reviewed.
 func importTree(s *sqlstore.Store, root string) (importReport, error) {
 	var r importReport
 	held := map[docPath]bool{} // the paths of the documents of the tree
@@ -243,6 +305,11 @@ func importTree(s *sqlstore.Store, root string) (importReport, error) {
 	if err != nil {
 		return r, fmt.Errorf("read %s: %w", root, err)
 	}
+	if len(r.accept) > 0 {
+		if err := s.Accept(r.accept); err != nil {
+			return r, err
+		}
+	}
 	heads, err := s.Heads()
 	if err != nil {
 		return r, err
@@ -276,7 +343,8 @@ func conflictPaths(s *sqlstore.Store) (map[docPath]string, error) {
 // importFile imports the file at p, the document at dp. With no head at its path, it writes a first version.
 // With a head that holds the same stored body and the same executable flag, it writes no version. With another
 // head, it writes a version with that head as its parent. It skips a path in conflict. It adds the sessions
-// of the file to the document in each case.
+// of the file to the document in each case. For a kind that waits, it adds the version that the file holds to the
+// versions that the import accepts.
 func importFile(s *sqlstore.Store, r *importReport, p, rel string, dp docPath, d fs.DirEntry) error {
 	info, err := d.Info()
 	if err != nil {
@@ -304,6 +372,9 @@ func importFile(s *sqlstore.Store, r *importReport, p, rel string, dp docPath, d
 		return err
 	case head.Body == sqlstore.StoredHash(dp.kind, body) && head.Exec == exec:
 		r.unchanged++
+		if sqlstore.Waits(dp.kind) {
+			r.accept = append(r.accept, head.ID)
+		}
 		return s.AddSessions(head.Doc, sessions)
 	default:
 		change.Parents = []string{head.ID}
@@ -320,6 +391,9 @@ func importFile(s *sqlstore.Store, r *importReport, p, rel string, dp docPath, d
 		r.first++
 	} else {
 		r.next++
+	}
+	if sqlstore.Waits(dp.kind) {
+		r.accept = append(r.accept, v.ID)
 	}
 	return s.AddSessions(v.Doc, sessions)
 }

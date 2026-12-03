@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/atmin/memcore/internal/guards"
 	"github.com/atmin/memcore/internal/sqlstore"
 )
 
@@ -527,5 +529,117 @@ func TestImportSkipsAPathInConflict(t *testing.T) {
 				t.Errorf("the store holds %d versions after the import, want %d", got, n)
 			}
 		})
+	}
+}
+
+// shownT returns the shown version at a path of the store, and fails the test on an error.
+func shownT(t *testing.T, s *sqlstore.Store, level, kind, name string) sqlstore.Version {
+	t.Helper()
+	v, err := s.Shown(level, kind, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestImportAcceptsASkillAndAScript(t *testing.T) {
+	dir := sqlEnv(t)
+	importT(t, writeTree(t, eachKind))
+	s := openSQL(t, dir)
+	for _, f := range eachKind {
+		if !sqlstore.Waits(f.kind) {
+			continue
+		}
+		if h, v := headT(t, s, f.level, f.kind, f.name), shownT(t, s, f.level, f.kind, f.name); v.ID != h.ID {
+			t.Errorf("%s: the shown version is %s, want the imported head %s", f.path, v.ID, h.ID)
+		}
+	}
+	if vs, err := s.Unaccepted(); err != nil || len(vs) != 0 {
+		t.Errorf("after the import, Unaccepted returned %d versions, %v; want none", len(vs), err)
+	}
+}
+
+func TestImportAcceptsAnUnchangedUnacceptedHead(t *testing.T) {
+	dir := sqlEnv(t)
+	const body = "#!/bin/sh\n# Run when you check.\n"
+	s := openSQL(t, dir)
+	v, err := s.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "bin", Kind: "script", Name: "check", Exec: true, Body: []byte(body)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := writeTree(t, []sqlFile{{"+bin/bin/check", "bin", "script", "check", true, body}})
+
+	out := importT(t, tree)
+
+	wantCounts(t, out, map[string]int{"first versions": 0, "new versions": 0, "unchanged files": 1})
+	if got := shownT(t, s, "bin", "script", "check"); got.ID != v.ID {
+		t.Errorf("the shown version is %s, want the unchanged head %s", got.ID, v.ID)
+	}
+}
+
+func TestImportRefusesTheFilesFolder(t *testing.T) {
+	dir := sqlEnv(t)
+	files := filepath.Join(dir, "files")
+	writeFile(t, files, "skills/voice/SKILL.md", "---\ndescription: Read before you write.\n---\n", false)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(files, link); err != nil {
+		t.Fatal(err)
+	}
+	trees := []string{files, filepath.Join(files, "skills"), link, filepath.Join(link, "skills")}
+	if _, err := os.Stat(filepath.Join(dir, "FILES")); err == nil {
+		// The file system ignores case, so another spelling names the folder files too.
+		trees = append(trees, filepath.Join(dir, "FILES"), filepath.Join(dir, "Files", "Skills"))
+	}
+	for _, tree := range trees {
+		if out, err := run(t, t.TempDir(), "", "import", tree); err == nil || !strings.Contains(err.Error(), "files") {
+			t.Errorf("the import of %s returned %v, want a refusal that names the folder files\n%s", tree, err, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "memory.db")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused import opened the store, or the check failed: %v", err)
+	}
+}
+
+func TestImportRefusesAnAgent(t *testing.T) {
+	dir := sqlEnv(t)
+	tree := writeTree(t, eachKind)
+	t.Setenv("CLAUDECODE", "1")
+	if out, err := run(t, tree, "", "import", tree); !errors.Is(err, guards.ErrNoPerson) {
+		t.Errorf("an agent's import returned %v, want ErrNoPerson\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "memory.db")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("an agent opened the store, or the check failed: %v", err)
+	}
+}
+
+func TestExportAfterImportIsTheSameTree(t *testing.T) {
+	sqlEnv(t)
+	files := slices.Clone(eachKind)
+	for i, f := range files {
+		if f.kind == "plan" {
+			files[i].body = "---\nname: release\ndescription: Read when you release.\n---\n\n# Release\n" // no empty session list
+		}
+	}
+	tree := writeTree(t, files)
+	importT(t, tree)
+
+	dst := exportT(t)
+
+	got := exportedFiles(t, dst)
+	if len(got) != len(files) {
+		t.Errorf("the export holds %d files, want %d", len(got), len(files))
+	}
+	for _, f := range files {
+		mode, ok := got[f.path]
+		if !ok {
+			t.Errorf("the export misses %s", f.path)
+			continue
+		}
+		if want := exportedFiles(t, tree)[f.path]; mode != want {
+			t.Errorf("%s: the mode is %v, want %v", f.path, mode, want)
+		}
+		if data := readT(t, filepath.Join(dst, filepath.FromSlash(f.path))); data != f.body {
+			t.Errorf("%s: the export holds %q, want %q", f.path, data, f.body)
+		}
 	}
 }
