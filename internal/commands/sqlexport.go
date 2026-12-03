@@ -19,17 +19,21 @@ type exportFile struct {
 }
 
 // runSQLExport writes the documents of the SQLite store that are not forgotten as a tree, and prints the count
-// of files. It refuses a folder that holds anything, and a store with a conflict. It writes no level index.
+// of files. It refuses the folder files of the store or a folder inside it, a folder that holds anything, and a
+// store with a conflict. It writes no level index.
 func runSQLExport(env Env, args []string) error {
 	root, err := treeArg(env, "export", args)
 	if err != nil {
 		return err
 	}
-	if err := checkEmpty(root); err != nil {
-		return err
-	}
 	dir, err := storeDir()
 	if err != nil {
+		return err
+	}
+	if err := checkNotFiles(dir, root, "export"); err != nil {
+		return err
+	}
+	if err := checkEmpty(root); err != nil {
 		return err
 	}
 	s, err := sqlstore.Open(dir)

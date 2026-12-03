@@ -80,7 +80,14 @@ func runSQLPurge(env Env, args []string) error {
 		_, err := fmt.Fprintln(env.Out, "Nothing purged.")
 		return err
 	}
-	if err := purgeBody(env, s, v.Body); err != nil {
+	// The files follow the purge, and each purge that its fetches brought, also after a request that failed.
+	err = purgeBody(env, s, v.Body)
+	if dir, derr := storeDir(); derr != nil {
+		err = errors.Join(err, derr)
+	} else if ferr := syncFiles(s, dir); ferr != nil {
+		err = errors.Join(err, ferr)
+	}
+	if err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(env.Out, "Purged the body %s. The version rows stay.\n", v.Body)

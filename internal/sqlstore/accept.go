@@ -226,6 +226,17 @@ func (s *Store) ShownAt(levels []string) ([]Version, error) {
 	return out, nil
 }
 
+// Accepted returns the accepted version of each document, of every level, in the order of Heads. A document in a
+// conflict of accepted versions gives each of its accepted versions, and a forget counts too.
+func (s *Store) Accepted() ([]Version, error) {
+	vs, err := queryVersions(s.db, acceptedQuery+`1`)
+	if err != nil {
+		return nil, fmt.Errorf("read the accepted versions: %w", err)
+	}
+	slices.SortFunc(vs, comparePaths)
+	return vs, nil
+}
+
 // AcceptedOf returns the accepted versions of the document doc, at any path, the newest first. It returns none for
 // a document with no accept, and two or more for a conflict of accepted versions.
 func (s *Store) AcceptedOf(doc string) ([]Version, error) {

@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -12,7 +13,7 @@ import (
 // runSQLAccept accepts the versions that its arguments name, in one transaction. Each argument is a version id, or
 // its first characters as review prints them. Only the person runs it: it calls guards.Agent before it opens the
 // store. It accepts nothing when it refuses one version: an unknown one, one that fits two or more versions, or
-// one of a kind that needs no accept.
+// one of a kind that needs no accept. Then it brings the folder files and the links up to date.
 func runSQLAccept(env Env, args []string) error {
 	if err := guards.Agent(); err != nil {
 		return err
@@ -46,12 +47,21 @@ func runSQLAccept(env Env, args []string) error {
 	if err := s.Accept(ids); err != nil {
 		return err
 	}
+	// The files come first, so a print that fails leaves no forgotten script on the path.
+	dir, err := storeDir()
+	if err != nil {
+		return err
+	}
+	var filesErr error
+	if err := syncFiles(s, dir); err != nil {
+		filesErr = fmt.Errorf("the versions are accepted, but: %w", err)
+	}
 	var out strings.Builder
 	for _, v := range vs {
 		fmt.Fprintf(&out, "Accepted %s@%s.\n", versionPath(v), v.ID[:12])
 	}
 	_, err = io.WriteString(env.Out, out.String())
-	return err
+	return errors.Join(filesErr, err)
 }
 
 // waitingVersion returns the one version whose id starts with ref, of a kind that waits.

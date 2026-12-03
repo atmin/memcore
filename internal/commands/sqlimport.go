@@ -168,7 +168,8 @@ func underFolder(root, dir string) (bool, error) {
 }
 
 // runSQLImport reads a tree into the SQLite store, accepts each skill, script and conventions file that it reads,
-// and prints the report. Only the person runs it, since it accepts.
+// brings the folder files and the links up to date, and prints the report. Only the person runs it, since it
+// accepts.
 func runSQLImport(env Env, args []string) error {
 	if err := guards.Agent(); err != nil {
 		return err
@@ -205,6 +206,9 @@ func runSQLImport(env Env, args []string) error {
 	r, err := importTree(s, root)
 	if err != nil {
 		return err
+	}
+	if err := syncFiles(s, dir); err != nil {
+		return fmt.Errorf("the import is stored, but: %w", err)
 	}
 	var out strings.Builder
 	for _, sk := range r.skipped {

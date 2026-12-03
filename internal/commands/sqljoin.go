@@ -20,7 +20,8 @@ const maxRootKeyInput = 4096
 // input, and refuses a text whose check does not fit before any request. It checks that a folder lies apart from
 // the store, takes the lock of the store, and refuses a bucket that keeps versions, and a root key that opens no
 // key object. Then it writes root.key and the file of the bucket, and fetches until a fetch ends. The rows that the
-// store held before stay undelivered, and the next sync delivers them.
+// store held before stay undelivered, and the next sync delivers them. Last, it brings the folder files and the
+// links up to date.
 func runSQLJoin(env Env, args []string) error {
 	cfg, err := parseBucketArgs("join", args, os.Getenv)
 	if err != nil {
@@ -73,16 +74,20 @@ func runSQLJoin(env Env, args []string) error {
 	}
 	// A fetch ends after a pass that finds nothing new, or after a few passes, so a bucket that other machines fill
 	// at this moment may need more than one fetch. Join fetches until one ends.
+	// join starts no sync, so it brings the files up to date after its last fetch, also after a fetch that stopped.
 	var got, refused int
 	for {
 		r, err := mailbox.Fetch(ctx, st, b, root)
 		got, refused = got+r.Got, refused+len(r.Refused)
 		if err != nil {
-			return fmt.Errorf("the store is connected, and the fetch stopped after %d objects; the next sync goes on: %w", got, err)
+			return errors.Join(fmt.Errorf("the store is connected, and the fetch stopped after %d objects; the next sync goes on: %w", got, err), syncFiles(st, dir))
 		}
 		if r.Ended {
 			break
 		}
+	}
+	if err := syncFiles(st, dir); err != nil {
+		return fmt.Errorf("the store is connected, and fetched %d objects, but: %w", got, err)
 	}
 	if refused > 0 {
 		fmt.Fprintf(env.Out, "join refused %d objects, which no row comes from.\n", refused)

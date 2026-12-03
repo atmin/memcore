@@ -234,10 +234,12 @@ var walkAllowed = map[string]string{
 	"internal/commands/snapshot.go::codexFiles": "lists the session files of Codex",
 	"internal/readers/claude.go::ProjectDirs":   "finds the directories that a project folder of Claude Code names",
 	// Other directories.
-	"internal/commands/init.go::isEmpty":          "checks the directory that init clones into",
-	"internal/commands/accepted.go::syncAccepted": "reads the checkout of the accepted history",
-	"internal/commands/sqlimport.go::importTree":  "walks a tree for the SQLite store, with no git, by the ignore list of init",
-	"internal/commands/sqlexport.go::checkEmpty":  "checks the folder that an export writes into",
+	"internal/commands/init.go::isEmpty":            "checks the directory that init clones into",
+	"internal/commands/accepted.go::syncAccepted":   "reads the checkout of the accepted history",
+	"internal/commands/sqlimport.go::importTree":    "walks a tree for the SQLite store, with no git, by the ignore list of init",
+	"internal/commands/sqlexport.go::checkEmpty":    "checks the folder that an export writes into",
+	"internal/commands/sqlfiles.go::removeUnwanted": "cleans the folder files of the SQLite store, which memcore writes",
+	"internal/commands/sqlfiles.go::linkScripts":    "reads ~/.local/bin, to remove the links of the SQLite store",
 	// The reads of a named path, which find the spelling of a path that a caller names.
 	"internal/commands/reads.go::spelling":  "reads a named path, to find its spelling on disk",
 	"internal/commands/paths.go::exactCase": "reads a named path, to check its case on disk",

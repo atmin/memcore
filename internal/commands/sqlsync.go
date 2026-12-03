@@ -54,8 +54,9 @@ func lockStoreFile(dir, name string) (func(), bool, error) {
 
 // runSQLSync runs one sync of the store with its bucket, under the lock sync.lock: a fetch, a delivery, and a
 // compaction when the fetch ended. It ends at once, with no request, when another sync, init or join holds the lock.
-// A failed request ends the run, and the next sync is the retry. It appends one line to sync.log, and writes the
-// time of its end into sync.ended. No command lists it: each command of the store starts it in the background.
+// A failed request ends the run, and the next sync is the retry. Then it brings the folder files and the links up to
+// date, also after a run that stopped. It appends one line to sync.log, and writes the time of its end into
+// sync.ended. No command lists it: each command of the store starts it in the background.
 func runSQLSync(env Env, args []string) error {
 	if len(args) != 0 {
 		return usageErr("usage: memcore sync, with " + storeSwitch + "=sqlite")
@@ -79,7 +80,8 @@ func runSQLSync(env Env, args []string) error {
 	}()
 	cfg, err := readBucketFile(dir)
 	r, stop := syncOnce(context.Background(), dir, cfg, err)
-	if lerr := appendSyncLog(dir, syncLine(time.Now(), r, stop)); lerr != nil {
+	filesErr := syncStoreFiles(dir) // also without a bucket, so each run of sync brings the files up to date
+	if lerr := appendSyncLog(dir, syncLine(time.Now(), r, stop, filesErr)); lerr != nil {
 		return lerr
 	}
 	if errors.Is(err, fs.ErrNotExist) {
@@ -88,7 +90,21 @@ func runSQLSync(env Env, args []string) error {
 	if stop != nil {
 		return fmt.Errorf("the sync stopped at %s with the class %s: sync.log in %s holds its counts", stop.step, stop.class, dir)
 	}
+	if filesErr != nil {
+		return fmt.Errorf("the sync ended, and the folder files failed: sync.log in %s holds the class files", dir)
+	}
 	return nil
+}
+
+// syncStoreFiles brings the folder files and the links of the store in dir up to date, at the end of each run of
+// sync, also after a run that stopped.
+func syncStoreFiles(dir string) error {
+	st, err := sqlstore.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	return syncFiles(st, dir)
 }
 
 // syncStop is the step and the class of the error that stopped a sync. The full text of the error goes nowhere,
@@ -250,8 +266,9 @@ func (r *requests) KeepsVersions(ctx context.Context) (bool, error) {
 }
 
 // syncLine returns the line of sync.log for one sync at now: the counts of r, each refused object with its class,
-// and the stop. It holds no text of an error, and no value of a field.
-func syncLine(now time.Time, r mailbox.Report, stop *syncStop) string {
+// the stop, and the class files when filesErr is a failure of the folder files. It holds no text of an error, and no
+// value of a field.
+func syncLine(now time.Time, r mailbox.Report, stop *syncStop, filesErr error) string {
 	var w strings.Builder
 	fmt.Fprintf(&w, "%s got=%d passes=%d ended=%t put=%d bundles=%d deleted=%d refused=%d",
 		now.UTC().Format(time.RFC3339), r.Got, r.Passes, r.Ended, r.Put, r.Bundles, r.Deleted, len(r.Refused))
@@ -260,6 +277,9 @@ func syncLine(now time.Time, r mailbox.Report, stop *syncStop) string {
 	}
 	if stop != nil {
 		fmt.Fprintf(&w, "; stopped %s %s", stop.step, stop.class)
+	}
+	if filesErr != nil {
+		w.WriteString("; failed files")
 	}
 	return w.String()
 }

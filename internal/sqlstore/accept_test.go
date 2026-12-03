@@ -420,3 +420,20 @@ func TestAcceptedOfListsTheAcceptedVersionsOfADocument(t *testing.T) {
 		t.Errorf("AcceptedOf of a conflict returned %v, %v; want %s and %s", as, err, a.ID, b.ID)
 	}
 }
+
+func TestAcceptedListsEveryAcceptedVersion(t *testing.T) {
+	s := newStore(t)
+	if vs, err := s.Accepted(); err != nil || len(vs) != 0 {
+		t.Errorf("Accepted of an empty store returned %v, %v", vs, err)
+	}
+	dev := write(t, s, Change{Doc: NewDocID(), Level: "dev", Kind: "script", Name: "run", Body: []byte("run\n")})
+	write(t, s, first("memory", "fact", "A fact.\n"))
+	_, a, b := twoAccepted(t, s)
+	accept(t, s, dev)
+
+	vs, err := s.Accepted()
+
+	if err != nil || !reflect.DeepEqual(sortedIDs(vs...), sortedIDs(dev, a, b)) {
+		t.Errorf("Accepted returned %v, %v; want %s, %s and %s", vs, err, dev.ID, a.ID, b.ID)
+	}
+}
