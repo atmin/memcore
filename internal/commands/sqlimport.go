@@ -169,10 +169,13 @@ func underFolder(root, dir string) (bool, error) {
 
 // runSQLImport reads a tree into the SQLite store, accepts each skill, script and conventions file that it reads,
 // brings the folder files and the links up to date, and prints the report. Only the person runs it, since it
-// accepts.
+// accepts. With --transcripts, it reads a folder of transcripts into the archive instead, and writes no document.
 func runSQLImport(env Env, args []string) error {
 	if err := guards.Agent(); err != nil {
 		return err
+	}
+	if len(args) > 0 && args[0] == "--transcripts" {
+		return runImportTranscripts(env, args[1:])
 	}
 	root, err := treeArg(env, "import", args)
 	if err != nil {

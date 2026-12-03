@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -396,5 +397,279 @@ func TestThePassReportsABrokenCompressedFileAfterTheOthers(t *testing.T) {
 	writeZstd(t, codex, codexPath("z1")+".zst", codexMetaLine("z1", "/work/shop", `"vscode"`)+codexSaid(1, "An old session."))
 	if r := passOK(t, a, projects, codex); r != (archiveReport{transcripts: 1, lines: 1}) {
 		t.Errorf("the next pass reports %+v, want the repaired file", r)
+	}
+}
+
+// trimmedT returns a trimmed transcript with the header h and one line of the person for each text.
+func trimmedT(t *testing.T, h archive.Header, texts ...string) string {
+	t.Helper()
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(h); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range texts {
+		if err := enc.Encode(archive.Line{Time: "2026-11-04T10:00:00Z", Who: "you", Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b.String()
+}
+
+// shopHeader is the header of the session s1 of Claude Code in the project /work/shop.
+var shopHeader = archive.Header{Agent: "claude", Session: "s1", Dir: "/work/shop"}
+
+// branchFolder returns a new folder in the layout of the transcripts branch: a session and its subagent of Claude
+// Code, and a session of Codex.
+func branchFolder(t *testing.T) string {
+	t.Helper()
+	folder := t.TempDir()
+	writeT(t, folder, shopKey, trimmedT(t, shopHeader, "Use small commits.", "Squash before a push."))
+	writeT(t, folder, "claude/"+digest(shopFolder)+"/s1/subagents/agent-a1.jsonl",
+		trimmedT(t, archive.Header{Agent: "claude", Session: "a1", Parent: "s1", Dir: "/work/shop"}, "Find the config."))
+	writeT(t, folder, "codex/"+digest("/work/shop")+"/c1.jsonl",
+		trimmedT(t, archive.Header{Agent: "codex", Session: "c1", Dir: "/work/shop", Source: "exec"}, "Review the commit."))
+	return folder
+}
+
+// importTranscriptsT imports the transcripts of folder into the archive of the store in dir, fails the test on an
+// error, and returns what the import printed.
+func importTranscriptsT(t *testing.T, folder string) string {
+	t.Helper()
+	out, err := run(t, folder, "", "import", "--transcripts", folder)
+	if err != nil {
+		t.Fatalf("import --transcripts: %v\n%s", err, out)
+	}
+	return out
+}
+
+// storeArchive opens the archive of the store in dir, and closes it at the end of the test.
+func storeArchive(t *testing.T, dir string) *archive.Archive {
+	t.Helper()
+	a, err := archive.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	return a
+}
+
+func TestImportReadsTheTranscriptsBranch(t *testing.T) {
+	dir := sqlEnv(t)
+	out := importTranscriptsT(t, branchFolder(t))
+	for label, want := range map[string]int{"transcripts with new lines": 3, "new lines": 4, "unchanged transcripts": 0, "skipped keys with a secret": 0} {
+		if got := reportCount(t, out, label); got != want {
+			t.Errorf("the report counts %s: %d, want %d\n%s", label, got, want, out)
+		}
+	}
+	a := storeArchive(t, dir)
+	for id, want := range map[string]archive.Transcript{
+		"s1": {Key: shopKey, Header: shopHeader, Lines: 2},
+		"a1": {Key: "claude/" + digest(shopFolder) + "/s1/subagents/agent-a1.jsonl", Header: archive.Header{Agent: "claude", Session: "a1", Parent: "s1", Dir: "/work/shop"}, Lines: 1},
+		"c1": {Key: "codex/" + digest("/work/shop") + "/c1.jsonl", Header: archive.Header{Agent: "codex", Session: "c1", Dir: "/work/shop", Source: "exec"}, Lines: 1},
+	} {
+		ts, err := a.Transcripts(id)
+		if err != nil || len(ts) != 1 {
+			t.Fatalf("the transcripts of %s are %+v, %v, want one", id, ts, err)
+		}
+		want.ID = ts[0].ID
+		if ts[0] != want {
+			t.Errorf("the transcript of %s is %+v, want %+v", id, ts[0], want)
+		}
+	}
+	if got := textsOf(archived(t, a, "s1")[shopKey]); !reflect.DeepEqual(got, []string{"Use small commits.", "Squash before a push."}) {
+		t.Errorf("the lines of s1 are %v", got)
+	}
+}
+
+func TestImportOfTranscriptsTwiceChangesNothing(t *testing.T) {
+	dir := sqlEnv(t)
+	folder := branchFolder(t)
+	importTranscriptsT(t, folder)
+	out := importTranscriptsT(t, folder)
+	if reportCount(t, out, "new lines") != 0 || reportCount(t, out, "unchanged transcripts") != 3 {
+		t.Errorf("a second import reports\n%s\nwant no new line and three unchanged transcripts", out)
+	}
+	a := storeArchive(t, dir)
+	if got := archived(t, a, "s1"); len(got) != 1 || len(got[shopKey]) != 2 {
+		t.Errorf("after a second import, the transcripts of s1 are %v", got)
+	}
+}
+
+func TestImportAfterThePassExtendedATranscriptChangesNothing(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	shopSession(t, home, "Use small commits.", "Squash before a push.", "Tag the release.")
+	a := storeArchive(t, dir)
+	passOK(t, a, filepath.Join(home, ".claude", "projects"), "")
+	out := importTranscriptsT(t, branchFolder(t))
+	if got := reportCount(t, out, "unchanged transcripts"); got != 1 {
+		t.Errorf("the import reports %d unchanged transcripts, want the one that the pass extended\n%s", got, out)
+	}
+	got := archived(t, a, "s1")
+	if len(got) != 1 || !reflect.DeepEqual(textsOf(got[shopKey]), []string{"Use small commits.", "Squash before a push.", "Tag the release."}) {
+		t.Errorf("the transcripts of s1 are %v, want the one of the pass", got)
+	}
+}
+
+func TestImportSkipsAKeyWithASecret(t *testing.T) {
+	dir := sqlEnv(t)
+	folder := t.TempDir()
+	// The token is built from parts, so no scanner takes this file for a leak.
+	token := "Bearer\t" + "Abcd" + "1234efgh"
+	writeT(t, folder, "claude/p/"+token+".jsonl", trimmedT(t, archive.Header{Agent: "claude", Session: "k1"}, "A line."))
+	out := importTranscriptsT(t, folder)
+	if got := reportCount(t, out, "skipped keys with a secret"); got != 1 {
+		t.Errorf("the report counts %d skipped keys, want 1\n%s", got, out)
+	}
+	if strings.Contains(out, "1234efgh") || strings.Contains(out, "Abcd") {
+		t.Errorf("the report names the key:\n%s", out)
+	}
+	if got := archived(t, storeArchive(t, dir), "k1"); len(got) != 0 {
+		t.Errorf("the archive holds %v, want no transcript of a key with a secret", got)
+	}
+}
+
+func TestThePassExtendsAnImportedTranscript(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	importTranscriptsT(t, branchFolder(t))
+	shopSession(t, home, "Use small commits.", "Squash before a push.", "Tag the release.")
+	a := storeArchive(t, dir)
+	if r := passOK(t, a, filepath.Join(home, ".claude", "projects"), ""); r != (archiveReport{transcripts: 1, lines: 1}) {
+		t.Errorf("the pass reports %+v, want one new line", r)
+	}
+	got := archived(t, a, "s1")
+	if len(got) != 1 || !reflect.DeepEqual(textsOf(got[shopKey]), []string{"Use small commits.", "Squash before a push.", "Tag the release."}) {
+		t.Errorf("the transcripts of s1 are %v, want the imported one extended", got)
+	}
+}
+
+func TestThePassExtendsAnImportedSecondTranscript(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	folder := t.TempDir()
+	second := strings.TrimSuffix(shopKey, ".jsonl") + ".0a1b2c3d.jsonl" // a key with a hash of git, as snapshot names it
+	writeT(t, folder, shopKey, trimmedT(t, shopHeader, "Use small commits.", "Squash."))
+	writeT(t, folder, second, trimmedT(t, shopHeader, "Use small commits.", "Rebase."))
+	importTranscriptsT(t, folder)
+	shopSession(t, home, "Use small commits.", "Rebase.", "Push.")
+	a := storeArchive(t, dir)
+	if r := passOK(t, a, filepath.Join(home, ".claude", "projects"), ""); r != (archiveReport{transcripts: 1, lines: 1}) {
+		t.Errorf("the pass reports %+v, want one new line", r)
+	}
+	got := archived(t, a, "s1")
+	if len(got) != 2 || !reflect.DeepEqual(textsOf(got[second]), []string{"Use small commits.", "Rebase.", "Push."}) || len(got[shopKey]) != 2 {
+		t.Errorf("the transcripts of s1 are %v, want the imported second one extended", got)
+	}
+}
+
+func TestImportRedactsTheHeader(t *testing.T) {
+	dir := sqlEnv(t)
+	folder := t.TempDir()
+	// The token is built from parts, so no scanner takes this file for a leak.
+	token := "Bearer\t" + "Abcd" + "1234efgh"
+	writeT(t, folder, "claude/p/s1.jsonl", trimmedT(t, archive.Header{Agent: "claude", Session: "s1", Parent: "p " + token, Dir: "/work/" + token}, "A line."))
+	importTranscriptsT(t, folder)
+	ts, err := storeArchive(t, dir).Transcripts("s1")
+	if err != nil || len(ts) != 1 {
+		t.Fatalf("the transcripts of s1 are %+v, %v, want one", ts, err)
+	}
+	for _, field := range []string{ts[0].Dir, ts[0].Parent} {
+		if strings.Contains(field, "1234efgh") || !strings.Contains(field, "[secret:bearer-token]") {
+			t.Errorf("a field of the header is %q, want the token redacted", field)
+		}
+	}
+}
+
+func TestHelpOfImportNamesTheFlag(t *testing.T) {
+	home := newHome(t)
+	sqlEnv(t)
+	for _, args := range [][]string{{"help", "import"}, {"help"}, {"orient"}} {
+		out, err := run(t, home, "", args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		if !strings.Contains(out, "--transcripts <dir>") {
+			t.Errorf("%v names no flag --transcripts:\n%s", args, out)
+		}
+	}
+}
+
+func TestImportOfDocumentsIsUnchanged(t *testing.T) {
+	sqlEnv(t)
+	tree := t.TempDir()
+	writeT(t, tree, "memory/memories/fact.md", memoryText("fact", "Read when you need a fact.", "A fact."))
+	out := importT(t, tree)
+	if got := reportCount(t, out, "first versions"); got != 1 {
+		t.Errorf("an import of a tree reports %d first versions, want 1\n%s", got, out)
+	}
+	if _, err := run(t, tree, "", "import", tree, "--transcripts"); err == nil {
+		t.Error("an import with a tree and a flag without its folder succeeded")
+	}
+}
+
+func TestImportOfTranscriptsWritesNoDocument(t *testing.T) {
+	dir := sqlEnv(t)
+	importTranscriptsT(t, branchFolder(t))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if name := strings.TrimSuffix(strings.TrimSuffix(e.Name(), "-wal"), "-shm"); name != "archive.db" {
+			t.Errorf("the store folder holds %s after an import of transcripts, want only archive.db", e.Name())
+		}
+	}
+}
+
+func TestImportOfTranscriptsRedacts(t *testing.T) {
+	dir := sqlEnv(t)
+	folder := t.TempDir()
+	// The token is built from parts, so no scanner takes this file for a leak.
+	token := "Bearer\t" + "Abcd" + "1234efgh"
+	writeT(t, folder, "claude/p/s1.jsonl", trimmedT(t, archive.Header{Agent: "claude", Session: "s1"}, "the header is "+token))
+	importTranscriptsT(t, folder)
+	got := archived(t, storeArchive(t, dir), "s1")
+	if lines := got["claude/p/s1.jsonl"]; len(lines) != 1 || strings.Contains(lines[0].Text, "1234efgh") || !strings.Contains(lines[0].Text, "[secret:bearer-token]") {
+		t.Errorf("the transcripts are %v, want the token redacted", got)
+	}
+}
+
+func TestImportRefusesAFolderWithoutTranscripts(t *testing.T) {
+	dir := sqlEnv(t)
+	empty := t.TempDir()
+	writeT(t, empty, "memory/memories/fact.md", memoryText("fact", "Read when you need a fact.", "A fact."))
+	agents := t.TempDir()
+	mkdirT(t, filepath.Join(agents, "claude", "p"))
+	mkdirT(t, filepath.Join(agents, "codex"))
+	writeT(t, agents, "claude/p/notes.txt", "no transcript")
+	for _, folder := range []string{empty, filepath.Join(empty, "missing"), agents} {
+		if out, err := run(t, empty, "", "import", "--transcripts", folder); err == nil {
+			t.Errorf("an import of %s succeeded, want an error\n%s", filepath.Base(folder), out)
+		}
+	}
+	for _, name := range []string{"memory.db", "archive.db"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			t.Errorf("a refused import wrote %s", name)
+		}
+	}
+}
+
+func TestImportOfAnUnreadableFolderNamesNoSecret(t *testing.T) {
+	sqlEnv(t)
+	folder := branchFolder(t)
+	// The token is built from parts, so no scanner takes this file for a leak.
+	token := "Bearer\t" + "Abcd" + "1234efgh"
+	locked := mkdirT(t, filepath.Join(folder, "claude", token))
+	lockOut(t, locked)
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	out, err := run(t, folder, "", "import", "--transcripts", folder)
+	if err == nil {
+		t.Fatalf("an import with a folder that fails to read succeeded\n%s", out)
+	}
+	if text := out + err.Error(); strings.Contains(text, "1234efgh") || strings.Contains(text, "Abcd") {
+		t.Errorf("the import names the secret of a path:\n%s", text)
 	}
 }
