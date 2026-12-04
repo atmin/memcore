@@ -38,11 +38,13 @@ func (c reflectCorrection) forJudge() thinking.Correction {
 	return thinking.Correction{Time: c.Time, Quote: c.Quote, Summary: c.Summary}
 }
 
-// reflectRecord is one line of reflect.jsonl: what a reflect pass found in one file of the transcripts branch.
+// reflectRecord is one line of reflect.jsonl: what a reflect pass found in one file of the transcripts branch, or in
+// one transcript of the archive of the store.
 type reflectRecord struct {
 	Session     string              `json:"session"`
-	File        string              `json:"file"` // the path on the transcripts branch
-	Blob        string              `json:"blob"` // the version of the file that the pass read
+	File        string              `json:"file"`            // the path on the transcripts branch, or the key of a transcript of the archive
+	Blob        string              `json:"blob,omitempty"`  // the version of the file that the pass read, on the git store
+	Lines       int                 `json:"lines,omitempty"` // the count of the lines that the pass read, on the store
 	Dir         string              `json:"dir,omitempty"`
 	Level       string              `json:"level,omitempty"`
 	Start       string              `json:"start"` // the time of the first logged start of the session
@@ -127,22 +129,40 @@ func readReflectFile(p string) ([]reflectRecord, error) {
 
 // appendReflect appends one record to the records of the reflect passes.
 func appendReflect(repo string, r reflectRecord) error {
+	return appendReflectFile(reflectPath(repo), r, false)
+}
+
+// appendReflectFile appends one record to the file p. With private, the file gets the mode 0600, also when it
+// existed with a wider mode. Without it, a file that exists keeps its mode.
+func appendReflectFile(p string, r reflectRecord, private bool) error {
 	line, err := json.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("write a record of reflect: %w", err)
 	}
-	f, err := os.OpenFile(reflectPath(repo), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("write a record of reflect: %w", err)
-	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		f.Close()
-		return fmt.Errorf("write a record of reflect: %w", err)
-	}
-	if err := f.Close(); err != nil {
+	if err := appendFile(p, append(line, '\n'), private); err != nil {
 		return fmt.Errorf("write a record of reflect: %w", err)
 	}
 	return nil
+}
+
+// appendFile appends b to the file p in one write. It creates the file with the mode 0600. With private, it also
+// sets that mode on a file that exists.
+func appendFile(p string, b []byte, private bool) error {
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if private {
+		if err := f.Chmod(0o600); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // judged is one correction with the record that holds it.
@@ -235,8 +255,13 @@ func answersPath(repo string) string {
 // readAnswers returns the answers by the id of their correction. The newest answer of an id replaces the older
 // ones. A missing file holds no answer.
 func readAnswers(repo string) (map[string]reflectAnswer, error) {
+	return readAnswersFile(answersPath(repo))
+}
+
+// readAnswersFile returns the answers of the file p as readAnswers does.
+func readAnswersFile(p string) (map[string]reflectAnswer, error) {
 	answers := map[string]reflectAnswer{}
-	f, err := os.Open(answersPath(repo))
+	f, err := os.Open(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return answers, nil
 	}
@@ -264,6 +289,11 @@ func readAnswers(repo string) (map[string]reflectAnswer, error) {
 
 // appendAnswers appends answers to the file of the answers, in one write.
 func appendAnswers(repo string, answers []reflectAnswer) error {
+	return appendAnswersFile(answersPath(repo), answers, false)
+}
+
+// appendAnswersFile appends answers to the file p, in one write. private sets the mode as appendReflectFile does.
+func appendAnswersFile(p string, answers []reflectAnswer, private bool) error {
 	var lines []byte
 	for _, a := range answers {
 		line, err := json.Marshal(a)
@@ -272,15 +302,7 @@ func appendAnswers(repo string, answers []reflectAnswer) error {
 		}
 		lines = append(append(lines, line...), '\n')
 	}
-	f, err := os.OpenFile(answersPath(repo), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("write an answer of reflect: %w", err)
-	}
-	if _, err := f.Write(lines); err != nil {
-		f.Close()
-		return fmt.Errorf("write an answer of reflect: %w", err)
-	}
-	if err := f.Close(); err != nil {
+	if err := appendFile(p, lines, private); err != nil {
 		return fmt.Errorf("write an answer of reflect: %w", err)
 	}
 	return nil
@@ -359,6 +381,12 @@ func reflectSessions(repo string, events []Event, records []reflectRecord, now t
 		}
 		units = append(units, reflectUnit{Session: session, File: p, Blob: f[2], Dir: dir, Level: start.Level, Start: eventTime(start)})
 	}
+	sortUnits(units)
+	return units, nil
+}
+
+// sortUnits orders units by the oldest start of their sessions first. The files of one session stay together.
+func sortUnits(units []reflectUnit) {
 	sort.SliceStable(units, func(i, j int) bool {
 		if !units[i].Start.Equal(units[j].Start) {
 			return units[i].Start.Before(units[j].Start)
@@ -369,7 +397,6 @@ func reflectSessions(repo string, events []Event, records []reflectRecord, now t
 		}
 		return units[i].File < units[j].File
 	})
-	return units, nil
 }
 
 // sessionStarts returns the first logged start of each session, by agent. The start of a session of Claude Code is
