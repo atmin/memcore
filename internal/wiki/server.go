@@ -84,6 +84,13 @@ type Server struct {
 	Backend Backend
 	// Port is the port of the Host check. Serve takes it from the first listener when it is 0.
 	Port int
+	// Version is the version of memcore that serves, which /-/version reports. A command compares it with its own.
+	Version string
+}
+
+// Version is the answer of /-/version.
+type Version struct {
+	Version string `json:"version"`
 }
 
 // Serve serves the wiki on each listener, and returns when one of them fails or closes.
@@ -153,6 +160,10 @@ func (s *Server) methods(next http.Handler) http.Handler {
 func (s *Server) hosts(next http.Handler) http.Handler {
 	port := strconv.Itoa(s.Port)
 	allowed := []string{net.JoinHostPort("localhost", port), net.JoinHostPort("127.0.0.1", port), net.JoinHostPort("::1", port)}
+	if s.Port == 80 {
+		// A browser leaves the default port of HTTP out of Host.
+		allowed = append(allowed, "localhost", "127.0.0.1", "[::1]")
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, a := range allowed {
 			if strings.EqualFold(r.Host, a) {
@@ -206,6 +217,9 @@ func (s *Server) routes() http.Handler {
 			hits = []Hit{}
 		}
 		reply(w)(Hits{Hits: hits}, err)
+	})
+	mux.HandleFunc("GET "+Prefix+"version", func(w http.ResponseWriter, r *http.Request) {
+		reply(w)(Version{Version: s.Version}, nil)
 	})
 	mux.HandleFunc("GET "+Prefix, http.NotFound)
 	mux.HandleFunc("GET /-", http.NotFound)

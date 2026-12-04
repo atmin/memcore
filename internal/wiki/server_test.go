@@ -329,3 +329,25 @@ func TestSearch(t *testing.T) {
 		t.Errorf("an empty search got %d %s, and asked the backend %d times", w.Code, w.Body, len(searches))
 	}
 }
+
+// TestPort80 checks the Host check on port 80, which a browser leaves out of Host.
+func TestPort80(t *testing.T) {
+	h := (&Server{Backend: fakeBackend{}, Port: 80}).Handler()
+	for host, want := range map[string]int{"localhost": 200, "127.0.0.1": 200, "[::1]": 200, "localhost:80": 200, "evil.example": 403, "localhost:6362": 403} {
+		r := httptest.NewRequest("GET", "http://"+host+"/", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("the host %s got %d, want %d", host, w.Code, want)
+		}
+	}
+	// On another port, a host with no port is refused.
+	r := httptest.NewRequest("GET", "http://localhost/", nil)
+	r.Host = "localhost"
+	w := httptest.NewRecorder()
+	testServer(fakeBackend{}).Handler().ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Errorf("the host localhost on port 6362 got %d, want 403", w.Code)
+	}
+}

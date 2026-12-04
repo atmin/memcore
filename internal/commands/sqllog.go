@@ -20,7 +20,7 @@ const storeLogFile = "log.jsonl"
 
 // runStore runs a command of the SQLite store, then appends its event to the use log of the store and starts a
 // sync. The event holds no commit of git, and Run calls no keep for it: the store has no ref. Run appends nothing
-// for sync, for a quiet call, in a session of a reflect pass, and when the folder of the store does not exist after
+// for sync and serve, for a quiet call, in a session of a reflect pass, and when the folder of the store does not exist after
 // the command. A session of a reflect pass starts no sync either. A failed append or start warns, and keeps the
 // result of the command. For a late call, Run returns no error and prints no warning.
 func runStore(env Env, name string, args []string, run func(Env, []string) error) error {
@@ -43,7 +43,7 @@ func runStore(env Env, name string, args []string, run func(Env, []string) error
 	if late {
 		warnings = io.Discard
 	}
-	if name != "sync" && !(late && e.quiet) {
+	if name != "sync" && name != "serve" && !(late && e.quiet) {
 		e.Time = time.Now().UTC().Format(time.RFC3339)
 		e.Outcome = "ok"
 		if err != nil {
