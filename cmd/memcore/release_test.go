@@ -46,7 +46,7 @@ func TestReleaseWorkflow(t *testing.T) {
 		"tags: ['v*']",
 		"CGO_ENABLED=0",
 		"darwin/arm64", "darwin/amd64", "linux/arm64", "linux/amd64",
-		"-tags nonative", "-glibc", "-static",
+		`-o "$RUNNER_TEMP/dist/memcore-$os-$arch"`,
 		"SHA256SUMS",
 		versionFlag + "${GITHUB_REF_NAME}",
 		"actions/checkout@", "actions/setup-go@",
@@ -55,6 +55,11 @@ func TestReleaseWorkflow(t *testing.T) {
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("release.yml holds no %q", want)
+		}
+	}
+	for _, gone := range []string{"nonative", "-glibc", "-static", "native window"} {
+		if strings.Contains(text, gone) {
+			t.Errorf("release.yml holds %q, which the one static build of each target dropped", gone)
 		}
 	}
 	checkHomebrewJob(t, text)
@@ -158,8 +163,8 @@ const homebrewScript = "../../.github/scripts/homebrew-formula"
 var homebrewTargets = []struct{ os, cpu, asset, arch string }{
 	{"macos", "arm", "memcore-darwin-arm64", "arm64"},
 	{"macos", "intel", "memcore-darwin-amd64", "x86_64"},
-	{"linux", "arm", "memcore-linux-arm64-glibc", "arm64"},
-	{"linux", "intel", "memcore-linux-amd64-glibc", "x86_64"},
+	{"linux", "arm", "memcore-linux-arm64", "arm64"},
+	{"linux", "intel", "memcore-linux-amd64", "x86_64"},
 }
 
 // homebrewDigest is the fixture digest of target i. Each target has its own.
@@ -210,6 +215,9 @@ func testHomebrewFormulaPinsEachTarget(t *testing.T) {
 			out, stderr, err := runHomebrewFormula(t, tt.tag, homebrewSums())
 			if err != nil {
 				t.Fatalf("homebrew-formula: %v\n%s", err, stderr)
+			}
+			if !strings.Contains(out, "application of the wiki") || strings.Contains(out, "glibc") {
+				t.Errorf("the caveats name no application of the wiki, or the formula names glibc:\n%s", out)
 			}
 			if tt.version != "" && !strings.Contains(out, "version "+tt.version+"\n") {
 				t.Errorf("the formula holds no version %s:\n%s", tt.version, out)

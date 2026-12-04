@@ -4,7 +4,7 @@
 # Prints the Homebrew formula of a memcore release: homebrew-formula TAG SHA256SUMS
 # TAG is a stable tag of the release workflow: a v, then a version with no hyphen, slash or whitespace. SHA256SUMS is the file
 # of that release, in the format of sha256sum. The formula pins the URL and the SHA-256 of each executable
-# that Homebrew installs. The static Linux builds are not among them.
+# that Homebrew installs: the one static build of each system and processor.
 # The script prints nothing, and exits 1, when the tag or any required digest is invalid.
 # It uses the standard library only, so it runs on the Ruby of macOS and of the runners.
 
@@ -15,8 +15,8 @@ require "erb"
 TARGETS = [
   { os: "macos", cpu: "arm", asset: "memcore-darwin-arm64", arch: "arm64" },
   { os: "macos", cpu: "intel", asset: "memcore-darwin-amd64", arch: "x86_64" },
-  { os: "linux", cpu: "arm", asset: "memcore-linux-arm64-glibc", arch: "arm64" },
-  { os: "linux", cpu: "intel", asset: "memcore-linux-amd64-glibc", arch: "x86_64" },
+  { os: "linux", cpu: "arm", asset: "memcore-linux-arm64", arch: "arm64" },
+  { os: "linux", cpu: "intel", asset: "memcore-linux-amd64", arch: "x86_64" },
 ].freeze
 
 RELEASES = "https://github.com/atmin/memcore/releases/download"
@@ -94,7 +94,7 @@ def formula(tag, digests)
 
       def caveats
         <<~EOS
-          To add the desktop application, run this after the installation and after each upgrade:
+          To add the application of the wiki, run this after the installation and after each upgrade:
             memcore ui --install
         EOS
       end

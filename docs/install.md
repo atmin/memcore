@@ -113,15 +113,17 @@ Run this chain. Each command runs only after the one before it succeeds.
 
 ```
 memcore init --undo && \
+  memcore ui --stop && \
   memcore ui --uninstall && \
   brew uninstall atmin/tap/memcore
 ```
 
 1. `memcore init --undo` shows the diff of the settings of Claude Code and asks. Without a memory repo, `init` changed nothing to undo, so it asks nothing, unless a hook still runs memcore.
-2. `memcore ui --uninstall` removes the application of the window.
-3. `brew uninstall atmin/tap/memcore` removes the executable.
+2. `memcore ui --stop` stops the resident memcore, which serves the wiki.
+3. `memcore ui --uninstall` removes the application of the wiki.
+4. `brew uninstall atmin/tap/memcore` removes the executable.
 
-The chain stops before step 3 when you answer no, or when a step fails. Without memcore, a hook in the settings would fail in every session. Fix the cause, then run the chain again.
+The chain stops before step 4 when you answer no, or when a step fails. Without memcore, a hook in the settings would fail in every session. Fix the cause, then run the chain again.
 
 ### Uninstall a shell install
 
@@ -131,14 +133,15 @@ Run this command.
 curl -fsSL https://memco.re/uninstall | sh
 ```
 
-The uninstall script runs `~/.local/bin/memcore`, and never another `memcore` on `PATH`. So it fits only a shell install. It does three steps.
+The uninstall script runs `~/.local/bin/memcore`, and never another `memcore` on `PATH`. So it fits only a shell install. It does four steps.
 1. It runs `memcore init --undo`, which shows the diff of the settings of Claude Code and asks. Without a memory repo, `init` changed nothing to undo, so it asks nothing, unless a hook still runs memcore.
-2. It runs `memcore ui --uninstall`, which removes the application of the window.
-3. It removes `~/.local/bin/memcore`.
+2. It runs `memcore ui --stop`, which stops the resident memcore.
+3. It runs `memcore ui --uninstall`, which removes the application of the wiki.
+4. It removes `~/.local/bin/memcore`.
 
-It stops before step 3, with memcore kept, when you answer no, or when a hook in the settings still runs memcore. Without memcore, such a hook would fail in every session. Remove the hook by hand, then run the uninstall again.
+It stops before step 4, with memcore kept, when you answer no, or when a hook in the settings still runs memcore. Without memcore, such a hook would fail in every session. Remove the hook by hand, then run the uninstall again.
 
-The uninstall script names the memory repo folder when it finishes.
+The uninstall script names the folder of the store, `$MEMCORE_HOME` or `~/.memcore`, when it finishes.
 
 ### Switch from the shell installer to Homebrew
 
