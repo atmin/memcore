@@ -226,10 +226,11 @@ var walkAllowed = map[string]string{
 	// The reader itself.
 	"internal/store/tree.go": "the reader of the working tree",
 	// The folders of Claude Code, which lie outside the memory repo.
-	"internal/commands/import.go::importAutoMemory":  "lists the project folders of Claude Code",
-	"internal/commands/import.go::importProject":     "lists the auto-memory of a project of Claude Code",
-	"internal/commands/import.go::importBlockers":    "lists the auto-memory files of Claude Code",
-	"internal/commands/snapshot.go::transcriptFiles": "lists the transcripts of Claude Code",
+	"internal/commands/import.go::importAutoMemory":        "lists the project folders of Claude Code",
+	"internal/commands/sqlsetup.go::importStoreAutoMemory": "lists the project folders of Claude Code",
+	"internal/commands/sqlsetup.go::importTodo":            "lists the auto-memory of a project of Claude Code",
+	"internal/commands/sqlsetup.go::importBlockers":        "lists the auto-memory files of Claude Code",
+	"internal/commands/snapshot.go::transcriptFiles":       "lists the transcripts of Claude Code",
 	// The folder of Codex, which lies outside the memory repo.
 	"internal/commands/snapshot.go::codexFiles": "lists the session files of Codex",
 	"internal/readers/claude.go::ProjectDirs":   "finds the directories that a project folder of Claude Code names",

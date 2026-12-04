@@ -1,16 +1,22 @@
 package commands
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/atmin/memcore/internal/readers"
 	"github.com/atmin/memcore/internal/sqlstore"
+	"github.com/atmin/memcore/internal/store"
 )
 
 // yes is an Env in dir whose person answers yes to each question.
@@ -378,5 +384,327 @@ func TestAHookReachesTheStoreWithNoInheritedVariable(t *testing.T) {
 	}
 	if got, want := readT(t, seen), "sqlite|"+dir+"|hook session-start"; got != want {
 		t.Errorf("the hook ran memcore with %q, want %q", got, want)
+	}
+}
+
+// autoMemoryHome makes a home with a Claude Code folder and the auto-memory of two projects, ~/dev/shop and
+// ~/dev/web. With leaky, ~/dev/web holds a file with a likely secret, which stays out.
+func autoMemoryHome(t *testing.T, leaky bool) (home, settings, claude string) {
+	t.Helper()
+	home = newHome(t)
+	claude = filepath.Join(home, ".claude")
+	settings = filepath.Join(claude, "settings.json")
+	writeT(t, claude, "settings.json", "{\n  \"theme\": \"dark\"\n}\n")
+	shop := mkdirT(t, filepath.Join(home, "dev", "shop"))
+	web := mkdirT(t, filepath.Join(home, "dev", "web"))
+	autoMemory(t, claude, shop, "deploy_day.md", nested("deploy_day", "Read before you deploy the shop.", "project", "s1", "Fridays. See [[ci_rules]]."))
+	autoMemory(t, claude, shop, "ci_rules.md", flat("ci-rules", "Read before you change CI.", "feedback", "Keep CI green."))
+	autoMemory(t, claude, web, "deploy.md", flat("deploy-day", "Read before you deploy the web.", "project", "Mondays."))
+	if leaky {
+		autoMemory(t, claude, web, "leaky.md", flat("leaky", "Read when you test.", "user", "token ghp_"+strings.Repeat("a1B2", 9)))
+	}
+	return home, settings, claude
+}
+
+// initAnswers runs init in home: the person answers exclusions to the question about the files left out, and yes
+// to the change of the settings. It returns the output and the questions.
+func initAnswers(t *testing.T, home string, exclusions bool) (string, []string) {
+	t.Helper()
+	var asked []string
+	confirm := func(q string) (bool, error) {
+		asked = append(asked, q)
+		if strings.Contains(q, "Leave them out") {
+			return exclusions, nil
+		}
+		return true, nil
+	}
+	out, err := runWith(t, Env{Dir: home, Confirm: confirm}, "init")
+	if err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	return out, asked
+}
+
+// autoMemoryOff reports whether the settings turn auto-memory off.
+func autoMemoryOff(t *testing.T, settings string) bool {
+	t.Helper()
+	var v map[string]any
+	if err := json.Unmarshal([]byte(readT(t, settings)), &v); err != nil {
+		t.Fatal(err)
+	}
+	return v["autoMemoryEnabled"] == false
+}
+
+// storedMemory returns the rendered head of the memory at the path p of the store in dir, and its sessions.
+func storedMemory(t *testing.T, dir, p string) (string, []string) {
+	t.Helper()
+	level, kind, name, err := sqlstore.ParsePath(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := openSQL(t, dir)
+	defer s.Close()
+	h, err := s.Head(level, kind, name)
+	if err != nil {
+		t.Fatalf("%s: %v", p, err)
+	}
+	b, err := s.Render(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := s.Sessions(h.Doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b), sessions
+}
+
+func TestStoreInitImportsAutoMemory(t *testing.T) {
+	dir := sqlEnv(t)
+	home, settings, _ := autoMemoryHome(t, false)
+	fakeMemcore(t)
+	out, asked := initAnswers(t, home, true)
+	if len(asked) != 1 {
+		t.Errorf("asked %q, want only the change of the settings", asked)
+	}
+	for _, want := range []string{"Imported 2 memories from ~/dev/shop.", "Imported 1 memory from ~/dev/web."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output =\n%s\nwant %q", out, want)
+		}
+	}
+	body, sessions := storedMemory(t, dir, "dev/shop/memories/deploy-day.md")
+	if !strings.Contains(body, "[[ci-rules]]") || !slices.Contains(sessions, "claude:s1") {
+		t.Errorf("deploy-day =\n%s\nsessions %q; want the link [[ci-rules]] and the session claude:s1", body, sessions)
+	}
+	storedMemory(t, dir, "dev/shop/memories/ci-rules.md")
+	storedMemory(t, dir, "dev/web/memories/deploy-day-web.md")
+	if !autoMemoryOff(t, settings) {
+		t.Errorf("settings =\n%s\nwant auto-memory off after a complete import", readT(t, settings))
+	}
+	rec, err := readImportRecordFile(filepath.Join(dir, autoMemoryRecord))
+	if err != nil || len(rec.Files) != 3 || len(rec.Pending) != 0 {
+		t.Errorf("record = %+v, %v; want 3 files and nothing pending", rec, err)
+	}
+
+	// A second init finds nothing new.
+	n := versionCount(t, dir)
+	_, asked = initAnswers(t, home, true)
+	if len(asked) != 0 || versionCount(t, dir) != n {
+		t.Errorf("the second init asked %q, and wrote %d versions; want nothing", asked, versionCount(t, dir)-n)
+	}
+}
+
+func TestStoreInitImportsAProjectInOneWrite(t *testing.T) {
+	sqlEnv(t)
+	home, _, _ := autoMemoryHome(t, false)
+	fakeMemcore(t)
+	writes := map[string]int{}
+	t.Cleanup(func() { applyImport = applyStore })
+	applyImport = func(s *sqlstore.Store, w *workTree, c storeChange) ([]sqlstore.Version, error) {
+		writes[c.reason]++
+		return applyStore(s, w, c)
+	}
+	initAnswers(t, home, true)
+	want := map[string]int{"init: import the auto-memory of ~/dev/shop": 1, "init: import the auto-memory of ~/dev/web": 1}
+	if !maps.Equal(writes, want) {
+		t.Errorf("writes = %v, want %v", writes, want)
+	}
+}
+
+func TestStoreInitImportsAChangedFileOnce(t *testing.T) {
+	dir := sqlEnv(t)
+	home, _, claude := autoMemoryHome(t, false)
+	fakeMemcore(t)
+	initAnswers(t, home, false)
+	n := versionCount(t, dir)
+	autoMemory(t, claude, filepath.Join(home, "dev", "shop"), "ci_rules.md", flat("ci-rules", "Read before you change CI.", "feedback", "Keep CI fast and green."))
+	out, _ := initAnswers(t, home, false)
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the second init wrote %d versions, want none", got-n)
+	}
+	if !strings.Contains(out, "ci_rules.md: it changed since its import") {
+		t.Errorf("output =\n%s\nwant the changed file named", out)
+	}
+	if body, _ := storedMemory(t, dir, "dev/shop/memories/ci-rules.md"); strings.Contains(body, "fast") {
+		t.Errorf("ci-rules =\n%s\nwant the first import", body)
+	}
+}
+
+func TestStoreInitLeavesAutoMemoryOnWhileAFileIsOut(t *testing.T) {
+	sqlEnv(t)
+	home, settings, _ := autoMemoryHome(t, true)
+	fakeMemcore(t)
+	out, asked := initAnswers(t, home, false)
+	if len(asked) != 2 {
+		t.Errorf("asked %q, want the exclusions, then the settings", asked)
+	}
+	if !strings.Contains(out, "leaky.md") || !strings.Contains(out, "These files of auto-memory are not in the store:") {
+		t.Errorf("output =\n%s\nwant the file left out", out)
+	}
+	if strings.Contains(out, "ghp_") {
+		t.Errorf("output =\n%s\nwant no secret", out)
+	}
+	if autoMemoryOff(t, settings) {
+		t.Error("auto-memory is off while a file is out")
+	}
+	if !strings.Contains(readT(t, settings), "hook session-start") {
+		t.Error("init added no hook")
+	}
+}
+
+func TestStoreInitTurnsAutoMemoryOffAfterTheAccept(t *testing.T) {
+	dir := sqlEnv(t)
+	home, settings, claude := autoMemoryHome(t, true)
+	fakeMemcore(t)
+	initAnswers(t, home, true)
+	if !autoMemoryOff(t, settings) {
+		t.Errorf("settings =\n%s\nwant auto-memory off after the accept", readT(t, settings))
+	}
+	rec, err := readImportRecordFile(filepath.Join(dir, autoMemoryRecord))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaky := filepath.Join(claude, "projects", projectFolder(filepath.Join(home, "dev", "web")), "memory", "leaky.md")
+	if o := rec.Files[leaky]; !o.Accepted || o.Path != "" {
+		t.Errorf("the record of leaky.md = %+v, want it accepted and not imported", o)
+	}
+}
+
+func TestStoreInitSettlesAProjectWrittenBeforeACrash(t *testing.T) {
+	dir := sqlEnv(t)
+	home, _, _ := autoMemoryHome(t, false)
+	fakeMemcore(t)
+	t.Cleanup(func() { applyImport = applyStore })
+	crash := errors.New("a crash")
+
+	// A crash after the write of ~/dev/shop leaves the project pending.
+	applyImport = func(s *sqlstore.Store, w *workTree, c storeChange) ([]sqlstore.Version, error) {
+		if strings.HasSuffix(c.reason, "~/dev/shop") {
+			if _, err := applyStore(s, w, c); err != nil {
+				return nil, err
+			}
+			return nil, crash
+		}
+		return nil, crash // ~/dev/web stops before its write
+	}
+	if _, err := runWith(t, yes(home), "init"); !errors.Is(err, crash) {
+		t.Fatalf("init: %v, want the crash", err)
+	}
+	rec, err := readImportRecordFile(filepath.Join(dir, autoMemoryRecord))
+	if err != nil || len(rec.Pending) != 1 {
+		t.Fatalf("record = %+v, %v; want one project pending", rec, err)
+	}
+	applyImport = applyStore
+	n := versionCount(t, dir)
+	out, _ := initAnswers(t, home, true)
+	if got := versionCount(t, dir) - n; got != 1 {
+		t.Errorf("the second init wrote %d versions, want 1, the memory of ~/dev/web\n%s", got, out)
+	}
+	if strings.Contains(out, "~/dev/shop") {
+		t.Errorf("output =\n%s\nwant no import of ~/dev/shop again", out)
+	}
+	storedMemory(t, dir, "dev/web/memories/deploy-day-web.md")
+	rec, err = readImportRecordFile(filepath.Join(dir, autoMemoryRecord))
+	if err != nil || len(rec.Files) != 3 || len(rec.Pending) != 0 {
+		t.Errorf("record = %+v, %v; want 3 files and nothing pending", rec, err)
+	}
+}
+
+func TestStoreInitReadsACopiedGitRecord(t *testing.T) {
+	dir := sqlEnv(t)
+	home, settings, claude := autoMemoryHome(t, false)
+	fakeMemcore(t)
+	files := map[string]any{}
+	for _, f := range []struct{ project, file, path string }{
+		{"shop", "deploy_day.md", "dev/shop/memories/deploy-day.md"},
+		{"shop", "ci_rules.md", "dev/shop/memories/ci-rules.md"},
+		{"web", "deploy.md", "dev/web/memories/deploy-day-web.md"},
+	} {
+		p := filepath.Join(claude, "projects", projectFolder(filepath.Join(home, "dev", f.project)), "memory", f.file)
+		sum := sha256.Sum256([]byte(readT(t, p)))
+		files[p] = map[string]any{"hash": hex.EncodeToString(sum[:]), "path": f.path}
+	}
+	b, err := json.MarshalIndent(map[string]any{"files": files}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeT(t, dir, autoMemoryRecord, string(b))
+	out, _ := initAnswers(t, home, false)
+	if strings.Contains(out, "Imported") || versionCount(t, dir) != 1 {
+		t.Errorf("output =\n%s\nwant no import, and only the voice skill", out)
+	}
+	if !autoMemoryOff(t, settings) {
+		t.Error("auto-memory stays on after a complete import of the git store")
+	}
+}
+
+func TestStoreInitRetriesAProjectThatStoppedBeforeItsWrite(t *testing.T) {
+	dir := sqlEnv(t)
+	home, _, _ := autoMemoryHome(t, false)
+	fakeMemcore(t)
+	t.Cleanup(func() { applyImport = applyStore })
+	crash := errors.New("a crash")
+	applyImport = func(*sqlstore.Store, *workTree, storeChange) ([]sqlstore.Version, error) { return nil, crash }
+	if _, err := runWith(t, yes(home), "init"); !errors.Is(err, crash) {
+		t.Fatalf("init: %v, want the crash", err)
+	}
+	applyImport = applyStore
+	out, _ := initAnswers(t, home, true)
+	if !strings.Contains(out, "Imported 2 memories from ~/dev/shop.") {
+		t.Errorf("output =\n%s\nwant the import of ~/dev/shop", out)
+	}
+	storedMemory(t, dir, "dev/shop/memories/deploy-day.md")
+	storedMemory(t, dir, "dev/shop/memories/ci-rules.md")
+}
+
+func TestStoreInitImportsNoAutoMemoryIntoAStoreInConflict(t *testing.T) {
+	dir := sqlEnv(t)
+	home, _, _ := autoMemoryHome(t, false)
+	fakeMemcore(t)
+	s := openSQL(t, dir)
+	pathConflictSQL(t, s)
+	s.Close()
+	n := versionCount(t, dir)
+	_, err := runWith(t, yes(home), "init")
+	if err == nil || !strings.Contains(err.Error(), "the store has 1 conflicts, so init writes nothing") {
+		t.Errorf("init: %v, want the refusal of a store in conflict", err)
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("init wrote %d versions, want none", got-n)
+	}
+}
+
+func TestStoreInitLeavesOutAFileWhoseBodyIsPurged(t *testing.T) {
+	dir := sqlEnv(t)
+	home, settings, claude := autoMemoryHome(t, false)
+	fakeMemcore(t)
+	src := filepath.Join(claude, "projects", projectFolder(filepath.Join(home, "dev", "shop")), "memory", "ci_rules.md")
+	m, err := readers.AutoMemory(strings.NewReader(readT(t, src)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := store.Memory{Name: m.Name, Description: m.Description, Type: m.Type, Body: m.Body}.Bytes()
+	s := openSQL(t, dir)
+	v, err := s.Write(sqlstore.Change{Level: "dev/shop", Kind: "memory", Name: "ci-rules", Body: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(sqlstore.Change{Parents: []string{v.ID}, Level: "dev/shop", Kind: "memory", Name: "ci-rules", Forgotten: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Purge(v.Body, 1); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	out, _ := initAnswers(t, home, false)
+	if !strings.Contains(out, "Left out ci_rules.md: its body is purged in the store.") {
+		t.Errorf("output =\n%s\nwant ci_rules.md left out", out)
+	}
+	got, _ := storedMemory(t, dir, "dev/shop/memories/deploy-day.md")
+	if strings.Contains(got, "[[") || !strings.Contains(got, "See ci_rules.") {
+		t.Errorf("deploy-day =\n%s\nwant the link to the purged file without its brackets", got)
+	}
+	if autoMemoryOff(t, settings) {
+		t.Error("auto-memory is off while a file is out")
 	}
 }
