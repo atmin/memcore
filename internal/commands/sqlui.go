@@ -24,16 +24,24 @@ var openBrowser = ui.OpenExternal
 // memcore cannot listen, it prints the cause and the setting. With --stop, it stops the resident memcore, and
 // writes the mark, so no command starts it until the next memcore ui. Only the person runs it.
 func runSQLUI(env Env, args []string) error {
-	const usage = "usage: memcore ui [<address>] | --stop, with " + storeSwitch + "=sqlite"
+	const usage = "usage: memcore ui [<address>] | --stop | --install | --uninstall, with " + storeSwitch + "=sqlite"
 	flags := flag.NewFlagSet("ui", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	stop := flags.Bool("stop", false, "stop the resident memcore")
+	install := flags.Bool("install", false, "write the application of the wiki, which claims the scheme memcore")
+	uninstall := flags.Bool("uninstall", false, "remove the application of the wiki")
 	pos, err := parseInterleaved(flags, args)
-	if err != nil || len(pos) > 1 || (*stop && len(args) != 1) {
+	if err != nil || len(pos) > 1 || ((*stop || *install || *uninstall) && len(args) != 1) {
 		return usageErr(usage)
 	}
 	if err := guards.Agent(); err != nil {
 		return err
+	}
+	switch {
+	case *install:
+		return installWikiApp(env)
+	case *uninstall:
+		return uninstallApp(env)
 	}
 	addr := ""
 	if len(pos) == 1 {
