@@ -4,11 +4,18 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/atmin/memcore/internal/archive"
+	"github.com/atmin/memcore/internal/guards"
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 	"github.com/atmin/memcore/internal/thinking"
@@ -201,4 +208,273 @@ func groupByHeads(s *sqlstore.Store, events []Event, session, level string, corr
 		}
 	}
 	return groups, nil
+}
+
+// runSQLReflect runs reflect on the new store. A pass reads the transcripts of the archive, and the memories of the
+// store at the time of each correction. It takes its budget and its model from its flags, and reads no setting.
+func runSQLReflect(env Env, args []string) error {
+	r, err := parseReflect(args, true)
+	if err != nil {
+		return err
+	}
+	dir, err := storeDir()
+	if err != nil {
+		return err
+	}
+	// The store exists after each form of reflect, as after stats, so the use log holds its event.
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	if err := s.Close(); err != nil {
+		return fmt.Errorf("close the store: %w", err)
+	}
+	if r.answer {
+		return answerStoreReflect(env, dir, r.ids, r.with, r.reason)
+	}
+	if r.list {
+		return listStoreReflect(env, dir, r.all)
+	}
+	// A pass spends the limits of the plan of the person, and sends redacted transcripts to the provider.
+	if err := guards.Agent(); err != nil {
+		return fmt.Errorf("only the person runs a reflect pass, at a terminal: %w", err)
+	}
+	budget, model := reflectBudget, reflectModel
+	if r.budget != "" {
+		if budget, err = parseBudget(r.budget, "--budget"); err != nil {
+			return err
+		}
+	}
+	if r.model != "" {
+		model = r.model
+	}
+	unlock, ok, err := lockStoreFile(dir, reflectLock)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("a reflect pass already runs: wait until it ends")
+	}
+	defer unlock()
+
+	events, _, err := readStoreLog(dir)
+	if err != nil {
+		return err
+	}
+	records, err := readReflectFile(filepath.Join(dir, storeReflectFile))
+	if err != nil {
+		return err
+	}
+	units, err := storeUnitsNow(dir, events, records)
+	if err != nil {
+		return err
+	}
+	if len(units) == 0 {
+		fmt.Fprintln(env.Out, "No session waits for a reflect pass.")
+		return nil
+	}
+	if s, err = openStore(); err != nil {
+		return err
+	}
+	defer s.Close()
+	p := &pass{env: env, events: events, agent: reflectAgent, model: model, budget: budget}
+	return p.run(units, r.limit, records, func(u reflectUnit) error { return p.judgeStore(s, dir, u) })
+}
+
+// hasArchive reports whether the folder of the store holds an archive. No read of reflect creates one.
+func hasArchive(dir string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dir, archive.File))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the archive of transcripts: %w", err)
+	}
+	return true, nil
+}
+
+// storeUnitsNow returns the units of storeReflectUnits at the time of clock. Without an archive it returns none.
+func storeUnitsNow(dir string, events []Event, records []reflectRecord) ([]reflectUnit, error) {
+	if ok, err := hasArchive(dir); err != nil || !ok {
+		return nil, err
+	}
+	a, err := archive.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer a.Close()
+	return storeReflectUnits(a, events, records, clock())
+}
+
+// judgeStore extracts and judges one transcript of the archive, appends its record, and prints its line. It reads
+// the transcript whole, and closes the archive before it calls the agent. A transcript that left the archive gives
+// no call and no record. On an error it writes no record, so the next pass reads the transcript again.
+func (p *pass) judgeStore(s *sqlstore.Store, dir string, u reflectUnit) error {
+	a, err := archive.Open(dir)
+	if err != nil {
+		return err
+	}
+	t, lines, ok, err := a.Whole(u.File)
+	if cerr := a.Close(); err == nil && cerr != nil {
+		err = fmt.Errorf("close the archive of transcripts: %w", cerr)
+	}
+	if err != nil || !ok {
+		return err
+	}
+	found, cost, err := thinking.Extract(thinking.ExtractRequest{Transcript: archiveText(t.Header, lines), Model: p.model})
+	p.cost += cost
+	unitCost := cost
+	if err != nil {
+		return err
+	}
+	// The corrections that saw the same heads go to the judge together, with the memories of those heads.
+	groups, err := groupByHeads(s, p.events, u.Session, u.Level, found)
+	if err != nil {
+		return err
+	}
+	result := make([]reflectCorrection, len(found))
+	for _, g := range groups {
+		if g.before {
+			// memcore saw the session only after these corrections, so it does not know what memory held then.
+			for _, i := range g.indices {
+				result[i] = reflectCorrection{Time: found[i].Time, Quote: found[i].Quote, Summary: found[i].Summary, Verdict: verdictBefore}
+			}
+			continue
+		}
+		memories, err := renderMemories(s, g.heads)
+		if err != nil {
+			return err
+		}
+		memories = g.nearest(memories, p.events, u.Session)
+		findings, cost, err := thinking.Judge(thinking.JudgeRequest{Corrections: g.corrections, Memories: memories, Model: p.model})
+		p.cost += cost
+		unitCost += cost
+		if err != nil {
+			return err
+		}
+		for k, v := range verdicts(g.corrections, findings, p.events, u.Session) {
+			result[g.indices[k]] = v
+		}
+	}
+	sort.SliceStable(result, func(i, j int) bool { return result[i].Time < result[j].Time })
+	record := reflectRecord{Session: u.Session, File: u.File, Lines: len(lines), Dir: u.Dir, Level: u.Level,
+		Start: u.Start.UTC().Format(time.RFC3339), Time: clock().UTC().Format(time.RFC3339),
+		Agent: p.agent, Model: p.model, Cost: unitCost, Corrections: result}
+	if err := appendReflectFile(filepath.Join(dir, storeReflectFile), record, true); err != nil {
+		return err
+	}
+	p.count(u, record)
+	return nil
+}
+
+// listStoreReflect prints the corrections of the records of the store, as listReflect does. The path of an
+// answer is the path that its document has now. A copied turn comes from the transcripts of the archive, by key.
+func listStoreReflect(env Env, dir string, all bool) error {
+	records, err := readReflectFile(filepath.Join(dir, storeReflectFile))
+	if err != nil {
+		return err
+	}
+	answers := func() (map[string]reflectAnswer, error) {
+		return readAnswersFile(filepath.Join(dir, storeAnswersFile))
+	}
+	var a *archive.Archive
+	defer func() {
+		if a != nil {
+			a.Close()
+		}
+	}()
+	text := func(key string) (string, bool) {
+		if a == nil {
+			if ok, err := hasArchive(dir); err != nil || !ok {
+				return "", false
+			}
+			if a, err = archive.Open(dir); err != nil {
+				return "", false
+			}
+		}
+		t, lines, ok, err := a.Whole(key)
+		if err != nil || !ok {
+			return "", false // a transcript that left the archive leaves its corrections single
+		}
+		return archiveText(t.Header, lines), true
+	}
+	turns := func(corrections []judged, crossSession bool) map[int]*copiedTurn {
+		return copiedTurns(corrections, crossSession, func(c judged) string { return c.Record.File }, text)
+	}
+	return printReflectList(env, all, records, answers, storeFollower, turns)
+}
+
+// storeFollower returns the path that the document of an answer has now. An answer with no document, or with a
+// forgotten one, keeps its path as recorded.
+func storeFollower(map[string]reflectAnswer) (func(reflectAnswer) string, error) {
+	s, err := openStore()
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	idx, err := storeDocs(s)
+	if err != nil {
+		return nil, err
+	}
+	return func(a reflectAnswer) string {
+		if d := idx.docs[a.Doc]; a.Doc != "" && d != nil && d.live {
+			return d.path
+		}
+		return a.Path
+	}, nil
+}
+
+// answerStoreReflect records what happened to corrections, as answerReflect does, in answers.jsonl of the store.
+// --with takes a path that exactly one live document holds, and the answer records the id of that document.
+func answerStoreReflect(env Env, dir, idList, with, reason string) error {
+	reason = strings.Join(strings.Fields(reason), " ")
+	if with == "" && reason == "" {
+		return inputErrf("an answer needs --with <path>, --reason <text> or both: --with names the document that now holds the rule")
+	}
+	answer := reflectAnswer{Reason: reason, Answered: clock().UTC().Format(time.RFC3339)}
+	if with != "" {
+		p := path.Clean(filepath.ToSlash(with))
+		first, _, _ := strings.Cut(p, "/")
+		if path.IsAbs(p) || first == ".." || p == "." {
+			return inputErrf("--with: %s is not a path in the store", with)
+		}
+		doc, err := liveDocAt(p)
+		if err != nil {
+			return err
+		}
+		answer.Path, answer.Doc = p, doc
+	}
+	records, err := readReflectFile(filepath.Join(dir, storeReflectFile))
+	if err != nil {
+		return err
+	}
+	return writeAnswers(env, records, idList, answer, func(answers []reflectAnswer) error {
+		return appendAnswersFile(filepath.Join(dir, storeAnswersFile), answers, true)
+	})
+}
+
+// liveDocAt returns the id of the one live document at the path p of the store. It refuses a path with no live
+// document, also when a forgotten document held it, and a path that two live documents hold.
+func liveDocAt(p string) (string, error) {
+	s, err := openStore()
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	idx, err := storeDocs(s)
+	if err != nil {
+		return "", err
+	}
+	var docs []string
+	for doc := range idx.paths[p] {
+		docs = append(docs, doc)
+	}
+	slices.Sort(docs)
+	switch len(docs) {
+	case 0:
+		return "", inputErrf("--with: no document at %s: an answer after forget takes only --reason", p)
+	case 1:
+		return docs[0], nil
+	}
+	return "", inputErrf("--with: %d live documents hold %s: %s%s: move one of them to another path first", len(docs), p, docPrefix, strings.Join(docs, ", "+docPrefix))
 }

@@ -67,8 +67,8 @@ func reflectSettings(repo, budgetFlag string) (budget float64, agent, model stri
 		}
 	}
 	if text != "" {
-		if budget, err = strconv.ParseFloat(text, 64); err != nil || !(budget > 0) || math.IsInf(budget, 0) {
-			return 0, "", "", inputErrf("%s: the value %q is no amount of dollars above 0, such as 2 or 0.50", from, text)
+		if budget, err = parseBudget(text, from); err != nil {
+			return 0, "", "", err
 		}
 	}
 	if value, ok, err := setting(repo, reflectAgentKey); err != nil {
@@ -91,12 +91,42 @@ func reflectSettings(repo, budgetFlag string) (budget float64, agent, model stri
 	return budget, agent, model, nil
 }
 
-// runReflect runs one reflect pass: it extracts the corrections of each new transcript, and judges each one.
-// A pass proposes no change, commits nothing and writes only the records of the local state.
-func runReflect(env Env, args []string) error {
+// parseBudget reads the budget of a pass from text, which comes from the source from: an amount of dollars above 0.
+func parseBudget(text, from string) (float64, error) {
+	budget, err := strconv.ParseFloat(text, 64)
+	if err != nil || !(budget > 0) || math.IsInf(budget, 0) {
+		return 0, inputErrf("%s: the value %q is no amount of dollars above 0, such as 2 or 0.50", from, text)
+	}
+	return budget, nil
+}
+
+// reflectArgs holds the flags of reflect, after their checks.
+type reflectArgs struct {
+	budget, model string // as given; the model only on the new store
+	limit         int    // the most sessions of a pass, or 0 for no limit
+	list, all     bool
+	answer        bool
+	ids           string // the ids of --answer
+	with, reason  string
+}
+
+// The texts of reflect that differ between the two stores.
+const (
+	reflectUsage      = "usage: memcore reflect [--budget <dollars>] [--sessions <n>] | --list [--all] | --answer <id>[,<id>] [--with <path>] [--reason <text>]"
+	storeReflectUsage = "usage: memcore reflect [--budget <dollars>] [--model <model>] [--sessions <n>] | --list [--all] | --answer <id>[,<id>] [--with <path>] [--reason <text>]"
+)
+
+// parseReflect reads the flags of reflect, and checks how they combine. onStore adds the flag --model of the new
+// store, which --list and --answer refuse as they refuse --budget.
+func parseReflect(args []string, onStore bool) (reflectArgs, error) {
+	var r reflectArgs
 	flags := flag.NewFlagSet("reflect", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	budgetFlag := flags.String("budget", "", "the budget of the pass, in dollars at API prices")
+	modelFlag := new(string)
+	if onStore {
+		modelFlag = flags.String("model", "", "the model of the agent of the pass")
+	}
 	sessionsFlag := flags.String("sessions", "", "the most sessions that the pass judges")
 	list := flags.Bool("list", false, "list the corrections of the records, and run no pass")
 	all := flags.Bool("all", false, "with --list: also the corrections that are not open")
@@ -105,37 +135,61 @@ func runReflect(env Env, args []string) error {
 	reasonFlag := flags.String("reason", "", "the reason of an answer")
 	pos, err := parseInterleaved(flags, args)
 	if err != nil {
-		return usageErr(err.Error())
+		return r, usageErr(err.Error())
+	}
+	usage, answerOnly, listNone := reflectUsage, "no --budget, --sessions, --list or --all", "takes no --budget and no --sessions"
+	if onStore {
+		usage, answerOnly, listNone = storeReflectUsage, "no --budget, --model, --sessions, --list or --all", "takes no --budget, no --model and no --sessions"
 	}
 	if len(pos) != 0 {
-		return usageErr("usage: memcore reflect [--budget <dollars>] [--sessions <n>] | --list [--all] | --answer <id>[,<id>] [--with <path>] [--reason <text>]")
+		return r, usageErr(usage)
 	}
 	given := map[string]bool{} // also a flag with an empty value, as in --budget=
 	flags.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	r = reflectArgs{budget: *budgetFlag, model: *modelFlag, list: *list, all: *all, ids: *answerFlag, with: *withFlag, reason: *reasonFlag}
 	// An answer and a list run no agent and no pass, so an agent may run them too.
 	if given["answer"] {
-		if given["budget"] || given["sessions"] || given["list"] || given["all"] {
-			return usageErr("usage: memcore reflect --answer takes only --with and --reason: no --budget, --sessions, --list or --all")
+		if given["budget"] || given["model"] || given["sessions"] || given["list"] || given["all"] {
+			return r, usageErr("usage: memcore reflect --answer takes only --with and --reason: " + answerOnly)
 		}
-		return answerReflect(env, *answerFlag, *withFlag, *reasonFlag)
+		r.answer = true
+		return r, nil
 	}
 	if given["with"] || given["reason"] {
-		return usageErr("usage: memcore reflect --with and --reason belong to --answer <id>[,<id>]")
+		return r, usageErr("usage: memcore reflect --with and --reason belong to --answer <id>[,<id>]")
 	}
 	if given["all"] && !*list {
-		return usageErr("usage: memcore reflect --all belongs to --list")
+		return r, usageErr("usage: memcore reflect --all belongs to --list")
 	}
 	if *list {
-		if given["budget"] || given["sessions"] {
-			return usageErr("usage: memcore reflect --list takes no --budget and no --sessions, because it runs no pass")
+		if given["budget"] || given["model"] || given["sessions"] {
+			return r, usageErr("usage: memcore reflect --list " + listNone + ", because it runs no pass")
 		}
-		return listReflect(env, *all)
+		return r, nil
 	}
-	limit := 0 // no limit
 	if *sessionsFlag != "" {
-		if limit, err = strconv.Atoi(*sessionsFlag); err != nil || limit < 1 {
-			return inputErrf("--sessions: the value %q is no count of sessions, 1 or more", *sessionsFlag)
+		if r.limit, err = strconv.Atoi(*sessionsFlag); err != nil || r.limit < 1 {
+			return r, inputErrf("--sessions: the value %q is no count of sessions, 1 or more", *sessionsFlag)
 		}
+	}
+	if given["model"] && strings.TrimSpace(*modelFlag) == "" {
+		return r, inputErrf("--model: the value is empty: give a model, such as %s", reflectModel)
+	}
+	return r, nil
+}
+
+// runReflect runs one reflect pass: it extracts the corrections of each new transcript, and judges each one.
+// A pass proposes no change, commits nothing and writes only the records of the local state.
+func runReflect(env Env, args []string) error {
+	r, err := parseReflect(args, false)
+	if err != nil {
+		return err
+	}
+	if r.answer {
+		return answerReflect(env, r.ids, r.with, r.reason)
+	}
+	if r.list {
+		return listReflect(env, r.all)
 	}
 	// A pass spends the limits of the plan of the person, and sends redacted transcripts to the provider.
 	if err := guards.Agent(); err != nil {
@@ -145,7 +199,7 @@ func runReflect(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	budget, agent, model, err := reflectSettings(repo, *budgetFlag)
+	budget, agent, model, err := reflectSettings(repo, r.budget)
 	if err != nil {
 		return err
 	}
@@ -175,7 +229,16 @@ func runReflect(env Env, args []string) error {
 		return nil
 	}
 
-	p := pass{env: env, repo: repo, events: events, agent: agent, model: model, budget: budget, judged: map[string]bool{}, seen: map[[3]string]bool{}}
+	p := &pass{env: env, repo: repo, events: events, agent: agent, model: model, budget: budget}
+	return p.run(units, r.limit, records, p.judge)
+}
+
+// run judges the units in their order, and prints a line for each session and the totals of the pass. It ends at
+// the budget, after limit sessions when limit is above 0, or at the first error of judge. A correction that a
+// record of records holds counts in no total.
+func (p *pass) run(units []reflectUnit, limit int, records []reflectRecord, judge func(reflectUnit) error) error {
+	env := p.env
+	p.judged, p.seen = map[string]bool{}, map[[3]string]bool{}
 	// A correction that an earlier pass recorded counts in no total of this pass.
 	for _, c := range reflectCorrections(records) {
 		p.seen[[3]string{c.Record.Session, c.Time, c.Quote}] = true
@@ -200,9 +263,13 @@ func runReflect(env Env, args []string) error {
 			p.flush()
 		}
 		sessions[u.Session] = true
-		if err := p.judge(u); err != nil {
+		if err := judge(u); err != nil {
 			failure = err
 			break
+		}
+		// A unit that left the store gives no record, so its session takes no place among the sessions of limit.
+		if !p.judged[u.Session] {
+			delete(sessions, u.Session)
 		}
 	}
 	p.flush()
@@ -304,6 +371,14 @@ func (p *pass) judge(u reflectUnit) error {
 	if err := appendReflect(p.repo, record); err != nil {
 		return err
 	}
+	p.count(u, record)
+	return nil
+}
+
+// count takes the record of a unit into the line of its session and into the totals of the pass. A correction
+// counts once, by its session, its time and its quote.
+func (p *pass) count(u reflectUnit, record reflectRecord) {
+	result := record.Corrections
 	p.judged[u.Session] = true
 	p.line, p.lineWritten = fmt.Sprintf("%s %s %s", u.Start.UTC().Format("2006-01-02"), record.where(), short(u.Session)), true
 	// A version beside a transcript repeats the start of its session, so a correction counts once.
@@ -316,7 +391,6 @@ func (p *pass) judge(u reflectUnit) error {
 			p.lineCounts.add(c.Verdict)
 		}
 	}
-	return nil
 }
 
 // A seenGroup holds corrections that saw the same commit, in their original order.
@@ -435,6 +509,25 @@ func listReflect(env Env, all bool) error {
 	if err != nil {
 		return err
 	}
+	answers := func() (map[string]reflectAnswer, error) { return readAnswers(repo) }
+	follower := func(answers map[string]reflectAnswer) (func(reflectAnswer) string, error) {
+		return answerFollower(repo, answers)
+	}
+	blob := func(source string) (string, bool) {
+		content, err := store.Git(repo, "cat-file", "blob", source)
+		return content, err == nil // a blob that is gone leaves its corrections single
+	}
+	turns := func(corrections []judged, crossSession bool) map[int]*copiedTurn {
+		return copiedTurns(corrections, crossSession, func(c judged) string { return c.Record.Blob }, blob)
+	}
+	return printReflectList(env, all, records, answers, follower, turns)
+}
+
+// printReflectList prints the list of listReflect from the records of a store. readAnswers reads its answers, and
+// follower gives the path that the document of an answer has now. turns finds the copied turns among corrections.
+func printReflectList(env Env, all bool, records []reflectRecord, readAnswers func() (map[string]reflectAnswer, error),
+	follower func(map[string]reflectAnswer) (func(reflectAnswer) string, error),
+	turns func(corrections []judged, crossSession bool) map[int]*copiedTurn) error {
 	if len(records) == 0 {
 		fmt.Fprintln(env.Out, "No reflect pass has judged a session yet. The person runs one with memcore reflect.")
 		return nil
@@ -454,7 +547,7 @@ func listReflect(env Env, all bool) error {
 	for _, r := range records {
 		sessions[r.Session] = true
 	}
-	answers, err := readAnswers(repo)
+	answers, err := readAnswers()
 	if err != nil {
 		return err
 	}
@@ -471,7 +564,7 @@ func listReflect(env Env, all bool) error {
 		fmt.Fprintln(env.Out, "No correction is open.")
 		return nil
 	}
-	follow, err := answerFollower(repo, answers)
+	follow, err := follower(answers)
 	if err != nil {
 		return err
 	}
@@ -480,9 +573,9 @@ func listReflect(env Env, all bool) error {
 	if !all {
 		corrections = slices.DeleteFunc(corrections, func(c judged) bool { return !openCorrection(c, answers) })
 	}
-	turns := copiedTurns(repo, corrections, all)
+	copied := turns(corrections, all)
 	for i, c := range corrections {
-		if turn := turns[i]; turn != nil {
+		if turn := copied[i]; turn != nil {
 			if i == turn.members[0] { // a copied turn prints at its first member
 				printCopiedTurn(env, turn, corrections, ids, answers, follow)
 			}
@@ -560,30 +653,31 @@ func groupable(corrections []judged, indices []int, crossSession bool) bool {
 }
 
 // copiedTurns finds the turns that several of the given corrections quote on the same verified history. It
-// returns each member index with its turn. A correction with no proof is no member: a missing blob, an unclear turn
-// or another history leaves it alone. With crossSession, a group needs two distinct sessions, as in the history.
-// Otherwise it needs two corrections. Only a time that could form a group needs a transcript, and each such
-// blob is read once, for all its candidates together.
-func copiedTurns(repo string, corrections []judged, crossSession bool) map[int]*copiedTurn {
+// returns each member index with its turn. A correction with no proof is no member: a missing transcript, an unclear
+// turn or another history leaves it alone. With crossSession, a group needs two distinct sessions, as in the history.
+// Otherwise it needs two corrections. Only a time that could form a group needs a transcript. source names the
+// transcript of a correction, and text returns a transcript by that name, or false when it is gone. Each such
+// transcript is read once, for all its candidates together.
+func copiedTurns(corrections []judged, crossSession bool, source func(judged) string, text func(string) (string, bool)) map[int]*copiedTurn {
 	byTime := map[string][]int{}
 	for i, c := range corrections {
 		byTime[c.Time] = append(byTime[c.Time], i)
 	}
-	byBlob := map[string][]int{}
+	bySource := map[string][]int{}
 	for _, indices := range byTime {
 		if !groupable(corrections, indices, crossSession) {
 			continue
 		}
 		for _, i := range indices {
-			blob := corrections[i].Record.Blob
-			byBlob[blob] = append(byBlob[blob], i)
+			name := source(corrections[i])
+			bySource[name] = append(bySource[name], i)
 		}
 	}
 	proofs := map[int]turnSource{}
-	for blob, indices := range byBlob {
-		content, err := store.Git(repo, "cat-file", "blob", blob)
-		if err != nil {
-			continue // the blob is gone, so its corrections stay single
+	for name, indices := range bySource {
+		content, ok := text(name)
+		if !ok {
+			continue // the transcript is gone, so its corrections stay single
 		}
 		candidates := make([]reflectCorrection, len(indices))
 		for k, i := range indices {
@@ -729,9 +823,15 @@ func answerReflect(env Env, idList, with, reason string) error {
 	if err != nil {
 		return err
 	}
+	return writeAnswers(env, records, idList, reflectAnswer{Path: p, Reason: reason, Answered: time.Now().UTC().Format(time.RFC3339)},
+		func(answers []reflectAnswer) error { return appendAnswers(repo, answers) })
+}
+
+// writeAnswers gives each correction of the records that idList names the answer of a, with the id, the session
+// and the time of that correction. It writes the answers with write, all or none, and prints each one.
+func writeAnswers(env Env, records []reflectRecord, idList string, a reflectAnswer, write func([]reflectAnswer) error) error {
 	corrections := reflectCorrections(records)
 	all := correctionIDs(corrections)
-	now := time.Now().UTC().Format(time.RFC3339)
 	var answers []reflectAnswer
 	chosen := map[string]bool{}
 	for _, prefix := range strings.Split(idList, ",") {
@@ -762,10 +862,12 @@ func answerReflect(env Env, idList, with, reason string) error {
 		c := corrections[fits[0]]
 		if id := all[fits[0]]; !chosen[id] {
 			chosen[id] = true
-			answers = append(answers, reflectAnswer{ID: id, Session: c.Record.Session, Time: c.Time, Path: p, Reason: reason, Answered: now})
+			answer := a
+			answer.ID, answer.Session, answer.Time = id, c.Record.Session, c.Time
+			answers = append(answers, answer)
 		}
 	}
-	if err := appendAnswers(repo, answers); err != nil {
+	if err := write(answers); err != nil {
 		return err
 	}
 	shorts := shortIDs(all)

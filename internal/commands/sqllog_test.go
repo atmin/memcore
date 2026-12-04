@@ -89,6 +89,7 @@ func TestAStoreCommandLogsAnEvent(t *testing.T) {
 		{[]string{"post", "notes/none.md", "--as", "fable"}, "Is the idea good?", "error"},
 		{[]string{"wait", "notes/none.md", "--as", "fable", "--limit", "1"}, "", "error"},
 		{[]string{"stats"}, "", "ok"},
+		{[]string{"reflect", "--list"}, "", "ok"},
 		{[]string{"verify", "memories"}, "", "ok"},
 		{[]string{"review"}, "", "ok"},
 		{[]string{"accept", "abcdef123456"}, "", "error"},

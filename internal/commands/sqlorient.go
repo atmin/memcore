@@ -37,6 +37,7 @@ func storeCommands() []Command {
 		{Name: "post", Args: "<note> --as <participant> [--to <participant>] [--re <number>]", Does: "Appends a post that it reads from standard input to a note, and stores it.", Rare: true, Run: runSQLPost},
 		{Name: "wait", Args: "<note> --as <participant> [--limit <seconds>]", Does: "Blocks until a post of a note addresses the participant, then prints each unread post.", Rare: true, Run: runSQLWait},
 		{Name: "stats", Args: "[<path>]", Does: "Measures whether memory helps, per week, from the use log of the store.", More: "With a path, it counts the reads of each document under it.", Rare: true, Run: runSQLStats},
+		{Name: "reflect", Args: "[--budget <dollars>] [--model <model>] [--sessions <n>] | --list [--all] | --answer <id>[,<id>] [--with <path>] [--reason <text>]", Does: "Finds the corrections in new transcripts of the archive, and judges each one against memory.", More: "Only the person runs a pass. --list prints the open corrections, and --answer records what happened to one.", Rare: true, Run: runSQLReflect},
 		{Name: "verify", Args: "<path>", Does: "Checks a document, or every document under a path of the store, for dead references and forbidden words.", Run: runSQLVerify},
 		{Name: "review", Does: "Prints what waits for the person: each skill, script and conventions file that is not accepted, with its changed lines, and each conflict.", More: "It prints one line when nothing waits.", Run: runSQLReview},
 		{Name: "accept", Args: "<version> [<version> ...]", Does: "Accepts the versions that review lists, so orient and show print them.", More: "Only the person runs it. It takes a version id as review prints it, and accepts nothing when it refuses one.", Yours: true, Run: runSQLAccept},
@@ -92,6 +93,78 @@ the document has now. A forgotten document prints its last path and its id.
 With a path of the store, such as work/shop, it prints only the reads of each memory,
 note and plan under that path instead, most read first. It counts the whole use log. The
 path . covers the whole store.
+`,
+	"reflect": `memcore reflect [--budget <dollars>] [--model <model>] [--sessions <n>] | --list [--all] | --answer <id>[,<id>] [--with <path>] [--reason <text>]
+
+It runs one reflect pass. Only the person runs a pass, at a terminal, because a pass sends
+redacted transcripts to the provider of the agent, and spends the limits of its plan.
+
+A pass reads each transcript of the archive that it has not judged yet, or that grew since
+it judged it. It reads only a main session of Claude Code or Codex with a logged start,
+whose last line is an hour old. It skips a codex exec run. Your agent, headless, lists your
+corrections in it. Each correction gets the memories of the store at its own time, on the
+path of the session. The judge gets together the corrections that saw the same memories.
+If that path holds five memories or fewer, the judge gets them all. Otherwise, memcore
+chooses up to five matches per correction. It also includes each memory on that path that
+the session read by the last correction in the group. The pass gives each correction one
+verdict.
+
+  capture      no memory held the fact
+  retrieval    a memory held the fact, and the session did not read it
+  application  the session read the memory, and acted against it
+  stale        a memory says otherwise
+  unrelated    the correction concerns no memory
+  before       memcore saw the session only after the correction, so no agent judges it
+
+A pass proposes no change and writes no document. It ends at its budget, or after
+--sessions sessions, whichever comes first. The budget is in dollars at API prices, as the
+agent reports them: on a subscription, a pass spends the limits of the plan, and no money.
+A pass starts a session only while its cost is below the budget, and it finishes each
+session that it starts. So a pass can pass its budget by one session. Two flags change the
+defaults, and a pass reads no setting:
+
+  --budget 2        the budget of a pass, in dollars
+  --model sonnet    the model of the agent, which is claude
+
+A pass appends one record for each transcript to reflect.jsonl in the folder of the store.
+A correction of a transcript that grew counts once.
+
+--list runs no pass, and an agent may run it. It prints the open corrections, the newest
+session first, each with its id, its verdict, your words, the rule and the reason of the
+judge. A correction is open when it is a miss or a stale memory, and it has no answer.
+--list --all prints every correction, and the answer of each answered one.
+
+--list --all prints a copied turn once. A turn is one of your lines in a transcript. A
+quote is the part of that line that states the correction. Two or more distinct sessions
+form a group when they share every transcript event through the quoted turn. Each quote
+must match exactly one of your lines at the recorded time. Later events may differ. A
+correction without this proof stays single. The first line counts each correction once,
+including every correction in a group.
+
+--list groups its open corrections the same way, and two open corrections of one session
+can form a group, headed Same turn. A group of several sessions is headed Copied turn. A
+lone open correction stays flat. The learn skill counts a turn once for each rule at each
+level. A correction outside a group counts as one, provisionally. Identical wording proves
+no copy.
+
+--answer runs no pass either, and an agent may run it. It records what happened to a
+correction, by the id that --list prints, or by its first 7 digits or more. Name one or
+more correction ids. Each receives its own answer. It takes these flags:
+
+  --with <path>    the document of the store that now holds the rule
+  --reason <text>  why: for no change, or after forget removed the document
+
+--with takes a path that exactly one live document holds. An answer needs --with, --reason
+or both. A second answer replaces the first. An answer changes no document: it is a line of
+answers.jsonl in the folder of the store. --list prints the path that the document of the
+answer has now.
+
+Examples:
+
+memcore reflect --list
+memcore reflect --list --all
+memcore reflect --answer 3f9c2ab --with dev/memories/ask-before-push.md
+memcore reflect --answer 3f9c2ab,80d41e7 --reason "It concerns only its task."
 `,
 	"wait": `memcore wait <note> --as <participant> [--limit <seconds>]
 

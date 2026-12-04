@@ -2,6 +2,8 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -352,6 +354,709 @@ func TestAGitAppendKeepsTheModeOfAnExistingFile(t *testing.T) {
 		info, err := os.Stat(p)
 		if err != nil || info.Mode().Perm() != 0o644 {
 			t.Errorf("an append of the git store left %s with %v, %v; want the mode 0644", p, info.Mode(), err)
+		}
+	}
+}
+
+// passOld is the time of the first line of s-first in passFixture.
+var passOld = reflectNow.Add(-48 * time.Hour)
+
+// passMemory is the path of the memory of passFixture.
+const passMemory = "dev/memories/ask-before-push.md"
+
+// passFixture makes a store with one memory at ~/dev, and an archive with two old sessions there: s-first with
+// three lines of the person, and s-second with one. The use log holds the start of each. It returns the home, the
+// folder of the store and the version of the memory.
+func passFixture(t *testing.T) (home, dir string, memory sqlstore.Version) {
+	t.Helper()
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	home = newHome(t)
+	dir = sqlEnv(t)
+	return home, dir, passStore(t, dir)
+}
+
+// passStore fills the store in dir as passFixture says, and sets the clock to reflectNow.
+func passStore(t *testing.T, dir string) sqlstore.Version {
+	t.Helper()
+	setClock(t, reflectNow)
+	v := putVersion(t, dir, sqlstore.NewDocID(), nil, passMemory, memoryAt("Read before you push: ask the person first.", "Push only when the person asks."), passOld.Add(-time.Hour))
+	putTranscript(t, dir, "claude/p1/s-first.jsonl", claudeHeader("s-first"), personLines(passOld, "Add a retry.", "Never push without asking.", "Use small commits."))
+	putTranscript(t, dir, "claude/p1/s-second.jsonl", claudeHeader("s-second"), personLines(passOld.Add(time.Hour), "Rename the flag."))
+	writeStoreLog(t, dir, startEvent("s-first", passOld, ""), startEvent("s-second", passOld.Add(time.Hour), ""))
+	return v
+}
+
+// reflectT runs reflect with args, and fails the test on an error.
+func reflectT(t *testing.T, home string, args ...string) string {
+	t.Helper()
+	out, err := run(t, home, "", append([]string{"reflect"}, args...)...)
+	if err != nil {
+		t.Fatalf("reflect %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+// storeRecords returns the records of the store in dir.
+func storeRecords(t *testing.T, dir string) []reflectRecord {
+	t.Helper()
+	records, err := readReflectFile(filepath.Join(dir, storeReflectFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return records
+}
+
+// noAgent fails the test at any call of the agent.
+func noAgent(t *testing.T) *[]thinking.Request {
+	t.Helper()
+	fail := func(thinking.Request) (thinking.Reply, error) {
+		t.Error("a call of the agent")
+		return thinking.Reply{}, errors.New("no agent")
+	}
+	return fakeAgent(t, func(_ int, req thinking.Request) (thinking.Reply, error) { return fail(req) }, fail)
+}
+
+// wantLines checks that out holds each of lines.
+func wantLines(t *testing.T, out string, lines ...string) {
+	t.Helper()
+	for _, line := range lines {
+		if !strings.Contains(out, line) {
+			t.Errorf("the output lacks %q:\n%s", line, out)
+		}
+	}
+}
+
+func TestStoreReflectPass(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	calls := fakeAgent(t, twoCorrections(0.10), heldAndNone(0.05))
+	out := reflectT(t, home)
+	wantLines(t, out,
+		"2026-11-18 ~/dev s-first: 2 corrections: 1 capture, 1 retrieval, 0 application, 0 stale, 0 unrelated.\n",
+		"2026-11-18 ~/dev s-secon: 0 corrections.\n",
+		"Judged 2 sessions with 2 corrections: 1 capture, 1 retrieval, 0 application, 0 stale, 0 unrelated.\n",
+		"The pass cost about 0.25 dollars at API prices. No session waits.\n")
+	if len(*calls) != 3 {
+		t.Fatalf("%d calls of the agent, want 3: two extractions and one judge", len(*calls))
+	}
+	for i, req := range *calls {
+		if req.Model != "sonnet" {
+			t.Errorf("call %d uses the model %q, want sonnet", i, req.Model)
+		}
+	}
+	if in := (*calls)[1].Input; !strings.Contains(in, "Push only when the person asks.") || !strings.Contains(in, passMemory) {
+		t.Errorf("the judge does not see the memory of the session:\n%s", in)
+	}
+	records := storeRecords(t, dir)
+	if len(records) != 2 {
+		t.Fatalf("records = %+v, want 2", records)
+	}
+	first := records[0]
+	if first.Session != "s-first" || first.File != "claude/p1/s-first.jsonl" || first.Lines != 3 || first.Blob != "" || first.Agent != "claude" ||
+		first.Model != "sonnet" || first.Level != "~/dev" || first.Time != reflectNow.Format(time.RFC3339) || first.Cost < 0.149 || first.Cost > 0.151 {
+		t.Errorf("record = %+v", first)
+	}
+	if c := first.Corrections; len(c) != 2 || c[0].Verdict != verdictRetrieval || c[0].Path != passMemory || c[0].Quote != "Never push without asking." ||
+		c[1].Verdict != verdictCapture || c[0].Time != passOld.Add(time.Minute).Format(time.RFC3339) {
+		t.Errorf("corrections = %+v", c)
+	}
+	if second := records[1]; second.Session != "s-second" || second.Lines != 1 || second.Corrections == nil || len(second.Corrections) != 0 {
+		t.Errorf("record of the session without a correction = %+v", second)
+	}
+
+	// A second pass judges nothing new.
+	noAgent(t)
+	if out := reflectT(t, home); out != "No session waits for a reflect pass.\n" {
+		t.Errorf("a second pass prints:\n%s", out)
+	}
+}
+
+func TestStoreReflectGivesTheJudgeTheMemoriesOfTheTime(t *testing.T) {
+	home, dir, v := passFixture(t)
+	// The memory changes, and a new one appears, after the corrections of s-first.
+	putVersion(t, dir, v.Doc, &v, passMemory, memoryAt("Read before you push: ask the person first.", "Push only after a yes."), passOld.Add(30*time.Minute))
+	putVersion(t, dir, sqlstore.NewDocID(), nil, "dev/memories/later.md", memoryAt("Read later.", "Later."), passOld.Add(30*time.Minute))
+	var judged []string
+	fakeAgent(t, twoCorrections(0), func(req thinking.Request) (thinking.Reply, error) {
+		judged = append(judged, req.Input)
+		return heldAndNone(0)(req)
+	})
+	reflectT(t, home)
+	if len(judged) != 1 {
+		t.Fatalf("%d calls of the judge, want 1", len(judged))
+	}
+	in := judged[0]
+	if !strings.Contains(in, "Push only when the person asks.") || strings.Contains(in, "Push only after a yes.") || strings.Contains(in, "dev/memories/later.md") {
+		t.Errorf("the judge does not get the memories at the time of the corrections:\n%s", in)
+	}
+}
+
+func TestStoreReflectTellsARetrievalFromAnApplicationMiss(t *testing.T) {
+	home, dir, v := passFixture(t)
+	writeStoreLog(t, dir, startEvent("s-first", passOld, ""), startEvent("s-second", passOld.Add(time.Hour), ""),
+		Event{Time: passOld.Add(30 * time.Second).Format(time.RFC3339), Session: "s-first", Command: "show", Paths: []string{passMemory}, Docs: []string{v.Doc}, Outcome: "ok"})
+	fakeAgent(t, twoCorrections(0), heldAndNone(0))
+	out := reflectT(t, home)
+	wantLines(t, out, " ~/dev s-first: 2 corrections: 1 capture, 0 retrieval, 1 application, 0 stale, 0 unrelated.\n")
+}
+
+func TestStoreReflectJudgesNoCorrectionFromBefore(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	home := newHome(t)
+	dir := sqlEnv(t)
+	setClock(t, reflectNow)
+	putTranscript(t, dir, "claude/p1/s-early.jsonl", claudeHeader("s-early"), personLines(passOld, "Never push without asking.", "Use small commits."))
+	// memcore saw the session first after both corrections.
+	writeStoreLog(t, dir, startEvent("s-early", passOld.Add(time.Hour), ""))
+	calls := fakeAgent(t, func(int, thinking.Request) (thinking.Reply, error) {
+		return thinking.Reply{Output: []byte(`{"corrections":[{"time":"","quote":"Never push without asking.","summary":"Ask before a push."},{"time":"","quote":"Use small commits.","summary":"Commit small."}]}`)}, nil
+	}, func(thinking.Request) (thinking.Reply, error) {
+		t.Error("a call of the judge")
+		return thinking.Reply{}, errors.New("no judge")
+	})
+	out := reflectT(t, home)
+	wantLines(t, out, " ~/dev s-early: 2 corrections: 0 capture, 0 retrieval, 0 application, 0 stale, 0 unrelated, 2 before memory.\n")
+	if len(*calls) != 1 {
+		t.Errorf("%d calls of the agent, want 1: the extraction", len(*calls))
+	}
+	records := storeRecords(t, dir)
+	if len(records) != 1 || len(records[0].Corrections) != 2 || records[0].Corrections[0].Verdict != verdictBefore || records[0].Corrections[1].Verdict != verdictBefore {
+		t.Errorf("records = %+v, want two corrections before memory", records)
+	}
+}
+
+func TestStoreReflectReadsAGrownTranscriptAgain(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	fakeAgent(t, twoCorrections(0), heldAndNone(0))
+	reflectT(t, home)
+	putTranscript(t, dir, "claude/p1/s-first.jsonl", claudeHeader("s-first"), personLines(passOld, "Add a retry.", "Never push without asking.", "Use small commits.", "Run the tests first."))
+	calls := fakeAgent(t, func(_ int, req thinking.Request) (thinking.Reply, error) {
+		if !strings.Contains(req.Input, `"session":"s-first"`) {
+			t.Errorf("the pass reads another transcript again:\n%s", req.Input)
+		}
+		return thinking.Reply{Output: []byte(`{"corrections":[{"time":"","quote":"Never push without asking.","summary":"Ask before a push."},{"time":"","quote":"Use small commits.","summary":"Commit small."},{"time":"","quote":"Run the tests first.","summary":"Test first."}]}`)}, nil
+	}, func(thinking.Request) (thinking.Reply, error) {
+		return thinking.Reply{Output: []byte(`{"findings":[{"index":0,"kind":"holds","path":"` + passMemory + `","reason":"The memory says so."},{"index":1,"kind":"none","reason":"No memory holds it."},{"index":2,"kind":"none","reason":"No memory holds it."}]}`)}, nil
+	})
+	out := reflectT(t, home)
+	wantLines(t, out,
+		" ~/dev s-first: 1 correction: 1 capture, 0 retrieval, 0 application, 0 stale, 0 unrelated.\n",
+		"Judged 1 session with 1 correction: 1 capture,")
+	if len(*calls) != 2 {
+		t.Errorf("%d calls of the agent, want 2", len(*calls))
+	}
+	// The newer record of a key replaces the older one, so each correction counts once.
+	records := storeRecords(t, dir)
+	if len(records) != 2 || records[1].File != "claude/p1/s-first.jsonl" || records[1].Lines != 4 || len(records[1].Corrections) != 3 {
+		t.Errorf("records = %+v, want a newer record of s-first with 4 lines", records)
+	}
+	if n := len(reflectCorrections(records)); n != 3 {
+		t.Errorf("the records hold %d corrections, want 3", n)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, storeReflectFile)); err != nil || strings.Count(string(b), "\n") != 3 {
+		t.Errorf("reflect.jsonl holds %q, %v; want 3 lines", b, err)
+	}
+}
+
+func TestStoreReflectSkipsAJudgedTranscript(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	for _, r := range []reflectRecord{{Session: "s-first", File: "claude/p1/s-first.jsonl", Lines: 3}, {Session: "s-second", File: "claude/p1/s-second.jsonl", Lines: 1}} {
+		if err := appendReflectFile(filepath.Join(dir, storeReflectFile), r, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	noAgent(t)
+	if out := reflectT(t, home); out != "No session waits for a reflect pass.\n" {
+		t.Errorf("reflect prints:\n%s", out)
+	}
+}
+
+func TestStoreReflectSkipsATranscriptThatLeftTheArchive(t *testing.T) {
+	for _, args := range [][]string{nil, {"--sessions", "2"}} {
+		t.Run(strings.Join(append([]string{"reflect"}, args...), " "), func(t *testing.T) {
+			skipsALeftTranscript(t, args...)
+		})
+	}
+}
+
+// skipsALeftTranscript runs a pass with args, in which s-second leaves the archive. A session that left takes no
+// place among the sessions of --sessions.
+func skipsALeftTranscript(t *testing.T, args ...string) {
+	home, dir, _ := passFixture(t)
+	putTranscript(t, dir, "claude/p1/s-third.jsonl", claudeHeader("s-third"), personLines(passOld.Add(2*time.Hour), "Name it well."))
+	writeStoreLog(t, dir, startEvent("s-first", passOld, ""), startEvent("s-second", passOld.Add(time.Hour), ""), startEvent("s-third", passOld.Add(2*time.Hour), ""))
+	extract := twoCorrections(0)
+	var sessions []string
+	fakeAgent(t, func(n int, req thinking.Request) (thinking.Reply, error) {
+		h, _, _ := archive.Parse([]byte(req.Input[strings.Index(req.Input, `{"agent"`):]))
+		sessions = append(sessions, h.Session)
+		if n == 1 {
+			// s-second leaves the archive after the pass listed its units, while no pass holds the archive.
+			a, err := archive.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			if _, err := a.Remove(archive.Root("claude/p1/s-second.jsonl"), reflectNow.UnixNano()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return extract(n, req)
+	}, heldAndNone(0))
+	out := reflectT(t, home, args...)
+	if !reflect.DeepEqual(sessions, []string{"s-first", "s-third"}) {
+		t.Errorf("the extractions read %q, want s-first and s-third", sessions)
+	}
+	var got []string
+	for _, r := range storeRecords(t, dir) {
+		got = append(got, r.Session)
+	}
+	if !reflect.DeepEqual(got, []string{"s-first", "s-third"}) {
+		t.Errorf("the records are of %q, want s-first and s-third", got)
+	}
+	wantLines(t, out, "Judged 2 sessions with 2 corrections", "No session waits.\n")
+	if strings.Contains(out, "The pass stopped") {
+		t.Errorf("the pass names a stop, and it judged every session:\n%s", out)
+	}
+}
+
+func TestStoreReflectStopsAtItsBudget(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	fakeAgent(t, twoCorrections(0.20), heldAndNone(0.07))
+	out := reflectT(t, home, "--budget", "0.25")
+	wantLines(t, out, "Judged 1 session with 2 corrections", "about 0.27 dollars at API prices. 1 session waits.\n", "The pass stopped at its budget of 0.25 dollars.\n")
+	if records := storeRecords(t, dir); len(records) != 1 {
+		t.Errorf("%d records, want 1", len(records))
+	}
+}
+
+func TestStoreReflectTakesTheModelOfTheFlag(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	calls := fakeAgent(t, twoCorrections(0), heldAndNone(0))
+	reflectT(t, home, "--model", "haiku")
+	for i, req := range *calls {
+		if req.Model != "haiku" {
+			t.Errorf("call %d uses the model %q, want haiku", i, req.Model)
+		}
+	}
+	for _, r := range storeRecords(t, dir) {
+		if r.Model != "haiku" {
+			t.Errorf("record %+v, want the model haiku", r)
+		}
+	}
+}
+
+func TestStoreReflectRefusesBadFlags(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	calls := noAgent(t)
+	for _, tt := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"a budget of 0", []string{"--budget", "0"}, "--budget: the value \"0\" is no amount of dollars above 0"},
+		{"an empty model", []string{"--model="}, "--model: the value is empty"},
+		{"--model with --list", []string{"--list", "--model", "haiku"}, "--list takes no --budget, no --model and no --sessions"},
+		{"--model with --answer", []string{"--answer", "abcdef0", "--reason", "No.", "--model", "haiku"}, "--answer takes only --with and --reason: no --budget, --model,"},
+		{"an argument", []string{"now"}, "usage: memcore reflect [--budget <dollars>] [--model <model>]"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := run(t, home, "", append([]string{"reflect"}, tt.args...)...); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("err = %v, want %q", err, tt.want)
+			}
+		})
+	}
+	if len(*calls) != 0 || len(storeRecords(t, dir)) != 0 {
+		t.Errorf("a refused flag called the agent or wrote a record")
+	}
+}
+
+func TestStoreReflectReadsNoStoredSetting(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	home, repo, _ := newMemory(t)
+	gitT(t, repo, "config", "memcore.reflectbudget", "0.01")
+	gitT(t, repo, "config", "memcore.reflectmodel", "haiku")
+	gitT(t, repo, "config", "memcore.reflectagent", "llama")
+	dir := sqlEnv(t)
+	passStore(t, dir)
+	calls := fakeAgent(t, twoCorrections(0.10), heldAndNone(0.05))
+	out := reflectT(t, home)
+	wantLines(t, out, "Judged 2 sessions with 2 corrections", "No session waits.\n")
+	for i, req := range *calls {
+		if req.Model != "sonnet" {
+			t.Errorf("call %d uses the model %q, want sonnet", i, req.Model)
+		}
+	}
+}
+
+func TestStoreReflectRefusesAnAgent(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	calls := noAgent(t)
+	t.Setenv("CLAUDECODE", "1")
+	if _, err := run(t, home, "", "reflect"); err == nil || !strings.Contains(err.Error(), "only the person runs a reflect pass") {
+		t.Errorf("err = %v, want a refusal", err)
+	}
+	if len(*calls) != 0 || len(storeRecords(t, dir)) != 0 {
+		t.Errorf("an agent ran a pass")
+	}
+}
+
+func TestStoreReflectRefusesASecondPass(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	unlock, ok, err := lockStoreFile(dir, reflectLock)
+	if err != nil || !ok {
+		t.Fatalf("lock: %v, %v", ok, err)
+	}
+	defer unlock()
+	calls := noAgent(t)
+	if _, err := run(t, home, "", "reflect"); err == nil || err.Error() != "a reflect pass already runs: wait until it ends" || len(*calls) != 0 {
+		t.Errorf("err = %v with %d calls, want a refusal", err, len(*calls))
+	}
+}
+
+func TestStoreReflectKeepsTheFinishedSessionsAfterAFailure(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	fakeAgent(t, func(n int, req thinking.Request) (thinking.Reply, error) {
+		if n == 2 {
+			return thinking.Reply{Cost: 0.01}, errors.New("run the agent: the agent reports an error: Not logged in")
+		}
+		return twoCorrections(0.10)(n, req)
+	}, heldAndNone(0.05))
+	out, err := run(t, home, "", "reflect")
+	if err == nil || !strings.Contains(err.Error(), "Not logged in") || !strings.Contains(err.Error(), "keeps the sessions that it finished") {
+		t.Fatalf("err = %v, want the cause", err)
+	}
+	wantLines(t, out, "Judged 1 session with 2 corrections", "about 0.16 dollars at API prices. 1 session waits.")
+	if records := storeRecords(t, dir); len(records) != 1 || records[0].Session != "s-first" {
+		t.Errorf("records = %+v, want the first session", records)
+	}
+}
+
+func TestStoreReflectWithoutAnArchive(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	home := newHome(t)
+	dir := sqlEnv(t)
+	setClock(t, reflectNow)
+	writeStoreLog(t, dir, startEvent("s-first", passOld, ""))
+	noAgent(t)
+	if out := reflectT(t, home); out != "No session waits for a reflect pass.\n" {
+		t.Errorf("reflect prints:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, archive.File)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("reflect created the archive, or the check failed: %v", err)
+	}
+}
+
+func TestStoreReflectStartsFromNothing(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	home, repo, _ := newMemory(t)
+	if err := appendReflect(repo, reflectRecord{Session: "s-first", File: "claude/p1/s-first.jsonl", Blob: "b1", Corrections: []reflectCorrection{}}); err != nil {
+		t.Fatal(err)
+	}
+	dir := sqlEnv(t)
+	passStore(t, dir)
+	fakeAgent(t, twoCorrections(0), heldAndNone(0))
+	wantLines(t, reflectT(t, home), "Judged 2 sessions with 2 corrections")
+	if records := storeRecords(t, dir); len(records) != 2 || records[0].Session != "s-first" {
+		t.Errorf("records = %+v, want both sessions", records)
+	}
+}
+
+func TestStoreReflectFilesArePrivate(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	for _, name := range []string{storeReflectFile, storeAnswersFile} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeAgent(t, twoCorrections(0), heldAndNone(0))
+	reflectT(t, home)
+	wantPrivate(t, filepath.Join(dir, storeReflectFile))
+	c := reflectCorrections(storeRecords(t, dir))[0]
+	reflectT(t, home, "--answer", short(c.id()), "--reason", "Handled.")
+	wantPrivate(t, filepath.Join(dir, storeAnswersFile))
+}
+
+func TestStoreReflectRunsNoGit(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	fakeAgent(t, twoCorrections(0), heldAndNone(0))
+	marker := markerGit(t)
+	tmp := emptyTmp(t)
+	reflectT(t, home)
+	reflectT(t, home, "--list", "--all")
+	c := reflectCorrections(storeRecords(t, dir))[0]
+	reflectT(t, home, "--answer", short(c.id()), "--with", passMemory)
+	wantNoGit(t, marker, tmp)
+}
+
+func TestStoreReflectLogsItsEventOnANewMachine(t *testing.T) {
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	home := newHome(t)
+	dir := sqlEnv(t)
+	for _, args := range [][]string{{"--list"}, {"--answer", "abcdef0", "--reason", "No."}} {
+		run(t, home, "", append([]string{"reflect"}, args...)...)
+		if e := lastStoreEvent(t, dir); e.Command != "reflect" {
+			t.Errorf("reflect %v logs %+v, want its event", args, e)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, archive.File)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("reflect created the archive, or the check failed: %v", err)
+	}
+}
+
+func TestStoreReflectLogsItsEvent(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	fakeAgent(t, twoCorrections(0), heldAndNone(0))
+	for _, args := range [][]string{nil, {"--list"}} {
+		reflectT(t, home, args...)
+		e := lastStoreEvent(t, dir)
+		if e.Command != "reflect" || e.Outcome != "ok" || e.Paths != nil || e.Docs != nil || e.Made != nil {
+			t.Errorf("reflect %v logs %+v, want an ok reflect with no path, document or version", args, e)
+		}
+	}
+}
+
+func TestStoreReflectList(t *testing.T) {
+	home, dir, _ := passFixture(t)
+	fakeAgent(t, twoCorrections(0), heldAndNone(0))
+	reflectT(t, home)
+	// An agent may list.
+	t.Setenv("CLAUDECODE", "1")
+	calls := noAgent(t)
+	cs := reflectCorrections(storeRecords(t, dir))
+	out := reflectT(t, home, "--list")
+	want := "2 corrections in 2 judged sessions: 1 capture, 1 retrieval, 0 application, 0 stale, 0 unrelated. 2 open.\n" +
+		"\n" + short(cs[0].id()) + " 2026-11-18 12:01 ~/dev s-first: retrieval miss, " + passMemory + "\n" +
+		"  You: Never push without asking.\n  Rule: Ask before a push.\n  Why: The memory says so.\n" +
+		"\n" + short(cs[1].id()) + " 2026-11-18 12:02 ~/dev s-first: capture miss\n" +
+		"  You: Use small commits.\n  Rule: Commit small.\n  Why: No memory holds it.\n"
+	if out != want {
+		t.Errorf("--list prints:\n%s\nwant:\n%s", out, want)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("the list called the agent")
+	}
+}
+
+// turnStore makes a store with no memory, and returns its home and folder.
+func turnStore(t *testing.T) (home, dir string) {
+	t.Helper()
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	home = newHome(t)
+	dir = sqlEnv(t)
+	setClock(t, reflectNow)
+	return home, dir
+}
+
+// saveTurn stores the transcript of a session with the lines of the person texts, and a record with one
+// correction of its second line.
+func saveTurn(t *testing.T, dir, session string, start int, quote string, texts ...string) {
+	t.Helper()
+	key := "claude/p/" + session + ".jsonl"
+	putTranscript(t, dir, key, claudeHeader(session), personLines(passOld, texts...))
+	c := reflectCorrection{Time: passOld.Add(time.Minute).Format(time.RFC3339), Quote: quote, Summary: quote, Verdict: verdictCapture, Reason: "No memory holds it."}
+	r := reflectRecord{Session: session, File: key, Lines: len(texts), Level: "~/dev", Start: passOld.Add(time.Duration(start) * time.Hour).Format(time.RFC3339), Corrections: []reflectCorrection{c}}
+	if err := appendReflectFile(filepath.Join(dir, storeReflectFile), r, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStoreReflectListCopiesATurnFromTheArchive(t *testing.T) {
+	home, dir := turnStore(t)
+	const turn = "Use the project template. Include the impact."
+	saveTurn(t, dir, "s-shop", 2, "Use the project template.", "Open the file.", turn)
+	saveTurn(t, dir, "s-api", 1, "Include the impact.", "Open the file.", turn)
+	out := reflectT(t, home, "--list", "--all")
+	wantLines(t, out, "\n2026-11-18 12:01  Copied turn\n  You: "+turn+"\n", "  session s-shop: capture miss\n", "  session s-api: capture miss\n")
+}
+
+func TestStoreReflectListKeepsTwoTranscriptsApart(t *testing.T) {
+	home, dir := turnStore(t)
+	const turn = "Use the project template."
+	saveTurn(t, dir, "s-shop", 2, turn, "Open the file.", turn)
+	saveTurn(t, dir, "s-api", 1, turn, "Close the file.", turn)
+	out := reflectT(t, home, "--list", "--all")
+	if strings.Contains(out, "Copied turn") || strings.Count(out, "  You: "+turn+"\n") != 2 {
+		t.Errorf("two unrelated transcripts share a turn:\n%s", out)
+	}
+}
+
+func TestStoreReflectListOfAMissingTranscript(t *testing.T) {
+	home, dir := turnStore(t)
+	const turn = "Use the project template."
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, session := range []string{"s-shop", "s-api"} {
+		c := reflectCorrection{Time: passOld.Format(time.RFC3339), Quote: turn, Summary: turn, Verdict: verdictCapture}
+		r := reflectRecord{Session: session, File: "claude/p/" + session + ".jsonl", Lines: 2, Level: "~/dev", Corrections: []reflectCorrection{c}}
+		if err := appendReflectFile(filepath.Join(dir, storeReflectFile), r, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := reflectT(t, home, "--list", "--all")
+	if strings.Contains(out, "Copied turn") || strings.Count(out, "  You: "+turn+"\n") != 2 {
+		t.Errorf("the list of corrections with no transcript:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, archive.File)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the list created the archive, or the check failed: %v", err)
+	}
+}
+
+// judgedStore runs a pass on passFixture, and returns the home, the folder of the store, the memory and the
+// two corrections of s-first.
+func judgedStore(t *testing.T) (home, dir string, memory sqlstore.Version, cs []judged) {
+	t.Helper()
+	home, dir, memory = passFixture(t)
+	fakeAgent(t, twoCorrections(0), heldAndNone(0))
+	reflectT(t, home)
+	return home, dir, memory, reflectCorrections(storeRecords(t, dir))
+}
+
+func TestStoreReflectAnswer(t *testing.T) {
+	home, dir, _, cs := judgedStore(t)
+	a, b := short(cs[0].id()), short(cs[1].id())
+	for _, tt := range []struct {
+		name    string
+		args    []string
+		want    string
+		wantErr string
+	}{
+		{"--with", []string{"--answer", a, "--with", passMemory}, "Answered " + a + " with " + passMemory + ".\n", ""},
+		{"--reason", []string{"--answer", b, "--reason", "It concerns only its task."}, "Answered " + b + ": It concerns only its task.\n", ""},
+		{"both", []string{"--answer", a, "--with", "./" + passMemory, "--reason", "Moved."}, "Answered " + a + " with " + passMemory + ": Moved.\n", ""},
+		{"two ids", []string{"--answer", a + "," + b, "--reason", "Handled."}, "Answered " + a + ": Handled.\nAnswered " + b + ": Handled.\n", ""},
+		{"a short id", []string{"--answer", a[:6], "--reason", "No."}, "", "is too short"},
+		{"an unknown id", []string{"--answer", "0000000", "--reason", "No."}, "", "no recorded correction has the id 0000000"},
+		{"no --with and no --reason", []string{"--answer", a}, "", "an answer needs --with <path>, --reason <text> or both"},
+		{"a path outside the store", []string{"--answer", a, "--with", "../x.md"}, "", "is not a path in the store"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := run(t, home, "", append([]string{"reflect"}, tt.args...)...)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("err = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil || out != tt.want {
+				t.Errorf("reflect %v: %v\n%s\nwant:\n%s", tt.args, err, out, tt.want)
+			}
+		})
+	}
+	answers, err := readAnswersFile(filepath.Join(dir, storeAnswersFile))
+	if err != nil || len(answers) != 2 || answers[cs[0].id()].Reason != "Handled." {
+		t.Errorf("answers = %+v, %v; want two, the newest of each", answers, err)
+	}
+}
+
+func TestStoreReflectAnswerNeedsALiveDocument(t *testing.T) {
+	home, _, _, cs := judgedStore(t)
+	_, err := run(t, home, "", "reflect", "--answer", short(cs[0].id()), "--with", "dev/memories/none.md")
+	if err == nil || !strings.Contains(err.Error(), "--with: no document at dev/memories/none.md") {
+		t.Errorf("err = %v, want no document", err)
+	}
+}
+
+func TestStoreReflectAnswerRefusesAForgottenDocument(t *testing.T) {
+	home, dir, v, cs := judgedStore(t)
+	putVersion(t, dir, v.Doc, &v, passMemory, "", passOld)
+	_, err := run(t, home, "", "reflect", "--answer", short(cs[0].id()), "--with", passMemory)
+	if err == nil || !strings.Contains(err.Error(), "--with: no document at "+passMemory+": an answer after forget takes only --reason") {
+		t.Errorf("err = %v, want no document", err)
+	}
+}
+
+func TestStoreReflectAnswerRefusesASharedPath(t *testing.T) {
+	home, dir, v, cs := judgedStore(t)
+	other := putVersion(t, dir, sqlstore.NewDocID(), nil, passMemory, memoryAt("Read another.", "Another."), passOld)
+	_, err := run(t, home, "", "reflect", "--answer", short(cs[0].id()), "--with", passMemory)
+	if err == nil || !strings.Contains(err.Error(), "doc:"+v.Doc) || !strings.Contains(err.Error(), "doc:"+other.Doc) || !strings.Contains(err.Error(), "move one of them") {
+		t.Errorf("err = %v, want both ids and a move", err)
+	}
+}
+
+func TestStoreReflectAnswerRecordsItsDocument(t *testing.T) {
+	home, dir, v, cs := judgedStore(t)
+	reflectT(t, home, "--answer", short(cs[0].id()), "--with", passMemory)
+	b, err := os.ReadFile(filepath.Join(dir, storeAnswersFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a reflectAnswer
+	if err := json.Unmarshal(b, &a); err != nil || a.Doc != v.Doc || a.Path != passMemory || a.ID != cs[0].id() || a.Answered != reflectNow.Format(time.RFC3339) {
+		t.Errorf("the answer is %s, %v; want the document %s", b, err, v.Doc)
+	}
+	reflectT(t, home, "--answer", short(cs[1].id()), "--reason", "No change.")
+	if b, _ := os.ReadFile(filepath.Join(dir, storeAnswersFile)); strings.Count(string(b), `"doc"`) != 1 {
+		t.Errorf("an answer with no document holds the field doc:\n%s", b)
+	}
+}
+
+func TestStoreReflectListFollowsAMovedAnswer(t *testing.T) {
+	home, dir, v, cs := judgedStore(t)
+	reflectT(t, home, "--answer", short(cs[0].id()), "--with", passMemory)
+	putVersion(t, dir, v.Doc, &v, "dev/memories/git/ask-before-push.md", memoryAt("Read before you push: ask the person first.", "Push only when the person asks."), passOld)
+	wantLines(t, reflectT(t, home, "--list", "--all"), "  Answer: dev/memories/git/ask-before-push.md\n")
+}
+
+func TestStoreReflectListKeepsThePathOfAForgottenAnswer(t *testing.T) {
+	home, dir, v, cs := judgedStore(t)
+	reflectT(t, home, "--answer", short(cs[0].id()), "--with", passMemory)
+	putVersion(t, dir, v.Doc, &v, passMemory, "", passOld)
+	wantLines(t, reflectT(t, home, "--list", "--all"), "  Answer: "+passMemory+"\n")
+}
+
+func TestStoreHelpListsReflect(t *testing.T) {
+	home := newHome(t)
+	sqlEnv(t)
+	out, err := run(t, home, "", "help")
+	if err != nil {
+		t.Fatalf("help: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "\n  memcore reflect [--budget <dollars>] [--model <model>] [--sessions <n>] | --list [--all] | --answer <id>[,<id>] [--with <path>] [--reason <text>] Finds the corrections") {
+		t.Errorf("help does not list reflect:\n%s", out)
+	}
+	if i, j := strings.Index(out, "memcore stats"), strings.Index(out, "memcore reflect"); i < 0 || j < i {
+		t.Errorf("help does not list reflect after stats:\n%s", out)
+	}
+}
+
+func TestStoreOrientLeavesOutReflect(t *testing.T) {
+	home := newHome(t)
+	sqlEnv(t)
+	out, err := run(t, home, "", "orient")
+	if err != nil {
+		t.Fatalf("orient: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "memcore reflect") {
+		t.Errorf("orient lists reflect:\n%s", out)
+	}
+}
+
+func TestStoreHelpOfReflectNamesNoBranch(t *testing.T) {
+	home := newHome(t)
+	sqlEnv(t)
+	for _, args := range [][]string{{"help", "reflect"}, {"reflect", "--help"}} {
+		out, err := run(t, home, "", args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		if !strings.HasPrefix(out, "memcore reflect [--budget <dollars>] [--model <model>]") {
+			t.Errorf("%v prints another help:\n%s", args, out)
+		}
+		for _, word := range []string{"branch", "commit", "git config"} {
+			if strings.Contains(strings.ToLower(out), word) {
+				t.Errorf("%v names %q:\n%s", args, word, out)
+			}
+		}
+		for _, word := range []string{"archive", "reflect.jsonl", "answers.jsonl", "--model"} {
+			if !strings.Contains(out, word) {
+				t.Errorf("%v does not name %q:\n%s", args, word, out)
+			}
 		}
 	}
 }

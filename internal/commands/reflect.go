@@ -245,6 +245,7 @@ type reflectAnswer struct {
 	Path     string `json:"path,omitempty"`   // the document that now holds the rule
 	Reason   string `json:"reason,omitempty"` // why, also for no change and for a removed document
 	Answered string `json:"answered"`         // the time of the answer
+	Doc      string `json:"doc,omitempty"`    // the id of the document of Path, on the new store
 }
 
 // answersPath is the file of the answers, in the local state.
