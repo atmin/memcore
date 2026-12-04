@@ -19,11 +19,14 @@ import (
 )
 
 // runJoin runs join with args on the store in dir, with the text stdin on standard input, and returns what it
-// printed and its error.
+// printed and its error. A memcore is on PATH, and the person answers yes, for a home with a folder of Claude Code.
 func runJoin(t *testing.T, dir, stdin string, args ...string) (string, error) {
 	t.Helper()
 	t.Setenv("MEMCORE_HOME", dir)
-	return run(t, t.TempDir(), stdin, append([]string{"join"}, args...)...)
+	fakeMemcore(t)
+	env := yes(t.TempDir())
+	env.In = strings.NewReader(stdin)
+	return runWith(t, env, append([]string{"join"}, args...)...)
 }
 
 // joinT runs join, fails the test on an error, and returns what it printed.
@@ -359,7 +362,7 @@ func TestJoinFetchesUntilAFetchEnds(t *testing.T) {
 	if n != puts {
 		t.Errorf("join listed live/ for %d puts, want %d", n, puts)
 	}
-	if want := fmt.Sprintf("fetched %d objects.\n", puts+1); !strings.HasSuffix(out, want) {
-		t.Errorf("join printed %q, want an end with %q", out, want)
+	if want := fmt.Sprintf("fetched %d objects.\n", puts+1); !strings.Contains(out, want) {
+		t.Errorf("join printed %q, want %q", out, want)
 	}
 }

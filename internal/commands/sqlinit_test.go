@@ -22,11 +22,13 @@ func newFolderPath(t *testing.T) string {
 	return filepath.Join(t.TempDir(), "bucket")
 }
 
-// runStoreInit runs init with args on the store in dir, and returns what it printed and its error.
+// runStoreInit runs init with args on the store in dir, and returns what it printed and its error. A memcore is on
+// PATH, and the person answers yes, for a home with a folder of Claude Code.
 func runStoreInit(t *testing.T, dir string, args ...string) (string, error) {
 	t.Helper()
 	t.Setenv("MEMCORE_HOME", dir)
-	return run(t, t.TempDir(), "", append([]string{"init"}, args...)...)
+	fakeMemcore(t)
+	return runWith(t, yes(t.TempDir()), append([]string{"init"}, args...)...)
 }
 
 // initT runs init with args on the store in dir, fails the test on an error, and returns what it printed.

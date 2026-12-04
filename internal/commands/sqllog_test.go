@@ -95,7 +95,7 @@ func TestAStoreCommandLogsAnEvent(t *testing.T) {
 		{[]string{"accept", "abcdef123456"}, "", "error"},
 		{[]string{"import"}, "", "error"},
 		{[]string{"export"}, "", "error"},
-		{[]string{"init"}, "", "error"},
+		{[]string{"init", "--bad"}, "", "error"},
 		{[]string{"join"}, "", "error"},
 		{[]string{"help"}, "", "ok"},
 		{[]string{"ui", "--bad"}, "", "error"},
@@ -310,7 +310,7 @@ func TestAnInternalSessionStartsNoSync(t *testing.T) {
 func TestACommandWithoutAStoreFolderLogsNothing(t *testing.T) {
 	home := newHome(t)
 	dir := sqlEnv(t)
-	for _, args := range [][]string{{"help"}, {"remember", "extra"}, {"init"}} {
+	for _, args := range [][]string{{"help"}, {"remember", "extra"}, {"init", "--bad"}} {
 		run(t, home, "", args...)
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {

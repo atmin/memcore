@@ -152,26 +152,13 @@ func checkApart(dir, folder string) error {
 // errLocked is the error of init and join while another sync, init or join holds the lock of the store.
 var errLocked = errors.New("another sync, init or join runs on this store: run the command again when it ends")
 
-// runSQLInit connects the store to an empty bucket. It checks that a folder lies apart from the store, takes the
-// lock of the store, and refuses a bucket that keeps versions or holds any object. On a store with no root key, it
-// creates a root key with the floor 1 and a data key with the number 1. On a store with a root key, it refills: it
-// keeps the root key, and creates a data key with the number after the highest that the store saw. It puts the key
-// object, and lists keys/ again to find a key object of another init. Then it writes root.key and the file of the
-// bucket, prints a new root key once, marks every row, and delivers.
-func runSQLInit(env Env, args []string) error {
-	cfg, err := parseBucketArgs("init", args, os.Getenv)
-	if err != nil {
-		return err
-	}
-	dir, err := storeDir()
-	if err != nil {
-		return err
-	}
-	if cfg.Folder != "" {
-		if err := checkApart(dir, cfg.Folder); err != nil {
-			return err
-		}
-	}
+// connectBucket connects the store dir to an empty bucket. It takes the lock of the store, and refuses a bucket that
+// keeps versions or holds any object. On a store with no root key, it creates a root key with the floor 1 and a
+// data key with the number 1. On a store with a root key, it refills: it keeps the root key, and creates a data key
+// with the number after the highest that the store saw. It puts the key object, and lists keys/ again to find a key
+// object of another init. Before the key, it seeds the voice skill in a store with no version. Then it writes
+// root.key and the file of the bucket, prints a new root key once, marks every row, and delivers. The caller checks that a folder lies apart from the store.
+func connectBucket(env Env, dir string, cfg bucketConfig) error {
 	unlock, ok, err := lockStoreFile(dir, syncLock)
 	if err != nil {
 		return err
@@ -207,6 +194,10 @@ func runSQLInit(env Env, args []string) error {
 		return err
 	}
 	defer st.Close()
+	// The voice skill of a new store comes before the marks of the rows, so it reaches the bucket.
+	if err := seedVoice(st, dir); err != nil {
+		return err
+	}
 	root, err := sealed.ReadRootKey(dir)
 	fresh := errors.Is(err, fs.ErrNotExist)
 	switch {

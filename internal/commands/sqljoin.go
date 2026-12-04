@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/atmin/memcore/internal/bucket"
+	"github.com/atmin/memcore/internal/guards"
 	"github.com/atmin/memcore/internal/mailbox"
 	"github.com/atmin/memcore/internal/sealed"
 	"github.com/atmin/memcore/internal/sqlstore"
@@ -21,8 +22,11 @@ const maxRootKeyInput = 4096
 // the store, takes the lock of the store, and refuses a bucket that keeps versions, and a root key that opens no
 // key object. Then it writes root.key and the file of the bucket, and fetches until a fetch ends. The rows that the
 // store held before stay undelivered, and the next sync delivers them. Last, it brings the folder files and the
-// links up to date.
+// links up to date, and sets up Claude Code. It seeds no voice skill. Only the person runs it.
 func runSQLJoin(env Env, args []string) error {
+	if err := guards.Agent(); err != nil {
+		return err
+	}
 	cfg, err := parseBucketArgs("join", args, os.Getenv)
 	if err != nil {
 		return err
@@ -40,6 +44,15 @@ func runSQLJoin(env Env, args []string) error {
 			return err
 		}
 	}
+	if err := joinBucket(env, dir, cfg, root); err != nil {
+		return err
+	}
+	return setupMachine(env, dir, false, false)
+}
+
+// joinBucket connects the store dir to the bucket of another machine with root, under the lock of the store, and
+// fetches until a fetch ends.
+func joinBucket(env Env, dir string, cfg bucketConfig, root sealed.RootKey) error {
 	unlock, ok, err := lockStoreFile(dir, syncLock)
 	if err != nil {
 		return err

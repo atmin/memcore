@@ -76,7 +76,7 @@ func TestClaudeChanges(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			add := claudeChanges(tree, "/home/a/memory", "/home/a", exe, tt.autoOff)
+			add := repoChanges(tree, "/home/a/memory", "/home/a", exe, tt.autoOff)
 			if got := len(add.Hooks) + len(add.Deny) + map[bool]int{true: 1}[add.AutoMemory != nil]; got != tt.additions {
 				t.Errorf("additions = %+v, want %d", add, tt.additions)
 			}
@@ -138,7 +138,7 @@ func TestClaudeChanges(t *testing.T) {
 			if w, ok := wantCreated[tt.name]; ok && strings.Join(add.Created, " ") != w {
 				t.Errorf("created = %q, want %q", add.Created, w)
 			}
-			if again := claudeChanges(tree, "/home/a/memory", "/home/a", exe, tt.autoOff); len(again.Hooks)+len(again.Deny)+len(again.Created) != 0 || again.AutoMemory != nil {
+			if again := repoChanges(tree, "/home/a/memory", "/home/a", exe, tt.autoOff); len(again.Hooks)+len(again.Deny)+len(again.Created) != 0 || again.AutoMemory != nil {
 				t.Errorf("a second run adds %+v, want nothing", again)
 			}
 		})
@@ -146,7 +146,7 @@ func TestClaudeChanges(t *testing.T) {
 
 	t.Run("a repo outside home", func(t *testing.T) {
 		tree, _ := parseSettings(nil)
-		add := claudeChanges(tree, "/srv/memory", "/home/a", exe, false)
+		add := repoChanges(tree, "/srv/memory", "/home/a", exe, false)
 		if add.Deny[0] != "Edit(//srv/memory/**)" {
 			t.Errorf("deny = %v, want an absolute path with //", add.Deny)
 		}
@@ -163,10 +163,10 @@ func TestApplySettings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		add := claudeChanges(tree, repo, home, exe, true)
+		add := repoChanges(tree, repo, home, exe, true)
 		var asked string
 		var out strings.Builder
-		err = applySettings(Env{Dir: home, Out: &out, Confirm: answer(yes, &asked)}, repo, settings, tree, add)
+		err = applySettings(Env{Dir: home, Out: &out, Confirm: answer(yes, &asked)}, store.StateDir(repo), settings, tree, add)
 		return out.String(), asked, err
 	}
 
@@ -233,7 +233,7 @@ func TestApplySettings(t *testing.T) {
 
 func readInitRecordT(t *testing.T, repo string) initRecord {
 	t.Helper()
-	rec, err := readInitRecord(repo)
+	rec, err := readInitRecord(store.StateDir(repo))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func TestSettingsSafety(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		add := claudeChanges(tree, "/home/a/memory", "/home/a", exe, false)
+		add := repoChanges(tree, "/home/a/memory", "/home/a", exe, false)
 		if len(add.Hooks) != 5 {
 			t.Errorf("hooks added = %v, want all five: a hook for startup alone misses the other sources", add.Hooks)
 		}
@@ -258,7 +258,7 @@ func TestSettingsSafety(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		add := claudeChanges(tree, "/home/a/memory", "/home/a", exe, false)
+		add := repoChanges(tree, "/home/a/memory", "/home/a", exe, false)
 		if len(add.Hooks) != 5 {
 			t.Errorf("hooks added = %v, want all five: the matcher of the tool hooks is Bash|Read|Grep", add.Hooks)
 		}
@@ -278,7 +278,7 @@ func TestSettingsSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out strings.Builder
-		err = applySettings(Env{Dir: home, Out: &out, Confirm: confirm}, repo, settings, tree, claudeChanges(tree, repo, home, exe, false))
+		err = applySettings(Env{Dir: home, Out: &out, Confirm: confirm}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, false))
 		return out.String(), err
 	}
 
@@ -362,7 +362,7 @@ func TestUndoSettings(t *testing.T) {
 				t.Fatal(err)
 			}
 			var asked string
-			if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, &asked)}, repo, settings, tree, claudeChanges(tree, repo, home, exe, true)); err != nil {
+			if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, &asked)}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, true)); err != nil {
 				t.Fatal(err)
 			}
 			if tt.after != nil {
@@ -380,7 +380,7 @@ func TestUndoSettings(t *testing.T) {
 			}
 			var out strings.Builder
 			asked = ""
-			undone(undoSettings(Env{Dir: home, Out: &out, Confirm: answer(true, &asked)}, repo, settings), out.String())
+			undone(undoSettings(Env{Dir: home, Out: &out, Confirm: answer(true, &asked)}, store.StateDir(repo), settings), out.String())
 			got := readT(t, settings)
 			if tt.after == nil && got != original {
 				t.Errorf("settings =\n%s\nwant the original", got)
@@ -406,7 +406,7 @@ func TestUndoSettings(t *testing.T) {
 			// A second undo finds only the conflicts, and changes nothing.
 			before := readT(t, settings)
 			out.Reset()
-			undone(undoSettings(Env{Dir: home, Out: &out, Confirm: answer(true, &asked)}, repo, settings), out.String())
+			undone(undoSettings(Env{Dir: home, Out: &out, Confirm: answer(true, &asked)}, store.StateDir(repo), settings), out.String())
 			if readT(t, settings) != before {
 				t.Error("a second undo changed the settings")
 			}
@@ -422,7 +422,7 @@ func TestUndoSettings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings, tree, claudeChanges(tree, repo, home, exe, true)); err != nil {
+		if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, true)); err != nil {
 			t.Fatal(err)
 		}
 		// Before this rule list, init denied push too, and recorded the rule.
@@ -430,10 +430,10 @@ func TestUndoSettings(t *testing.T) {
 		replaceT(t, settings, `"Bash(memcore drop *)",`, `"Bash(memcore drop *)",`+"\n      \""+old+"\",")
 		rec := readInitRecordT(t, repo)
 		rec.Deny = append(rec.Deny, old)
-		if err := writeInitRecord(repo, rec); err != nil {
+		if err := writeInitRecord(store.StateDir(repo), rec); err != nil {
 			t.Fatal(err)
 		}
-		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings); err != nil {
+		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings); err != nil {
 			t.Fatal(err)
 		}
 		if got := readT(t, settings); got != original {
@@ -452,7 +452,7 @@ func TestUndoSettings(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings, tree, claudeChanges(tree, repo, home, exe, true)); err != nil {
+			if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, true)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -471,7 +471,7 @@ func TestUndoSettings(t *testing.T) {
 		if len(rec.Hooks) != 5 || strings.Count(readT(t, settings), "hook tool") != 2 {
 			t.Errorf("record = %+v, settings =\n%s\nwant the two tool hooks added", rec, readT(t, settings))
 		}
-		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings); err != nil {
+		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings); err != nil {
 			t.Fatal(err)
 		}
 		if got := readT(t, settings); got != original {
@@ -500,7 +500,7 @@ func TestUndoSettingsSafety(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings, tree, claudeChanges(tree, repo, home, exe, true)); err != nil {
+		if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, true)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -508,7 +508,7 @@ func TestUndoSettingsSafety(t *testing.T) {
 	t.Run("containers that you had stay", func(t *testing.T) {
 		original := "{\n  \"hooks\": {},\n  \"permissions\": {\n    \"deny\": []\n  }\n}\n"
 		setup(t, original)
-		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings); err != nil {
+		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings); err != nil {
 			t.Fatal(err)
 		}
 		if got := readT(t, settings); got != original {
@@ -521,7 +521,7 @@ func TestUndoSettingsSafety(t *testing.T) {
 		err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: func(string) (bool, error) {
 			replaceT(t, settings, `"theme": "dark"`, `"theme": "light"`)
 			return true, nil
-		}}, repo, settings)
+		}}, store.StateDir(repo), settings)
 		if err == nil || !strings.Contains(err.Error(), "changed") {
 			t.Errorf("error = %v, want a refusal of settings that changed", err)
 		}

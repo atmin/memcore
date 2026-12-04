@@ -90,14 +90,14 @@ func runInit(env Env, args []string) error {
 			return err
 		}
 		if _, err := os.Stat(filepath.Join(repo, ".git")); errors.Is(err, fs.ErrNotExist) {
-			return undoWithoutRepo(env, repo, filepath.Join(claude, "settings.json"))
+			return undoWithoutRecord(env, filepath.Join(claude, "settings.json"), tilde(repo)+" does not exist, so init changed no settings to undo.")
 		}
 		unlock, err := store.LockFile(repo, "init.lock")
 		if err != nil {
 			return err
 		}
 		defer unlock()
-		return undoSettings(env, repo, filepath.Join(claude, "settings.json"))
+		return undoSettings(env, store.StateDir(repo), filepath.Join(claude, "settings.json"))
 	}
 	if len(pos) != 1 {
 		return usageErr("usage: memcore init [--dry-run] <remote>")
@@ -265,7 +265,7 @@ func setupClaude(env Env, repo string, dryRun bool) error {
 	if err != nil {
 		return err
 	}
-	add := claudeChanges(tree, repo, h, exe, complete)
+	add := repoChanges(tree, repo, h, exe, complete)
 	if !dryRun {
 		if ask := env.Confirm; add.AutoMemory != nil && ask != nil {
 			// Auto-memory may write while the person answers, and a new file would stay out of the repo.
@@ -288,7 +288,7 @@ func setupClaude(env Env, repo string, dryRun bool) error {
 				return true, nil
 			}
 		}
-		return applySettings(env, repo, settings, tree, add)
+		return applySettings(env, store.StateDir(repo), settings, tree, add)
 	}
 	diff, err := settingsDiff(old, tree.encode(), tilde(settings))
 	if err != nil || diff == "" {
@@ -296,6 +296,16 @@ func setupClaude(env Env, repo string, dryRun bool) error {
 	}
 	fmt.Fprintf(env.Out, "A dry run changes no setting. init would change %s as below:\n%s", tilde(settings), diff)
 	return nil
+}
+
+// repoChanges is claudeChanges for the memory repo repo. A memory repo other than ~/memory goes into each hook
+// command, and the deny rules keep an agent away from the repo, drop, recover and ui.
+func repoChanges(tree *jsonNode, repo, home, exe string, autoOff bool) initRecord {
+	prefix := ""
+	if filepath.Clean(repo) != filepath.Join(home, "memory") {
+		prefix = "MEMCORE_REPO=" + shellQuote(repo) + " "
+	}
+	return claudeChanges(tree, prefix, denyRules(repo, home, "drop", "recover", "ui"), exe, autoOff)
 }
 
 // create makes a new memory repo with the voice skill, the root index and the .gitignore, and commits them.
