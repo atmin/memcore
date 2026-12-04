@@ -36,6 +36,9 @@ func sqlCommand(name string) (func(Env, []string) error, bool) {
 	if name == "hook" {
 		return runSQLHook, true // no list names it: only a hook of an agent runs it
 	}
+	if name == "serve" {
+		return runSQLServe, true // no list names it: a command or memcore ui starts the resident memcore
+	}
 	for _, c := range storeCommands() {
 		if c.Name == name {
 			return c.Run, true

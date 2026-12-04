@@ -3,23 +3,31 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
 // syncStarts records the starts of a sync in the background until the end of the test, and returns them. Each
-// start is the folder of the store and the arguments.
+// start is the folder of the store and the arguments. It records no start of the resident memcore, which
+// serveStarts records.
 func syncStarts(t *testing.T, fail error) *[]string {
 	t.Helper()
 	var starts []string
 	old := startStoreBackground
 	startStoreBackground = func(dir string, args ...string) error {
+		if len(args) > 0 && args[0] == "serve" {
+			return nil
+		}
 		starts = append(starts, dir+" "+strings.Join(args, " "))
 		return fail
 	}
@@ -65,7 +73,9 @@ func TestACommandStartsASync(t *testing.T) {
 		{[]string{"accept", "abcdef123456"}, ""},
 		{[]string{"import", tree}, ""},
 		{[]string{"export", filepath.Join(t.TempDir(), "export")}, ""},
+		{[]string{"ui", "--stop"}, ""},
 	}
+	t.Setenv("CLAUDECODE", "") // only the person runs ui
 	listed := map[string]bool{}
 	for _, c := range storeCommands() {
 		listed[c.Name] = true
@@ -336,5 +346,272 @@ func TestACommandStartsSyncForAnUnreadableFolderOfTranscripts(t *testing.T) {
 	}
 	if want := []string{dir + " sync"}; !reflect.DeepEqual(*starts, want) {
 		t.Errorf("orient with a folder of Claude Code that fails to read started %v, want %v", *starts, want)
+	}
+}
+
+// serveStarts records the starts of the resident memcore in the background until the end of the test, and returns
+// them. Each start is the folder of the store. It records no start of a sync.
+func serveStarts(t *testing.T) *[]string {
+	t.Helper()
+	var starts []string
+	old := startStoreBackground
+	startStoreBackground = func(dir string, args ...string) error {
+		if len(args) > 0 && args[0] == "serve" {
+			starts = append(starts, dir)
+		}
+		return nil
+	}
+	t.Cleanup(func() { startStoreBackground = old })
+	return &starts
+}
+
+func TestAutoServe(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	t.Setenv("MEMCORE_PORT", strconv.Itoa(freePort(t)))
+	tree := t.TempDir()
+	writeT(t, tree, "memory/memories/fact.md", memoryText("fact", "Read when you need a fact.", "A fact."))
+	tests := []struct {
+		args  []string
+		stdin string
+		start bool
+	}{
+		{[]string{"import", tree}, "", true},
+		{[]string{"orient"}, "", true},
+		{[]string{"show", "memory/memories/fact.md"}, "", true},
+		{[]string{"search", "--memory", "fact"}, "", true},
+		{[]string{"remember", "--new"}, memoryText("other", "Read when you need another fact.", "Another fact."), true},
+		{[]string{"stats"}, "", true},
+		{[]string{"review"}, "", true},
+		{[]string{"show", "memory/memories/missing.md"}, "", false}, // a command that fails starts nothing
+		{[]string{"help"}, "", false},
+		{[]string{"show", "--help"}, "", false},
+		{[]string{"sync"}, "", false},
+		{[]string{"hook", "tool"}, "{}", false},
+	}
+	for _, tt := range tests {
+		starts := serveStarts(t)
+		os.Remove(filepath.Join(dir, serveStarted)) // each case starts outside the wait of 30 seconds
+		out, err := run(t, home, tt.stdin, tt.args...)
+		if tt.start && err != nil {
+			t.Errorf("%v: %v\n%s", tt.args, err, out)
+		}
+		want := 0
+		if tt.start {
+			want = 1
+		}
+		if len(*starts) != want || (want == 1 && (*starts)[0] != dir) {
+			t.Errorf("%v started the resident memcore %q, want %d start in %s", tt.args, *starts, want, dir)
+		}
+	}
+	// A store folder with no database gets no resident memcore.
+	t.Setenv("MEMCORE_HOME", t.TempDir())
+	starts := serveStarts(t)
+	run(t, home, "", "help")
+	run(t, home, "", "ui", "--bad")
+	if len(*starts) != 0 {
+		t.Errorf("a command with no store started %q", *starts)
+	}
+}
+
+// fakeResident holds serve.lock and serve.pid of the store in dir, and answers /-/version on the port of
+// MEMCORE_PORT with version and store after delay, as a resident memcore does. killResident ends it and records the
+// process id.
+func fakeResident(t *testing.T, dir, version, store string, delay time.Duration) *[]int {
+	t.Helper()
+	unlock, ok, err := lockStoreFile(dir, serveLock)
+	if err != nil || !ok {
+		t.Fatalf("hold serve.lock: %v, %v", ok, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, servePID), []byte("4242\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(os.Getenv("MEMCORE_PORT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(delay)
+		fmt.Fprintf(w, `{"version":%q,"store":%q}`, version, store)
+	})}
+	go srv.Serve(ln)
+	var killed []int
+	var once sync.Once
+	end := func() {
+		once.Do(func() {
+			srv.Close()
+			unlock()
+		})
+	}
+	old := killResident
+	killResident = func(pid int) error {
+		killed = append(killed, pid)
+		end()
+		return nil
+	}
+	t.Cleanup(func() {
+		killResident = old
+		end()
+	})
+	return &killed
+}
+
+// serveHere runs serve in the test process until it ends, or until stop is closed, and returns its error.
+func serveHere(t *testing.T, stop chan os.Signal) error {
+	t.Helper()
+	old := serveSignals
+	serveSignals = func() (<-chan os.Signal, func()) { return stop, func() {} }
+	t.Cleanup(func() { serveSignals = old })
+	_, err := run(t, t.TempDir(), "", "serve")
+	return err
+}
+
+func TestReplacesOtherVersion(t *testing.T) {
+	dir := sqlEnv(t)
+	port := freePort(t)
+	t.Setenv("MEMCORE_PORT", strconv.Itoa(port))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	own := storeID(dir)
+	// A resident memcore of this version stays, and so does one of another store, or one that does not answer.
+	for _, tt := range []struct {
+		name, version, store string
+		delay                time.Duration
+	}{
+		{"this version", residentVersion(), own, 0},
+		{"another store", "memcore v0.0.1 (abcdef0)", "0123456789abcdef", 0},
+		{"no answer", "memcore v0.0.1 (abcdef0)", own, 2 * time.Second},
+	} {
+		killed := fakeResident(t, dir, tt.version, tt.store, tt.delay)
+		if err := serveHere(t, make(chan os.Signal)); err != nil || len(*killed) != 0 {
+			t.Errorf("%s: serve = %v, with the stops %v, want no error and no stop", tt.name, err, *killed)
+		}
+		killResident(0) // the fake ends
+	}
+	// A resident memcore of another version stops, and the new one serves.
+	killed := fakeResident(t, dir, "memcore v0.0.1 (abcdef0)", own, 0)
+	stop := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() { done <- serveHere(t, stop) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if v, err := residentAt(port); err == nil && v.Version == residentVersion() && v.Store == own {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the new resident memcore did not answer within 10s")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stop <- os.Interrupt
+	if err := <-done; err != nil {
+		t.Errorf("serve: %v", err)
+	}
+	if !slices.Equal(*killed, []int{4242}) {
+		t.Errorf("the resident memcore of another version got the stops %v, want 4242", *killed)
+	}
+}
+
+func TestAutoServeSendsNoRequest(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	t.Setenv("MEMCORE_PORT", strconv.Itoa(freePort(t)))
+	run(t, home, "", "orient") // writes the store
+	os.Remove(filepath.Join(dir, serveStarted))
+	killed := fakeResident(t, dir, "memcore v0.0.1 (abcdef0)", storeID(dir), 3*time.Second)
+	starts := serveStarts(t)
+	began := time.Now()
+	if out, err := run(t, home, "", "orient"); err != nil {
+		t.Fatalf("orient: %v\n%s", err, out)
+	}
+	if took := time.Since(began); took > time.Second {
+		t.Errorf("orient took %s next to a slow resident memcore, want less than 1s", took)
+	}
+	if len(*starts) != 1 || len(*killed) != 0 {
+		t.Errorf("orient started %q and stopped %v, want one start of serve and no stop", *starts, *killed)
+	}
+}
+
+func TestServeAfterStop(t *testing.T) {
+	dir := sqlEnv(t)
+	port := freePort(t)
+	t.Setenv("MEMCORE_PORT", strconv.Itoa(port))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{serveStopped, servePID} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("4242\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := serveHere(t, make(chan os.Signal)); err != nil {
+		t.Errorf("serve after a stop: %v", err)
+	}
+	if _, err := residentAt(port); err == nil {
+		t.Error("serve listens after a stop")
+	}
+	// A start that took the lock before the mark removes the stale process id, so ui --stop waits for the new one.
+	os.Remove(filepath.Join(dir, serveStopped))
+	stop := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() { done <- serveHere(t, stop) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		b, err := os.ReadFile(filepath.Join(dir, servePID))
+		if err == nil && strings.TrimSpace(string(b)) == strconv.Itoa(os.Getpid()) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serve.pid holds %q, want the pid of the new resident memcore", b)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stop <- os.Interrupt
+	if err := <-done; err != nil {
+		t.Errorf("serve: %v", err)
+	}
+}
+
+func TestNoServeAfterStop(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	t.Setenv("MEMCORE_PORT", strconv.Itoa(freePort(t)))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, serveStopped), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	starts := serveStarts(t)
+	for _, args := range [][]string{{"orient"}, {"search", "--memory", "fact"}, {"stats"}} {
+		run(t, home, "", args...)
+	}
+	if len(*starts) != 0 {
+		t.Errorf("the commands after a stop started %q", *starts)
+	}
+}
+
+func TestNoServeSoonAfterStart(t *testing.T) {
+	home := newHome(t)
+	dir := sqlEnv(t)
+	t.Setenv("MEMCORE_PORT", strconv.Itoa(freePort(t)))
+	starts := serveStarts(t)
+	run(t, home, "", "orient")
+	run(t, home, "", "orient") // a start that failed: no resident memcore runs, and the mark is fresh
+	if len(*starts) != 1 {
+		t.Fatalf("two commands within 30 seconds started %d times, want once", len(*starts))
+	}
+	old := time.Now().Add(-serveEvery - time.Second)
+	if err := os.Chtimes(filepath.Join(dir, serveStarted), old, old); err != nil {
+		t.Fatal(err)
+	}
+	run(t, home, "", "orient")
+	if len(*starts) != 2 {
+		t.Errorf("a command 31 seconds after a start started %d times in all, want 2", len(*starts))
 	}
 }

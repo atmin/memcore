@@ -157,7 +157,7 @@ var storeCommandNames = []string{"orient", "show", "history", "search", "remembe
 
 // storeHelpNames are the commands of the SQLite store that help lists, in its order: those of orient, and the
 // rare ones after draft.
-var storeHelpNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "post", "wait", "stats", "reflect", "verify", "review", "accept", "import", "export", "init", "join"}
+var storeHelpNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "post", "wait", "stats", "reflect", "verify", "review", "ui", "accept", "import", "export", "init", "join"}
 
 func TestSwitchOffHidesTheCommands(t *testing.T) {
 	_, repo, _ := newMemory(t)
@@ -648,6 +648,30 @@ func TestExportAfterImportIsTheSameTree(t *testing.T) {
 		}
 		if data := readT(t, filepath.Join(dst, filepath.FromSlash(f.path))); data != f.body {
 			t.Errorf("%s: the export holds %q, want %q", f.path, data, f.body)
+		}
+	}
+}
+
+// TestImportRefusesReservedPath checks that import skips a document under -/, the prefix that the wiki keeps for
+// itself, and imports the others.
+func TestImportRefusesReservedPath(t *testing.T) {
+	newHome(t)
+	dir := sqlEnv(t)
+	tree := t.TempDir()
+	writeT(t, tree, "-/memories/hidden.md", memoryText("hidden", "Read when you need a hidden fact.", "A hidden fact."))
+	writeT(t, tree, "work/memories/fact.md", memoryText("fact", "Read when you need a fact.", "A fact."))
+	out := importT(t, tree)
+	wantCounts(t, out, map[string]int{"first versions": 1, "skipped files": 1})
+	if !strings.Contains(out, "-/memories/hidden.md") || !strings.Contains(out, "-/") {
+		t.Errorf("the report names no skip of -/memories/hidden.md:\n%s", out)
+	}
+	hs, err := openSQL(t, dir).Heads()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hs {
+		if h.Level == "-" {
+			t.Errorf("the store holds %s %s at the level -", h.Kind, h.Name)
 		}
 	}
 }

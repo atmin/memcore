@@ -123,7 +123,7 @@ func wantStoreCommands(t *testing.T, print string, want []string) {
 	if len(storeCommandNames) != 17 || strings.Join(listed, ",") != strings.Join(want, ",") {
 		t.Errorf("the print lists the commands %v, want the %d commands %v:\n%s", listed, len(want), want, print)
 	}
-	gitOnly := regexp.MustCompile(`\b(push|recover|drop|ui)\b`)
+	gitOnly := regexp.MustCompile(`\b(push|recover|drop)\b`)
 	for _, line := range strings.Split(print, "\n") {
 		if gitOnly.MatchString(line) {
 			t.Errorf("a line names a command of the git store alone: %q", line)

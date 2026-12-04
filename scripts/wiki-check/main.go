@@ -1,0 +1,125 @@
+// Command wiki-check serves a store with a hostile document in the wiki, for a check by hand in a browser. No test
+// of Go runs a browser, so a person checks that the page runs no script of a document, loads no remote image, and
+// opens the right page for a relative link, a [[name]] link and a link of the scheme memcore.
+//
+//	go run ./scripts/wiki-check
+//
+// It writes a fixture into a new store in a temporary folder, and serves it on a free port
+// of 127.0.0.1 until Ctrl-C. It prints the address and the checks. It reads and writes nothing of the person's
+// store. No test runs this command, and memcore never calls it.
+package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+
+	"github.com/atmin/memcore/internal/commands"
+	"github.com/atmin/memcore/internal/sqlstore"
+	"github.com/atmin/memcore/internal/wiki"
+)
+
+// fixture holds the memories of the level work that the check writes.
+var fixture = []struct{ name, text string }{
+	{"fact", `---
+name: fact
+description: "Read when you need a fact of the check."
+type: reference
+---
+
+A fact. The links of the hostile document lead here.
+`},
+	{"hostile", `---
+name: hostile
+description: "Read when you check the wiki against a hostile document."
+type: reference
+---
+
+<script>document.title = "PWNED by an inline script"</script>
+
+<img src="x" onerror="document.title = 'PWNED by onerror'">
+
+<iframe src="https://example.com/"></iframe>
+
+![a remote image](https://example.com/pixel.png)
+
+![a remote image with a scheme-relative address](//example.com/pixel2.png)
+
+[a link with a script](javascript:document.title='PWNED%20by%20a%20link')
+
+[a relative link](fact.md)
+
+A name link: [[fact]].
+
+[a link of the scheme](memcore:///work/memories/fact.md)
+
+[the start page of the scheme](memcore://app)
+`},
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "wiki-check: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	tmp, err := os.MkdirTemp("", "memcore-wiki-check-")
+	if err != nil {
+		return fmt.Errorf("make a temporary folder: %w", err)
+	}
+	defer os.RemoveAll(tmp)
+	// The check writes the fixture with the store itself, so it runs no command of memcore and starts no work in
+	// the background.
+	dir := filepath.Join(tmp, "store")
+	st, err := sqlstore.Open(dir)
+	if err != nil {
+		return err
+	}
+	for _, f := range fixture {
+		if _, err := st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "memory", Name: f.name, Body: []byte(f.text)}); err != nil {
+			st.Close()
+			return fmt.Errorf("write the fixture: %w", err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		return fmt.Errorf("close the store: %w", err)
+	}
+	os.Setenv("MEMCORE_STORE", "sqlite")
+	os.Setenv("MEMCORE_HOME", dir)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	base := fmt.Sprintf("http://localhost:%d", port)
+	fmt.Printf(`
+The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and Firefox, with the developer tools.
+
+1. Open %[1]s/work/memories/hostile.md.
+   The title of the tab does not start with PWNED.
+   The page shows the tags script, img and iframe as text.
+2. The network panel shows no request to example.com, and the page shows no image.
+3. The link "a link with a script" does nothing, and the title stays.
+4. The link "a relative link" opens %[1]s/work/memories/fact.md in the same tab.
+5. The name link "fact" opens %[1]s/work/memories/fact.md in the same tab.
+6. The link "a link of the scheme" opens %[1]s/work/memories/fact.md in the same tab.
+7. The link "the start page of the scheme" opens %[1]s/ in the same tab.
+8. The foot of the page shows memcore:///work/memories/hostile.md. A plain click on it reloads the page in the
+   same tab, and a drag of it to the bookmarks bar keeps memcore:///work/memories/hostile.md.
+9. %[1]s/work shows the folder, with the memories fact and hostile.
+
+Ctrl-C ends the check.
+`, base)
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt)
+	go func() {
+		<-stop
+		ln.Close()
+	}()
+	s := &wiki.Server{Backend: commands.WikiBackend(), Port: port}
+	return s.Serve(ln)
+}

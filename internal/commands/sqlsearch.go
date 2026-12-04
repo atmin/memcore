@@ -86,14 +86,38 @@ func searchMemory(env Env, words []string) error {
 		return err
 	}
 	defer s.Close()
-	heads, err := s.Heads()
+	hits, err := memoryHits(s, words)
 	if err != nil {
 		return err
+	}
+	if len(hits) == 0 {
+		_, err := fmt.Fprintln(env.Out, "No document holds every word.")
+		return err
+	}
+	var w strings.Builder
+	for _, h := range hits {
+		fmt.Fprintf(&w, "%s: %s\n", h.path, cutText(h.line))
+	}
+	_, err = fmt.Fprint(env.Out, w.String())
+	return err
+}
+
+// memoryHit is a document that holds every word of a search: its path, and the first line that matches.
+type memoryHit struct {
+	path, line string
+}
+
+// memoryHits returns each shown document of the store, of every level, whose body holds every word without regard
+// to case, in the order of ShownAt. search --memory and the wiki use it.
+func memoryHits(s *sqlstore.Store, words []string) ([]memoryHit, error) {
+	heads, err := s.Heads()
+	if err != nil {
+		return nil, err
 	}
 	// An accepted version can lie at a level where no head lies, after a move that waits.
 	accepted, err := s.Accepted()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var levels []string
 	for _, v := range append(heads, accepted...) {
@@ -103,13 +127,13 @@ func searchMemory(env Env, words []string) error {
 	}
 	shown, err := s.ShownAt(levels)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	lower := make([]string, len(words))
 	for i, word := range words {
 		lower[i] = strings.ToLower(word)
 	}
-	var w strings.Builder
+	var hits []memoryHit
 	for _, v := range shown {
 		if v.Forgotten {
 			continue
@@ -119,7 +143,7 @@ func searchMemory(env Env, words []string) error {
 			continue // a purged body, or one that has not arrived
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		line, ok := matchLine(string(body), lower)
 		if !ok {
@@ -129,14 +153,9 @@ func searchMemory(env Env, words []string) error {
 		if err != nil {
 			continue // a path that no tree holds
 		}
-		fmt.Fprintf(&w, "%s: %s\n", p, cutText(line))
+		hits = append(hits, memoryHit{p, line})
 	}
-	if w.Len() == 0 {
-		_, err := fmt.Fprintln(env.Out, "No document holds every word.")
-		return err
-	}
-	_, err = fmt.Fprint(env.Out, w.String())
-	return err
+	return hits, nil
 }
 
 // matchLine reports whether body holds every word of lower, which are in lower case, without regard to case. It

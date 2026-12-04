@@ -98,6 +98,7 @@ func TestAStoreCommandLogsAnEvent(t *testing.T) {
 		{[]string{"init"}, "", "error"},
 		{[]string{"join"}, "", "error"},
 		{[]string{"help"}, "", "ok"},
+		{[]string{"ui", "--bad"}, "", "error"},
 	}
 	listed := map[string]bool{}
 	for _, c := range storeCommands() {

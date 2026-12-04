@@ -726,7 +726,8 @@ func TestStoreStatsOnAMachineWithNoStore(t *testing.T) {
 	home, dir := statsStore(t)
 	statsT(t, home)
 	for _, name := range storeEntries(t, dir) {
-		if !slices.Contains([]string{"memory.db", "memory.db-wal", "memory.db-shm"}, name) {
+		// The marks of the resident memcore come from autoServe, after every command of the store.
+		if !slices.Contains([]string{"memory.db", "memory.db-wal", "memory.db-shm", serveLock, "serve.schedule", serveStarted}, name) {
 			t.Errorf("stats on a machine with no store wrote %s", name)
 		}
 	}

@@ -1,0 +1,319 @@
+package commands
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/url"
+	"path"
+	"slices"
+	"strings"
+
+	"github.com/atmin/memcore/internal/guards"
+	"github.com/atmin/memcore/internal/sqlstore"
+	"github.com/atmin/memcore/internal/store"
+	"github.com/atmin/memcore/internal/wiki"
+)
+
+// wikiBackend gives the wiki the content of the SQLite store. It opens the store for each request, so the
+// resident memcore holds no lock between requests.
+type wikiBackend struct{}
+
+// WikiBackend returns the backend of the wiki over the SQLite store in its folder: $MEMCORE_HOME, or ~/.memcore.
+func WikiBackend() wiki.Backend {
+	return wikiBackend{}
+}
+
+// wikiKindFolders maps each folder of a kind in a level to the kind of its lines in the index of the level.
+var wikiKindFolders = map[string]string{
+	"memories": store.KindMemories,
+	"plans":    store.KindPlans,
+	"notes":    store.KindNotes,
+	"skills":   store.KindSkills,
+	"bin":      store.KindScripts,
+}
+
+// Page returns the content at the path p of the store. It answers four kinds of path:
+//   - a document gives its text, as show prints it, with each [[name]] turned into a link to its path;
+//   - a level, or its README.md, gives the lines of its index;
+//   - a kind folder, such as dev/memcore/plans, gives the lines of that kind from the index of its level;
+//   - a topic folder, or its README.md, gives the lines of its index.
+//
+// Every other path gives wiki.ErrNotFound.
+func (wikiBackend) Page(_ context.Context, p string) (wiki.Page, error) {
+	s, err := openStore()
+	if err != nil {
+		return wiki.Page{}, err
+	}
+	defer s.Close()
+	return wikiPage(s, p)
+}
+
+// wikiPage is Page on the open store s.
+func wikiPage(s *sqlstore.Store, p string) (wiki.Page, error) {
+	if p == "" {
+		return levelPage(s, "", "")
+	}
+	if path.Clean(p) != p || strings.HasPrefix(p, "/") || slices.Contains(strings.Split(p, "/"), "..") {
+		return wiki.Page{}, notFound(p)
+	}
+	level, kind, name, err := sqlstore.ParsePath(p)
+	switch {
+	case errors.Is(err, sqlstore.ErrLevelIndex):
+		dir := path.Dir(p)
+		if dir == "." {
+			dir = ""
+		}
+		l, _ := store.LevelOf(dir)
+		return levelPage(s, dir, l)
+	case err != nil:
+		return folderPage(s, p)
+	case kind == "topic":
+		folder, topic, _ := strings.Cut(name, "/")
+		return topicPage(s, path.Dir(p), level, folder, topic)
+	}
+	return docPage(s, p, level)
+}
+
+// notFound is the error of a path that holds nothing for the wiki.
+func notFound(p string) error {
+	return fmt.Errorf("no document and no folder at %s: %w", p, wiki.ErrNotFound)
+}
+
+// docPage returns the document at the path p of the level, as show prints it: the accepted version of a kind that
+// waits, with each version that waits, and each head of a document in conflict. A forgotten document gives
+// wiki.ErrNotFound.
+func docPage(s *sqlstore.Store, p, level string) (wiki.Page, error) {
+	var out bytes.Buffer
+	if l, kind, name, err := sqlstore.ParsePath(p); err == nil && sqlstore.Waits(kind) {
+		_, done, err := showWaitingAt(&out, s, p, l, kind, name)
+		if err != nil {
+			return wiki.Page{}, err
+		}
+		if done {
+			return docText(s, p, level, out.String())
+		}
+	}
+	doc, err := findDoc(s, docArg{arg: p, path: p})
+	if isInput(err) {
+		return wiki.Page{}, fmt.Errorf("%v: %w", err, wiki.ErrNotFound)
+	}
+	if err != nil {
+		return wiki.Page{}, err
+	}
+	heads, err := docHeads(s, doc)
+	if err != nil {
+		return wiki.Page{}, err
+	}
+	switch {
+	case len(heads) == 1 && heads[0].Forgotten:
+		return wiki.Page{}, notFound(p)
+	case len(heads) == 1:
+		if err := printVersion(&out, s, heads[0]); err != nil {
+			return wiki.Page{}, err
+		}
+	default:
+		fmt.Fprintf(&out, "%s is in conflict: its document %s has %d heads. A version that names all of them as parents ends the conflict.\n",
+			p, doc, len(heads))
+		if err := writeHeads(&out, s, heads); err != nil {
+			return wiki.Page{}, err
+		}
+	}
+	return docText(s, p, level, out.String())
+}
+
+// docText returns the page of a document with the text, with each [[name]] turned into a link to its path.
+func docText(s *sqlstore.Store, p, level, text string) (wiki.Page, error) {
+	names, err := memoryPaths(s)
+	if err != nil {
+		return wiki.Page{}, err
+	}
+	text = guards.NameLinks(text, func(name string) (string, bool) {
+		target, ok := nearestMemory(names[name], level)
+		return wikiHref(target), ok
+	})
+	return wiki.Page{Path: p, Kind: wiki.KindDocument, Text: text}, nil
+}
+
+// namedMemory is the path of a memory, and its level.
+type namedMemory struct {
+	level, path string
+}
+
+// memoryPaths returns the path of each live memory of the store, by its name: the last part of its name, as a
+// [[name]] link names it.
+func memoryPaths(s *sqlstore.Store) (map[string][]namedMemory, error) {
+	hs, err := s.Heads()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]namedMemory{}
+	for _, h := range hs {
+		if h.Forgotten || h.Kind != "memory" {
+			continue
+		}
+		p, err := sqlstore.PathOf(h.Level, h.Kind, h.Name)
+		if err != nil {
+			continue
+		}
+		name := path.Base(h.Name)
+		if !slices.Contains(out[name], namedMemory{h.Level, p}) {
+			out[name] = append(out[name], namedMemory{h.Level, p})
+		}
+	}
+	return out, nil
+}
+
+// nearestMemory returns the path of the memory of candidates that lies nearest to level: in the level itself, or
+// in the nearest level above it. Without such a memory, it takes the first path in order.
+func nearestMemory(candidates []namedMemory, level string) (string, bool) {
+	if len(candidates) == 0 {
+		return "", false
+	}
+	best, depth := "", -1
+	for _, c := range candidates {
+		if c.level != "" && c.level != level && !strings.HasPrefix(level, c.level+"/") {
+			continue
+		}
+		d := 0
+		if c.level != "" {
+			d = strings.Count(c.level, "/") + 1
+		}
+		if d > depth || (d == depth && c.path < best) {
+			best, depth = c.path, d
+		}
+	}
+	if depth >= 0 {
+		return best, true
+	}
+	paths := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		paths = append(paths, c.path)
+	}
+	slices.Sort(paths)
+	return paths[0], true
+}
+
+// levelPage returns the index of the level in the folder dir. A level with no line gives wiki.ErrNotFound, and the
+// root gives its index always.
+func levelPage(s *sqlstore.Store, dir, level string) (wiki.Page, error) {
+	ix, err := s.Index(level)
+	if err != nil {
+		return wiki.Page{}, err
+	}
+	if level != "" && len(ix.Lines) == 0 {
+		// A level with only a helper, which gives no line, is still a level.
+		live, err := hasLiveHead(s, level)
+		if err != nil {
+			return wiki.Page{}, err
+		}
+		if !live {
+			return wiki.Page{}, notFound(dir)
+		}
+	}
+	return wiki.Page{Path: dir, Kind: wiki.KindFolder, Title: title(level), Lines: wikiLines(ix.Lines)}, nil
+}
+
+// topicPage returns the index of the topic folder dir of the level: topic below the folder of a kind, memories or
+// notes.
+func topicPage(s *sqlstore.Store, dir, level, folder, topic string) (wiki.Page, error) {
+	kind := "memory"
+	if folder == "notes" {
+		kind = "note"
+	}
+	ix, err := s.TopicIndex(level, kind, topic)
+	if errors.Is(err, sqlstore.ErrNotFound) {
+		return wiki.Page{}, notFound(dir)
+	}
+	if err != nil {
+		return wiki.Page{}, err
+	}
+	return wiki.Page{Path: dir, Kind: wiki.KindFolder, Title: dir, Lines: wikiLines(ix.Lines)}, nil
+}
+
+// folderPage returns the list of the folder p: a kind folder, a topic folder or a level.
+func folderPage(s *sqlstore.Store, p string) (wiki.Page, error) {
+	parts := strings.Split(p, "/")
+	for i, part := range parts {
+		lineKind, ok := wikiKindFolders[part]
+		if !ok {
+			continue
+		}
+		level, ok := store.LevelOf(strings.Join(parts[:i], "/"))
+		if !ok {
+			break
+		}
+		rest := parts[i+1:]
+		if len(rest) == 0 {
+			ix, err := s.Index(level)
+			if err != nil {
+				return wiki.Page{}, err
+			}
+			var lines []store.Line
+			for _, l := range ix.Lines {
+				if l.Kind == lineKind {
+					lines = append(lines, l)
+				}
+			}
+			if len(lines) == 0 {
+				return wiki.Page{}, notFound(p)
+			}
+			return wiki.Page{Path: p, Kind: wiki.KindFolder, Title: p, Lines: wikiLines(lines)}, nil
+		}
+		if part == "memories" || part == "notes" {
+			return topicPage(s, p, level, part, strings.Join(rest, "/"))
+		}
+		return wiki.Page{}, notFound(p)
+	}
+	level, ok := store.LevelOf(p)
+	if !ok {
+		return wiki.Page{}, notFound(p)
+	}
+	return levelPage(s, p, level)
+}
+
+// wikiLines returns the lines of an index for the wiki. A line of a folder names the folder, not its README.md.
+func wikiLines(lines []store.Line) []wiki.Line {
+	out := make([]wiki.Line, 0, len(lines))
+	for _, l := range lines {
+		p := l.Path
+		if l.Kind == store.KindLevels || strings.HasSuffix(l.Name, "/") {
+			p = strings.TrimSuffix(strings.TrimSuffix(p, indexFileName), "/")
+		}
+		out = append(out, wiki.Line{Kind: l.Kind, Name: l.Name, Path: p, Text: l.Text})
+	}
+	return out
+}
+
+// indexFileName is the name of the index of a level or a topic folder.
+const indexFileName = "README.md"
+
+// wikiHref returns the HTTP path of the path p of the store, with each part escaped, so a #, a ? or a % in a name
+// stays in the path.
+func wikiHref(p string) string {
+	parts := strings.Split(p, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+// Search returns each shown document of the store that holds every word, as search --memory finds it, with its
+// first line that matches.
+func (wikiBackend) Search(_ context.Context, words []string) ([]wiki.Hit, error) {
+	s, err := openStore()
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	hits, err := memoryHits(s, words)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]wiki.Hit, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, wiki.Hit{Path: h.path, Text: cutText(h.line)})
+	}
+	return out, nil
+}

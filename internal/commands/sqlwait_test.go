@@ -260,8 +260,8 @@ func TestStoreHelpListsWait(t *testing.T) {
 		t.Errorf("help does not list wait:\n%s", out)
 	}
 	wantStoreCommands(t, out, storeHelpNames)
-	if len(storeHelpNames) != 21 {
-		t.Errorf("help lists %d commands, want 21", len(storeHelpNames))
+	if len(storeHelpNames) != 22 {
+		t.Errorf("help lists %d commands, want 22", len(storeHelpNames))
 	}
 	orient, err := run(t, home, "", "orient")
 	if err != nil {

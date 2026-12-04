@@ -364,6 +364,9 @@ func (s *Store) write(tx *sql.Tx, c Change) (Version, error) {
 	if err := check(c); err != nil {
 		return Version{}, err
 	}
+	if f := store.Folder(c.Level); !c.Forgotten && (f == "-" || strings.HasPrefix(f, "-/")) {
+		return Version{}, fmt.Errorf("the path of the %s %s starts with -/, the prefix that the wiki keeps for itself: %w", c.Kind, c.Name, ErrRefused)
+	}
 	v := Version{
 		Fields:  Fields{Doc: c.Doc, Level: c.Level, Kind: c.Kind, Name: c.Name, Exec: c.Exec, Forgotten: c.Forgotten},
 		Reason:  c.Reason,
