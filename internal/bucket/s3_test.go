@@ -434,6 +434,7 @@ func TestS3KeepsVersions(t *testing.T) {
 		{"Enabled", head + `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`, true, false},
 		{"Suspended", head + `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>`, true, false},
 		{"no status", head + `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"/>`, false, false},
+		{"an empty status, as Scaleway answers", head + "\n<VersioningConfiguration><Status></Status></VersioningConfiguration>", false, false},
 		{"another root element", head + `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`, false, true},
 		{"an unknown status", head + `<VersioningConfiguration><Status>Paused</Status></VersioningConfiguration>`, false, true},
 		{"an answer that is no XML", `versioning is off`, false, true},

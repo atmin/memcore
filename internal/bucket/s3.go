@@ -311,7 +311,8 @@ func (s *S3) List(ctx context.Context, prefix string) ([]Object, error) {
 	return objects, nil
 }
 
-// KeepsVersions sends GET ?versioning. Without Status it returns false, with Enabled or Suspended true.
+// KeepsVersions sends GET ?versioning. Without Status or with an empty one it returns false, with Enabled or
+// Suspended true. Scaleway answers an empty Status for a bucket that never kept versions.
 func (s *S3) KeepsVersions(ctx context.Context) (bool, error) {
 	r := s.newRequest("GET the versioning state", http.MethodGet, "", url.Values{"versioning": {""}}, nil)
 	status, body, err := s.send(ctx, r)
@@ -332,7 +333,7 @@ func (s *S3) KeepsVersions(ctx context.Context) (bool, error) {
 		return false, s.fail(r, 0, nil, fmt.Errorf("the answer has the root %s, not VersioningConfiguration", v.XMLName.Local), nil)
 	}
 	switch {
-	case v.Status == nil:
+	case v.Status == nil, *v.Status == "":
 		return false, nil
 	case *v.Status == "Enabled", *v.Status == "Suspended":
 		return true, nil
