@@ -1,25 +1,21 @@
 # Layout
 
-The memory repo mirrors your home directory. Each document lives at the highest level where it holds:
+The store mirrors your home directory. Each document lives at the highest level where it holds. A path names a document as if the store were a tree of files. The store keeps rows, and `export` writes the tree.
 
 ```
-memory/
-├── README.md            index of the root level
+store/
 ├── memories/            you, in every project
 ├── skills/              procedures that hold everywhere
 ├── bin/                 scripts, linked onto your PATH
 ├── dev/                 ~/dev
-│   ├── README.md
 │   ├── memories/        what holds across your personal projects
 │   └── app/             ~/dev/app
 │       └── …
 └── work/                ~/work
-    ├── README.md
     ├── memories/        what holds across work repos
     ├── plans/           plans that span work repos
     ├── bin/             scripts for your work repos
     └── shop/            ~/work/shop
-        ├── README.md
         ├── conventions.md
         ├── glossary.md
         ├── memories/
@@ -31,28 +27,30 @@ memory/
 ```
 
 Every level has the same parts:
-- an index, `README.md`, with one line per document or child level;
+- an index, with one line per document or child level;
 - a folder per kind of document;
 - a folder per child level.
+
+An index is a query, and a level has no `README.md` file. memcore builds the index of a level from the shown versions of its documents each time it prints one. The sections below say how. `memcore show <level>/README.md` prints it, as `show work/shop/README.md` does for `~/work/shop`. The root index is `show README.md`. No version holds an index, and `export` writes none.
 
 The root is a level like any other, so nothing sits there loose. The folder gives the kind, so a filename gives only the topic.
 
 | Kind | Holds |
 | --- | --- |
-| `memories/` | One current fact per file. When a fact is superseded, `forget` deletes it, and git keeps it. |
-| `plans/` | How to do one piece of work, written for an agent with no context. A plan is deleted when its work merges. |
+| `memories/` | One current fact per file. When a fact is superseded, `forget` removes it, and its versions stay in the store. |
+| `plans/` | How to do one piece of work, written for an agent with no context. A plan is forgotten when its work merges. |
 | `notes/` | Dated investigations. A note records findings at the time, not current truth. A note can hold a [discussion](interface.md), in posts of you and agents. |
 | `skills/` | One folder per skill, in the open SKILL.md format<sup>[1](#sources)</sup>. A skill is a procedure that an agent follows, with any scripts it needs. |
-| `bin/` | Scripts: one executable file each, with any shared helper beside it. `push` links each script onto your `PATH`. |
+| `bin/` | Scripts: one executable file each, with any shared helper beside it. `accept` links each script onto your `PATH`. |
 | `conventions.md` | The rules of one repo, for an agent with no context. A repo that keeps its own `AGENTS.md` needs no conventions file. |
-| `glossary.md` | The agreed terms at this level, each with one meaning. Agents use these terms and no synonyms for them. An entry may end with the words it forbids. `verify` blocks a document that uses one of them. Such an ending reads `Not: memory repository, memory store.` Any level can have a glossary. |
+| `glossary.md` | The agreed terms at this level, each with one meaning. Agents use these terms and no synonyms for them. An entry may end with the words it forbids. `verify` blocks a document that uses one of them. Such an ending reads `Not: notebook, vault.` Any level can have a glossary. |
 
-When memcore lists the memory repo, it skips each untracked path that git ignores. Such a file is no document, and such a folder is no level, so no index lists them. A link to an ignored file is dead, because a clone lacks the file. A folder that holds only ignored files counts as empty, and gets no index. memcore never writes over an ignored file or removes one, so an emptied folder stays with its ignored files. A path that you name, as in `memcore show <path>`, is read as it is.
+The indexes use the shown version of each document. A document that `forget` removed has no line in any index, except a skill, a script or a conventions file. Such a forget waits, so its accepted version keeps its line until you accept the forgotten version. A path that you name, as in `memcore show <path>`, is read as it is. `show <path>@<version>` prints an old version of a removed document.
 
 **Topic folders.** A large level groups its memories or notes in topic folders:
 - A topic folder sits inside `memories/` or `notes/`, as `memories/payments/`. It can hold more topic folders.
 - A folder directly in a level is a child level. So a topic folder never sits there.
-- Its `README.md` is its index. You or an agent write its frontmatter, with a `name` and a `description`. memcore writes the list below the frontmatter.
+- Its `README.md` is its index, and a stored document. You or an agent write its frontmatter, with a `name` and a `description`. `show` prints the list of the folder below the frontmatter.
 - A topic folder name is lower case with hyphens, and no reserved name of a level.
 
 `draft topic memories/payments --description <text>` starts a topic folder. `remember --topic` and `draft note --topic` write into one, and `move` files a document into or out of one. `move` also carries a document to another level. The last document out takes the folder with it, and `forget` removes the index of an empty one. memcore never picks a topic: an agent or a skill picks it.
@@ -70,11 +68,11 @@ When memcore lists the memory repo, it skips each untracked path that git ignore
 
 A script runs the same way every time, from its arguments, with no decision inside. A procedure with judgment is a skill, and a skill carries any scripts that it needs. So a script is one executable file, and a shared helper sits beside it, not executable and never linked. Anything that needs a folder or a decision is a skill. Starting the local stack with one command is a script. Setting up a worktree, with steps and a check at the end, is a skill.
 
-A script name is global, because a command name is. It is unique in the memory repo, and memcore refuses a name that a command on your `PATH` already uses. The level says only where the script lives and which agents see it in their index.
+A script name is global, because a command name is. It is unique in the store, and memcore refuses a name that a command on your `PATH` already uses. The level says only where the script lives and which agents see it in their index.
 
-`push` links each new script onto `~/.local/bin` and removes the links of the scripts it deletes. A link points into the checkout of the accepted history, not into the working tree. So a script and its helpers run as you accepted them. A revision in the queue waits for your push. Until you push, a new script sits in the review queue unlinked, and its index line says unreviewed. `push` refuses a new script whose name a file in `~/.local/bin` already holds, unless memcore linked that file.
+`accept` links each accepted script onto `~/.local/bin`, and the next update of the folder `files` removes the links of the scripts that went. A link points into the folder `files` of the store, which holds each script as you accepted it. So a script and its helpers run as you accepted them. A revision waits for your `accept`. Until you accept, a new script has no link, and `orient` lists no line for it. `accept` links no script whose name a file in `~/.local/bin` already holds, unless memcore made that link.
 
-**Index.** memcore generates every index from the frontmatter of the documents, and commits it. So an index reads as a plain file. Nobody writes an index by hand, because the next write regenerates it. The one exception is the frontmatter of a topic index, which `draft topic` and `revise` write. Each line says when to read:
+**Index.** memcore generates every index from the frontmatter of the documents, each time it prints one. So an index is a query over the store, and it never goes stale. Nobody writes an index by hand. The one exception is the frontmatter of a topic index, a stored document that `draft topic` and `revise` write. Each line says when to read:
 - the line of a memory, a plan, a note or a skill is the `description` in its frontmatter;
 - the line of a conventions file is fixed: "Read before you change anything in this repo.";
 - the line of a glossary is fixed: "Read before you name anything at this level.";
@@ -106,7 +104,7 @@ A level has a budget of 40 lines. The budget counts what `orient` prints for the
 The budget counts lines, and the `SessionStart` hook adds a limit in bytes for the whole path. The hook shows `orient` in full only up to 9,500 bytes. That limit covers the header and every level up to the root (see [Interface](interface.md)). Long descriptions can pass that limit within the budget. So `remember` also warns when the `orient` of its level passes 9,500 bytes.
 
 **Placement.** Where a document goes follows from where the agent works:
-- The working directory maps to the toplevel of the git repo that holds it, as a path relative to home. A worktree maps to its main checkout, through the common git directory.
+- The working directory maps to the toplevel of the git repo that holds it, as a path relative to home. A worktree maps to its main checkout, through the common git directory. memcore reads the `.git` entry and runs no git.
 - A directory in no repo maps to itself. Home maps to the root.
 - A document that spans repos goes to the level of their common parent.
 - A document about you goes to the root.
