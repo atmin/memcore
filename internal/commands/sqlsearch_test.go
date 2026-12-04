@@ -55,6 +55,26 @@ func TestSearchPrintsTheLinesWithTheirSession(t *testing.T) {
 	}
 }
 
+func TestSearchPrintsASharedLineOnce(t *testing.T) {
+	dir := sqlEnv(t)
+	archiveLines(t, dir, "Plant the tomatoes.")
+	a, err := archive.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed := strings.TrimSuffix(shopKey, ".jsonl") + "-resumed.jsonl"
+	line := archive.Line{Time: "2026-11-04T10:00:00Z", Who: "you", Text: "Plant the tomatoes."}
+	if _, err := a.Append(resumed, shopHeader, []archive.Line{line}, nil); err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	out := searchT(t, "tomatoes")
+	want := "session:s1  2026-11-04T10:00:00Z  /work/shop\n  you: Plant the tomatoes.\n"
+	if out != want {
+		t.Errorf("search of a line that two transcripts of one session hold prints\n%s\nwant\n%s", out, want)
+	}
+}
+
 func TestSearchCutsALongText(t *testing.T) {
 	dir := sqlEnv(t)
 	long := "compost " + strings.Repeat("é", 300) + "\nand more"
