@@ -13,8 +13,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/atmin/memcore/internal/store"
 )
 
 // jsonNode is one JSON value that keeps the order of its keys and each number as written. So an edit of the
@@ -44,15 +42,6 @@ func parseSettings(b []byte) (*jsonNode, error) {
 		return nil, errors.New("read the settings: text follows the JSON object")
 	}
 	return n, nil
-}
-
-// readSettings reads a settings file, or an empty object when the file does not exist.
-func readSettings(p string) (*jsonNode, error) {
-	b, err := os.ReadFile(p)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("read the settings %s: %w", p, err)
-	}
-	return parseSettings(b)
 }
 
 func decodeNode(dec *json.Decoder) (*jsonNode, error) {
@@ -200,7 +189,8 @@ func object(kv ...any) *jsonNode {
 
 func str(s string) *jsonNode { return &jsonNode{kind: '"', text: s} }
 
-// initRecord is what init added to the settings of Claude Code, .git/memcore/init.json. --undo removes it.
+// initRecord is what init added to the settings of Claude Code, the file init.json in the folder of its state.
+// --undo removes it.
 type initRecord struct {
 	Hooks      []hookAddition    `json:"hooks,omitempty"`
 	Deny       []string          `json:"deny,omitempty"`
@@ -241,19 +231,15 @@ var hookEvents = []hookEvent{
 }
 
 // claudeChanges adds the hooks, the deny rules, and autoMemoryEnabled false when autoOff, to the settings in place.
-// It adds nothing that the settings hold already, and returns what it added.
-func claudeChanges(tree *jsonNode, repo, home, exe string, autoOff bool) initRecord {
+// Each hook command starts with prefix, which sets the variables that a hook needs, since a hook runs without the
+// environment of init. It adds nothing that the settings hold already, and returns what it added.
+func claudeChanges(tree *jsonNode, prefix string, deny []string, exe string, autoOff bool) initRecord {
 	var add initRecord
 	// child creates what is missing, so the record notes each container before.
 	created := func(parent *jsonNode, key, name string) {
 		if parent.get(key) == nil {
 			add.Created = append(add.Created, name)
 		}
-	}
-	// A hook runs without the environment of init, so a memory repo other than ~/memory goes into its command.
-	prefix := ""
-	if filepath.Clean(repo) != filepath.Join(home, "memory") {
-		prefix = "MEMCORE_REPO=" + shellQuote(repo) + " "
 	}
 	created(tree, "hooks", "hooks")
 	hooks := tree.child("hooks", '{')
@@ -275,10 +261,10 @@ func claudeChanges(tree *jsonNode, repo, home, exe string, autoOff bool) initRec
 	created(tree, "permissions", "permissions")
 	perms := tree.child("permissions", '{')
 	created(perms, "deny", "permissions.deny")
-	deny := perms.child("deny", '[')
-	for _, rule := range denyRules(repo, home) {
-		if !slices.ContainsFunc(deny.items, func(n *jsonNode) bool { return n.kind == '"' && n.text == rule }) {
-			deny.items = append(deny.items, str(rule))
+	denied := perms.child("deny", '[')
+	for _, rule := range deny {
+		if !slices.ContainsFunc(denied.items, func(n *jsonNode) bool { return n.kind == '"' && n.text == rule }) {
+			denied.items = append(denied.items, str(rule))
 			add.Deny = append(add.Deny, rule)
 		}
 	}
@@ -326,20 +312,24 @@ func sameMatcher(m *jsonNode, matcher string) bool {
 	return m.text == matcher
 }
 
-// denyRules are the permissions that keep an agent away from the memory repo and from the commands of the person.
-// init gets no rule, because a rule cannot tell --dry-run apart. And memcore refuses an agent for the rest of init.
-// push gets no rule, because an agent pushes memories, notes and plans when the person asks.
-func denyRules(repo, home string) []string {
-	edit := "Edit(/" + filepath.ToSlash(repo) + "/**)"
-	if rel, err := filepath.Rel(home, repo); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+// denyRules are the permissions that keep an agent away from the folder of memory, and from the commands of the
+// person that it names. init gets no rule, because a rule cannot tell --dry-run apart. And memcore refuses an agent
+// for the rest of init.
+func denyRules(folder, home string, commands ...string) []string {
+	edit := "Edit(/" + filepath.ToSlash(folder) + "/**)"
+	if rel, err := filepath.Rel(home, folder); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 		edit = "Edit(~/" + filepath.ToSlash(rel) + "/**)"
 	}
-	return []string{edit, "Bash(memcore drop *)", "Bash(memcore recover *)", "Bash(memcore ui *)"}
+	rules := []string{edit}
+	for _, c := range commands {
+		rules = append(rules, "Bash(memcore "+c+" *)")
+	}
+	return rules
 }
 
-// applySettings shows the diff of the settings and asks once. Then it records the additions, keeps the
-// original, and writes the new settings. It does nothing, and asks nothing, when init adds nothing.
-func applySettings(env Env, repo, settings string, tree *jsonNode, add initRecord) error {
+// applySettings shows the diff of the settings and asks once. Then it records the additions in the folder state,
+// keeps the original there, and writes the new settings. It does nothing, and asks nothing, when init adds nothing.
+func applySettings(env Env, state, settings string, tree *jsonNode, add initRecord) error {
 	if len(add.Hooks) == 0 && len(add.Deny) == 0 && add.AutoMemory == nil {
 		return nil
 	}
@@ -348,11 +338,7 @@ func applySettings(env Env, repo, settings string, tree *jsonNode, add initRecor
 		return fmt.Errorf("read the settings %s: %w", settings, err)
 	}
 	updated := tree.encode()
-	diff, err := settingsDiff(old, updated, tilde(settings))
-	if err != nil {
-		return err
-	}
-	fmt.Fprint(env.Out, diff)
+	fmt.Fprint(env.Out, settingsDiff(old, updated, tilde(settings)))
 	if env.Confirm == nil {
 		return errors.New("change the settings: no terminal to ask at")
 	}
@@ -373,16 +359,16 @@ func applySettings(env Env, repo, settings string, tree *jsonNode, add initRecor
 		return fmt.Errorf("%s changed while you answered, so init changed nothing there: run init again", tilde(settings))
 	}
 	// The record comes first, so --undo knows each addition even when the write below fails.
-	rec, err := readInitRecord(repo)
+	rec, err := readInitRecord(state)
 	if err != nil {
 		return err
 	}
 	rec.merge(add)
-	if err := writeInitRecord(repo, rec); err != nil {
+	if err := writeInitRecord(state, rec); err != nil {
 		return err
 	}
 	if old != nil {
-		kept := filepath.Join(store.StateDir(repo), "init", "settings-"+time.Now().UTC().Format("20060102T150405.000000000Z")+".json")
+		kept := filepath.Join(state, "init", "settings-"+time.Now().UTC().Format("20060102T150405.000000000Z")+".json")
 		if err := os.MkdirAll(filepath.Dir(kept), 0o755); err != nil {
 			return fmt.Errorf("keep the original settings: %w", err)
 		}
@@ -417,30 +403,10 @@ func writeAtomic(p string, content []byte) error {
 	return nil
 }
 
-// settingsDiff is the diff of two versions of the settings, from git diff --no-index, under one label.
-func settingsDiff(old, updated []byte, label string) (string, error) {
-	dir, err := os.MkdirTemp("", "memcore-settings-")
-	if err != nil {
-		return "", fmt.Errorf("compare the settings: %w", err)
-	}
-	defer os.RemoveAll(dir)
-	a, b := filepath.Join(dir, "a.json"), filepath.Join(dir, "b.json")
-	if err := os.WriteFile(a, old, 0o600); err != nil {
-		return "", fmt.Errorf("compare the settings: %w", err)
-	}
-	if err := os.WriteFile(b, updated, 0o600); err != nil {
-		return "", fmt.Errorf("compare the settings: %w", err)
-	}
-	// git diff exits 1 when the files differ, so only output without a hunk is an error.
-	out, err := store.Git(dir, "diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--", a, b)
-	i := strings.Index(out, "\n@@")
-	if i < 0 {
-		if err != nil {
-			return "", fmt.Errorf("compare the settings: %w", err)
-		}
-		return "", nil
-	}
-	return "--- " + label + "\n+++ " + label + ", after the change\n" + out[i+1:], nil
+// settingsDiff is the diff of two versions of the settings in the unified format, under one label, or "" when
+// they are equal.
+func settingsDiff(old, updated []byte, label string) string {
+	return unified(label, label+", after the change", splitLines(string(old)), splitLines(string(updated)))
 }
 
 // merge adds the additions to the record, each once. The first value of autoMemoryEnabled stays.
@@ -465,10 +431,10 @@ func (rec *initRecord) merge(add initRecord) {
 	}
 }
 
-// readInitRecord reads .git/memcore/init.json, or an empty record when it does not exist.
-func readInitRecord(repo string) (initRecord, error) {
+// readInitRecord reads init.json in the folder state, or an empty record when it does not exist.
+func readInitRecord(state string) (initRecord, error) {
 	var rec initRecord
-	b, err := os.ReadFile(filepath.Join(store.StateDir(repo), "init.json"))
+	b, err := os.ReadFile(filepath.Join(state, "init.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return rec, nil
 	}
@@ -481,13 +447,13 @@ func readInitRecord(repo string) (initRecord, error) {
 	return rec, nil
 }
 
-// writeInitRecord writes .git/memcore/init.json through a temporary file.
-func writeInitRecord(repo string, rec initRecord) error {
+// writeInitRecord writes init.json in the folder state through a temporary file.
+func writeInitRecord(state string, rec initRecord) error {
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return fmt.Errorf("write the record of init: %w", err)
 	}
-	return writeAtomic(filepath.Join(store.StateDir(repo), "init.json"), append(b, '\n'))
+	return writeAtomic(filepath.Join(state, "init.json"), append(b, '\n'))
 }
 
 // del removes a key of an object, when it holds the key.
@@ -505,10 +471,11 @@ func (n *jsonNode) pruneEmpty(key string) {
 	}
 }
 
-// undoSettings removes what init added to the settings, as the record says: each addition that is present and
-// unchanged. It names each addition that changed since, and leaves it. It shows the diff and asks once.
-func undoSettings(env Env, repo, settings string) error {
-	rec, err := readInitRecord(repo)
+// undoSettings removes what init added to the settings, as the record in the folder state says: each addition
+// that is present and unchanged. It names each addition that changed since, and leaves it. It shows the diff and
+// asks once.
+func undoSettings(env Env, state, settings string) error {
+	rec, err := readInitRecord(state)
 	if err != nil {
 		return err
 	}
@@ -594,16 +561,12 @@ func undoSettings(env Env, repo, settings string) error {
 		if len(conflicts) == 0 {
 			fmt.Fprintf(env.Out, "%s holds nothing that init added.\n", tilde(settings))
 		}
-		if err := writeInitRecord(repo, left); err != nil {
+		if err := writeInitRecord(state, left); err != nil {
 			return err
 		}
 		return keptHooks(settings, tree)
 	}
-	diff, err := settingsDiff(old, updated, tilde(settings))
-	if err != nil {
-		return err
-	}
-	fmt.Fprint(env.Out, diff)
+	fmt.Fprint(env.Out, settingsDiff(old, updated, tilde(settings)))
 	if env.Confirm == nil {
 		return errors.New("undo the settings: no terminal to ask at")
 	}
@@ -624,7 +587,7 @@ func undoSettings(env Env, repo, settings string) error {
 		return err
 	}
 	fmt.Fprintf(env.Out, "Removed what init added to %s.\n", tilde(settings))
-	if err := writeInitRecord(repo, left); err != nil {
+	if err := writeInitRecord(state, left); err != nil {
 		return err
 	}
 	return keptHooks(settings, tree)
@@ -675,9 +638,9 @@ func runsAnyHook(g *jsonNode) bool {
 	return false
 }
 
-// undoWithoutRepo is init --undo when the memory repo does not exist: init changed nothing that it recorded,
-// but the settings may still run memcore in a hook.
-func undoWithoutRepo(env Env, repo, settings string) error {
+// undoWithoutRecord is init --undo when init recorded no change: the settings may still run memcore in a hook.
+// Otherwise it prints note.
+func undoWithoutRecord(env Env, settings, note string) error {
 	b, err := os.ReadFile(settings)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("read the settings %s: %w", settings, err)
@@ -689,7 +652,7 @@ func undoWithoutRepo(env Env, repo, settings string) error {
 	if err := keptHooks(settings, tree); err != nil {
 		return err
 	}
-	fmt.Fprintf(env.Out, "%s does not exist, so init changed no settings to undo.\n", tilde(repo))
+	fmt.Fprintln(env.Out, note)
 	return nil
 }
 
@@ -738,7 +701,7 @@ func runsHook(g *jsonNode, arg string) bool {
 	return false
 }
 
-// ruleKey is a rule without its pattern at the end: the tool and the command, as Bash(memcore drop.
+// ruleKey is a rule without its pattern at the end: the tool and the command, as Bash(memcore ui.
 func ruleKey(rule string) string {
 	key := strings.TrimSuffix(rule, ")")
 	for _, tail := range []string{" *", ":*", "/**"} {

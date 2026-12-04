@@ -1,24 +1,16 @@
 package commands
 
 import (
-	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"math"
-	"os"
-	"os/exec"
-	"path"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/atmin/memcore/internal/guards"
-	"github.com/atmin/memcore/internal/store"
 	"github.com/atmin/memcore/internal/thinking"
 )
 
@@ -39,57 +31,6 @@ const (
 
 // reflectAgents are the agents that a reflect pass can run.
 var reflectAgents = []string{"claude"}
-
-// setting reads a key of the git configuration of the memory repo, and returns false when it is unset.
-func setting(repo, key string) (string, bool, error) {
-	out, err := store.Git(repo, "config", "--get", key)
-	if err != nil {
-		// Only the exit status 1 of git means that the key is unset.
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 1 {
-			return "", false, nil
-		}
-		return "", false, fmt.Errorf("read the setting %s: %w", key, err)
-	}
-	return strings.TrimSpace(out), true, nil
-}
-
-// reflectSettings returns the budget, the agent and the model of a pass. A budget of the command line wins over
-// the setting.
-func reflectSettings(repo, budgetFlag string) (budget float64, agent, model string, err error) {
-	budget, agent, model = reflectBudget, reflectAgent, reflectModel
-	text, from := budgetFlag, "--budget"
-	if text == "" {
-		if value, ok, err := setting(repo, reflectBudgetKey); err != nil {
-			return 0, "", "", err
-		} else if ok {
-			text, from = value, "the setting "+reflectBudgetKey
-		}
-	}
-	if text != "" {
-		if budget, err = parseBudget(text, from); err != nil {
-			return 0, "", "", err
-		}
-	}
-	if value, ok, err := setting(repo, reflectAgentKey); err != nil {
-		return 0, "", "", err
-	} else if ok {
-		agent = value
-	}
-	known := false
-	for _, a := range reflectAgents {
-		known = known || a == agent
-	}
-	if !known {
-		return 0, "", "", fmt.Errorf("the setting %s names the agent %q, which memcore cannot run: the known agents are %s", reflectAgentKey, agent, strings.Join(reflectAgents, ", "))
-	}
-	if value, ok, err := setting(repo, reflectModelKey); err != nil {
-		return 0, "", "", err
-	} else if ok {
-		model = value
-	}
-	return budget, agent, model, nil
-}
 
 // parseBudget reads the budget of a pass from text, which comes from the source from: an amount of dollars above 0.
 func parseBudget(text, from string) (float64, error) {
@@ -176,61 +117,6 @@ func parseReflect(args []string, onStore bool) (reflectArgs, error) {
 		return r, inputErrf("--model: the value is empty: give a model, such as %s", reflectModel)
 	}
 	return r, nil
-}
-
-// runReflect runs one reflect pass: it extracts the corrections of each new transcript, and judges each one.
-// A pass proposes no change, commits nothing and writes only the records of the local state.
-func runReflect(env Env, args []string) error {
-	r, err := parseReflect(args, false)
-	if err != nil {
-		return err
-	}
-	if r.answer {
-		return answerReflect(env, r.ids, r.with, r.reason)
-	}
-	if r.list {
-		return listReflect(env, r.all)
-	}
-	// A pass spends the limits of the plan of the person, and sends redacted transcripts to the provider.
-	if err := guards.Agent(); err != nil {
-		return fmt.Errorf("only the person runs a reflect pass, at a terminal: %w", err)
-	}
-	repo, err := openRepo()
-	if err != nil {
-		return err
-	}
-	budget, agent, model, err := reflectSettings(repo, r.budget)
-	if err != nil {
-		return err
-	}
-	unlock, ok, err := store.TryLockFile(repo, reflectLock)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errors.New("a reflect pass already runs: wait until it ends")
-	}
-	defer unlock()
-
-	events, _, err := readLog(repo)
-	if err != nil {
-		return err
-	}
-	records, err := readReflect(repo)
-	if err != nil {
-		return err
-	}
-	units, err := reflectSessions(repo, events, records, time.Now())
-	if err != nil {
-		return err
-	}
-	if len(units) == 0 {
-		fmt.Fprintln(env.Out, "No session waits for a reflect pass.")
-		return nil
-	}
-
-	p := &pass{env: env, repo: repo, events: events, agent: agent, model: model, budget: budget}
-	return p.run(units, r.limit, records, p.judge)
 }
 
 // run judges the units in their order, and prints a line for each session and the totals of the pass. It ends at
@@ -321,60 +207,6 @@ func (p *pass) flush() {
 	p.line, p.lineCount, p.lineCounts, p.lineWritten = "", 0, verdictCounts{}, false
 }
 
-// judge extracts and judges one file of the transcripts branch, appends its record, and prints its line.
-// No call gets a limit of its cost: the size of its input bounds it. On an error it writes no record, so the
-// next pass reads the file again.
-func (p *pass) judge(u reflectUnit) error {
-	transcript, err := store.Git(p.repo, "cat-file", "blob", u.Blob)
-	if err != nil {
-		return fmt.Errorf("read %s on the transcripts branch: %w", u.File, err)
-	}
-	found, cost, err := thinking.Extract(thinking.ExtractRequest{Transcript: transcript, Model: p.model})
-	p.cost += cost
-	unitCost := cost
-	if err != nil {
-		return err
-	}
-	// The corrections of one seen commit go to the judge together, with the memories at that commit.
-	groups := groupBySeen(p.events, u.Session, found)
-	result := make([]reflectCorrection, len(found))
-	for _, group := range groups {
-		if group.commit == "" {
-			// memcore saw the session only after these corrections, so it does not know what memory held then.
-			for _, i := range group.indices {
-				result[i] = reflectCorrection{Time: found[i].Time, Quote: found[i].Quote, Summary: found[i].Summary, Verdict: verdictBefore}
-			}
-			continue
-		}
-		memories, err := seenMemories(p.repo, group.commit, u.Level)
-		if err != nil {
-			return err
-		}
-		memories = group.nearest(memories, p.events, u.Session)
-		findings, cost, err := thinking.Judge(thinking.JudgeRequest{Corrections: group.corrections, Memories: memories, Model: p.model})
-		p.cost += cost
-		unitCost += cost
-		if err != nil {
-			return err
-		}
-		for k, v := range verdicts(group.corrections, findings, p.events, u.Session) {
-			result[group.indices[k]] = v
-		}
-	}
-	sort.SliceStable(result, func(i, j int) bool { return result[i].Time < result[j].Time })
-	record := reflectRecord{Session: u.Session, File: u.File, Blob: u.Blob, Dir: u.Dir, Level: u.Level,
-		Start: u.Start.UTC().Format(time.RFC3339), Time: time.Now().UTC().Format(time.RFC3339),
-		Agent: p.agent, Model: p.model, Cost: unitCost, Corrections: result}
-	if record.Corrections == nil {
-		record.Corrections = []reflectCorrection{}
-	}
-	if err := appendReflect(p.repo, record); err != nil {
-		return err
-	}
-	p.count(u, record)
-	return nil
-}
-
 // count takes the record of a unit into the line of its session and into the totals of the pass. A correction
 // counts once, by its session, its time and its quote.
 func (p *pass) count(u reflectUnit, record reflectRecord) {
@@ -399,34 +231,6 @@ type seenGroup struct {
 	corrections []thinking.Correction
 	indices     []int
 	latest      time.Time
-}
-
-func (g seenGroup) nearest(memories []thinking.Memory, events []Event, session string) []thinking.Memory {
-	return nearestMemories(g.corrections, memories, readPaths(events, session, g.latest))
-}
-
-// groupBySeen groups corrections by seen commit in order of first occurrence.
-// An empty commit holds corrections from before memcore saw the session.
-func groupBySeen(events []Event, session string, corrections []thinking.Correction) []seenGroup {
-	positions := map[string]int{}
-	var groups []seenGroup
-	for i, c := range corrections {
-		at, _ := time.Parse(time.RFC3339, c.Time)
-		commit := seenCommit(events, session, at)
-		pos, ok := positions[commit]
-		if !ok {
-			pos = len(groups)
-			positions[commit] = pos
-			groups = append(groups, seenGroup{commit: commit, latest: at})
-		}
-		group := &groups[pos]
-		group.indices = append(group.indices, i)
-		group.corrections = append(group.corrections, c)
-		if at.After(group.latest) {
-			group.latest = at
-		}
-	}
-	return groups
 }
 
 // verdictCounts counts the verdicts of corrections, by kind.
@@ -493,34 +297,6 @@ func openCorrection(c judged, answers map[string]reflectAnswer) bool {
 		return !answered
 	}
 	return false
-}
-
-// listReflect prints open corrections, or every correction with all. The first line counts all corrections.
-// The newest session comes first. Each correction keeps the short ID that --answer takes.
-// Both views check for a shared turn only at a time with multiple visible corrections.
-// With all, those corrections must span sessions. Each candidate blob is read at most once.
-// Listing runs no agent and writes nothing.
-func listReflect(env Env, all bool) error {
-	repo, err := openRepo()
-	if err != nil {
-		return err
-	}
-	records, err := readReflect(repo)
-	if err != nil {
-		return err
-	}
-	answers := func() (map[string]reflectAnswer, error) { return readAnswers(repo) }
-	follower := func(answers map[string]reflectAnswer) (func(reflectAnswer) string, error) {
-		return answerFollower(repo, answers)
-	}
-	blob := func(source string) (string, bool) {
-		content, err := store.Git(repo, "cat-file", "blob", source)
-		return content, err == nil // a blob that is gone leaves its corrections single
-	}
-	turns := func(corrections []judged, crossSession bool) map[int]*copiedTurn {
-		return copiedTurns(corrections, crossSession, func(c judged) string { return c.Record.Blob }, blob)
-	}
-	return printReflectList(env, all, records, answers, follower, turns)
 }
 
 // printReflectList prints the list of listReflect from the records of a store. readAnswers reads its answers, and
@@ -755,76 +531,6 @@ func printCopiedTurn(env Env, turn *copiedTurn, corrections []judged, ids map[st
 		}
 		printVerdictDetail(env, "    ", c, answers, follow)
 	}
-}
-
-// answerFollower returns the path that the document of an answer has now. It follows each move of the use log
-// after the answer, and it undoes a dropped move, as the reads of stats do. Each answer gets a line of its own
-// among the lines of the log, after a line in the same second. These lines stay here, and never reach the use
-// log. An answer with no path, or with a time that does not parse, keeps its path as recorded.
-func answerFollower(repo string, answers map[string]reflectAnswer) (func(reflectAnswer) string, error) {
-	events, _, err := readLog(repo)
-	if err != nil {
-		return nil, err
-	}
-	logged := len(events)
-	var ids []string
-	for id, a := range answers {
-		if _, err := time.Parse(time.RFC3339, a.Answered); a.Path != "" && err == nil {
-			ids = append(ids, id)
-			events = append(events, Event{Time: a.Answered})
-		}
-	}
-	lines := ordered(events)
-	places := map[string]int{}
-	for _, l := range lines {
-		if l.index >= logged {
-			places[ids[l.index-logged]] = l.place
-		}
-	}
-	follow := follower(lines, clock().UTC())
-	return func(a reflectAnswer) string {
-		if place, ok := places[a.ID]; ok {
-			return follow(a.Path, place)
-		}
-		return a.Path
-	}, nil
-}
-
-// answerReflect records what happened to corrections: the document that now holds their rule, the reason, or
-// both. It runs no agent and changes no document, so an agent may run it too. It writes every answer of a call,
-// or none.
-func answerReflect(env Env, idList, with, reason string) error {
-	reason = strings.Join(strings.Fields(reason), " ")
-	if with == "" && reason == "" {
-		return inputErrf("an answer needs --with <path>, --reason <text> or both: --with names the document that now holds the rule")
-	}
-	repo, err := openRepo()
-	if err != nil {
-		return err
-	}
-	p := ""
-	if with != "" {
-		p = path.Clean(filepath.ToSlash(with))
-		// A file system that ignores case also opens .GIT, so the test of the git directory ignores case too.
-		first, _, _ := strings.Cut(p, "/")
-		if path.IsAbs(p) || first == ".." || strings.EqualFold(first, ".git") {
-			return inputErrf("--with: %s is not a path in the memory repo", with)
-		}
-		if err := noSymlink(repo, p); err != nil {
-			return fmt.Errorf("--with: %w", err)
-		}
-		if info, err := os.Stat(filepath.Join(repo, filepath.FromSlash(p))); errors.Is(err, fs.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
-			return inputErrf("--with: no document at %s: an answer after forget takes only --reason", p)
-		} else if err != nil {
-			return fmt.Errorf("--with: read %s: %w", p, err)
-		}
-	}
-	records, err := readReflect(repo)
-	if err != nil {
-		return err
-	}
-	return writeAnswers(env, records, idList, reflectAnswer{Path: p, Reason: reason, Answered: time.Now().UTC().Format(time.RFC3339)},
-		func(answers []reflectAnswer) error { return appendAnswers(repo, answers) })
 }
 
 // writeAnswers gives each correction of the records that idList names the answer of a, with the id, the session

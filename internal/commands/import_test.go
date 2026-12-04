@@ -1,369 +1,593 @@
 package commands
 
 import (
-	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/atmin/memcore/internal/store"
+	"github.com/atmin/memcore/internal/guards"
+	"github.com/atmin/memcore/internal/sqlstore"
 )
 
-// projectFolder names a directory the way Claude Code names its project folder.
-func projectFolder(dir string) string {
-	var b strings.Builder
-	for _, r := range dir {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	return b.String()
-}
-
-// autoMemory writes one file of auto-memory for the project of dir, under the Claude Code folder.
-func autoMemory(t *testing.T, claude, dir, file, content string) string {
+// storeEnv turns the switch of the SQLite store on, and points the store at a new temporary folder, which it
+// returns.
+func storeEnv(t *testing.T) string {
 	t.Helper()
-	p := filepath.Join(claude, "projects", projectFolder(dir), "memory", file)
-	writeT(t, filepath.Dir(p), filepath.Base(p), content)
-	return p
+	dir := filepath.Join(t.TempDir(), "store")
+	t.Setenv("MEMCORE_HOME", dir)
+	return dir
 }
 
-// flat and nested write a file of auto-memory in the flat form and in the metadata: form.
-func flat(name, description, typ, body string) string {
-	return "---\nname: " + name + "\ndescription: " + description + "\ntype: " + typ + "\n---\n\n" + body + "\n"
-}
-
-func nested(name, description, typ, session, body string) string {
-	return "---\nname: " + name + "\ndescription: " + description + "\nmetadata:\n  node_type: memory\n  type: " + typ +
-		"\n  originSessionId: " + session + "\n---\n\n" + body + "\n"
-}
-
-// importNow runs the import and fails the test on an error.
-func importNow(t *testing.T, home, repo, claude string) (bool, string) {
+// openStoreT opens the store in dir for a test to read, and closes it at the end of the test.
+func openStoreT(t *testing.T, dir string) *sqlstore.Store {
 	t.Helper()
-	var out strings.Builder
-	complete, err := importAutoMemory(Env{Dir: home, Out: &out, Err: &out}, repo, claude)
-	if err != nil {
-		t.Fatalf("import: %v\n%s", err, out.String())
-	}
-	return complete, out.String()
-}
-
-func readRecord(t *testing.T, repo string) importRecord {
-	t.Helper()
-	var rec importRecord
-	b, err := os.ReadFile(filepath.Join(store.StateDir(repo), "import.json"))
+	s, err := sqlstore.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(b, &rec); err != nil {
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+// importT imports tree into the store, and fails the test on an error.
+func importT(t *testing.T, tree string) string {
+	t.Helper()
+	out, err := run(t, tree, "", "import", tree)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	return out
+}
+
+// reportCount returns the count of the line "<label>: <count>" of a report.
+func reportCount(t *testing.T, out, label string) int {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(line, label+": "); ok {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				t.Fatalf("the line %q holds no count", line)
+			}
+			return n
+		}
+	}
+	t.Fatalf("the report has no line %q:\n%s", label, out)
+	return 0
+}
+
+// wantCounts checks the counts of a report.
+func wantCounts(t *testing.T, out string, want map[string]int) {
+	t.Helper()
+	for label, n := range want {
+		if got := reportCount(t, out, label); got != n {
+			t.Errorf("%s: %d, want %d\n%s", label, got, n, out)
+		}
+	}
+}
+
+// treeFile is a file of a tree, and the document that it holds.
+type treeFile struct {
+	path, level, kind, name string
+	exec                    bool
+	body                    string
+}
+
+// eachKind is a tree with one document of each kind, with a topic folder and a level with a + folder.
+var eachKind = []treeFile{
+	{"memories/greet.md", "", "memory", "greet", false, "---\nname: greet\ndescription: Read when you greet.\ntype: user\nsessions:\n  - claude:1\n---\n\nhello\n"},
+	{"dev/app/plans/release.md", "dev/app", "plan", "release", false, "---\nname: release\ndescription: Read when you release.\nsessions: []\n---\n\n# Release\n"},
+	{"dev/app/notes/payments/spike.md", "dev/app", "note", "payments/spike", false, "---\nname: spike\ndescription: Read when you measure.\n---\n\n# Spike\n"},
+	{"dev/app/notes/payments/README.md", "dev/app", "topic", "notes/payments", false, "---\nname: payments\ndescription: Read when you pay.\n---\n\n# notes/payments in ~/dev/app\n"},
+	{"skills/voice/SKILL.md", "", "skill", "voice/SKILL.md", false, "---\nname: voice\ndescription: Read before you write.\n---\n\n# Voice\n"},
+	{"+bin/bin/stack", "bin", "script", "stack", true, "#!/bin/sh\n# Run when you start the stack.\nset -eu\n"},
+	{"+bin/bin/lib.py", "bin", "script", "lib.py", false, "def f():\n    pass\n"},
+	{"dev/app/conventions.md", "dev/app", "conventions", "", false, "# Conventions\n"},
+	{"glossary.md", "", "glossary", "", false, "# Glossary\n"},
+}
+
+// writeTree writes files into a new temporary folder, with the two level indexes of a memory repo, and returns
+// the folder.
+func writeTree(t *testing.T, files []treeFile) string {
+	t.Helper()
+	tree := t.TempDir()
+	writeT(t, tree, "README.md", "# ~\n")
+	writeT(t, tree, "dev/app/README.md", "# ~/dev/app\n")
+	for _, f := range files {
+		writeFile(t, tree, f.path, f.body, f.exec)
+	}
+	return tree
+}
+
+// writeFile writes one file of a tree, executable or not.
+func writeFile(t *testing.T, tree, rel, body string, exec bool) {
+	t.Helper()
+	writeT(t, tree, rel, body)
+	mode := os.FileMode(0o644)
+	if exec {
+		mode = 0o755
+	}
+	if err := os.Chmod(filepath.Join(tree, filepath.FromSlash(rel)), mode); err != nil {
 		t.Fatal(err)
 	}
-	return rec
 }
 
-func TestImport(t *testing.T) {
-	home, repo, _ := newMemory(t)
-	claude := filepath.Join(home, ".claude")
-	shop := mkdirT(t, filepath.Join(home, "dev", "shop"))
-	// The projects import in the order of their folder names: ~/---, then ~/dev/shop, then ~/dev/the App.
-	app := mkdirT(t, filepath.Join(home, "dev", "the App"))
-	dashes := mkdirT(t, filepath.Join(home, "---"))
-	commitByHand(t, repo, map[string]string{"dev/glossary.md": "# Glossary\n\n- **memory**: one fact. Not: memo.\n"})
-	remember(t, home, "care-rule", "Read before you change anything with care.")
-
-	// The shop holds both forms, links by name and by file name, a cycle, and the files that stay out.
-	autoMemory(t, claude, shop, "deploy_day.md", nested("deploy_day", "Read before you deploy.", "project", "s1", "Deploy on Fridays. See [[review_rules]] and [[ghost]]."))
-	autoMemory(t, claude, shop, "review_rules.md", flat("review-rules", "Read before you review.", "feedback", "Review small diffs. See [[deploy_day]] and [[skipped]]."))
-	autoMemory(t, claude, shop, "skipped.md", flat("skipped", "Read when you test.", "user", "token ghp_"+strings.Repeat("a1B2", 9)))
-	autoMemory(t, claude, shop, "broken.md", "No frontmatter.\n")
-	autoMemory(t, claude, shop, "spec_link.md", flat("spec-link", "Read when you read the spec.", "reference", "See [the spec](../notes/spec.md)."))
-	autoMemory(t, claude, shop, "memo.md", flat("memo-word", "Read when you write.", "feedback", "Write a memo."))
-	autoMemory(t, claude, shop, "MEMORY.md", "- [Deploy](deploy_day.md)\n")
-	// The app holds the name of a memory of the shop. ~/--- holds the name of a memory in the repo.
-	autoMemory(t, claude, app, "deploy.md", flat("deploy-day", "Read before you deploy the app.", "project", "Deploy the app on Mondays. See [[deploy-day]]."))
-	autoMemory(t, claude, dashes, "care.md", flat("care_rule", "Read when you take care.", "project", "Take care."))
-	// These folders resolve to no directory, to two, or to one outside home.
-	autoMemory(t, claude, filepath.Join(home, "gone"), "a.md", flat("gone-fact", "Read when you test.", "user", "Gone."))
-	mkdirT(t, filepath.Join(home, "x-y"))
-	mkdirT(t, filepath.Join(home, "x", "y"))
-	autoMemory(t, claude, filepath.Join(home, "x-y"), "a.md", flat("twin-fact", "Read when you test.", "user", "Twin."))
-	outside := t.TempDir()
-	autoMemory(t, claude, outside, "a.md", flat("outside-fact", "Read when you test.", "user", "Outside."))
-
-	complete, out := importNow(t, home, repo, claude)
-	if complete {
-		t.Errorf("complete = true, want false while files stay out\n%s", out)
+// versionCount returns the count of the versions of every document of the store in dir.
+func versionCount(t *testing.T, dir string) int {
+	t.Helper()
+	s := openStoreT(t, dir)
+	heads, err := s.Heads()
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	t.Run("both forms import at the level of their project", func(t *testing.T) {
-		got := readT(t, filepath.Join(repo, "dev", "shop", "memories", "deploy-day.md"))
-		for _, want := range []string{"name: deploy-day", "type: project", "claude:s1", "[[review-rules]]"} {
-			if !strings.Contains(got, want) {
-				t.Errorf("deploy-day =\n%s\nwant %q", got, want)
-			}
+	n, seen := 0, map[string]bool{}
+	for _, h := range heads {
+		if seen[h.Doc] {
+			continue
 		}
-		if !strings.Contains(got, "and ghost.") {
-			t.Errorf("deploy-day =\n%s\nwant [[ghost]] without brackets", got)
+		seen[h.Doc] = true
+		vs, err := s.History(h.Doc)
+		if err != nil {
+			t.Fatal(err)
 		}
-		rules := readT(t, filepath.Join(repo, "dev", "shop", "memories", "review-rules.md"))
-		if !strings.Contains(rules, "[[deploy-day]]") || !strings.Contains(rules, "and skipped.") {
-			t.Errorf("review-rules =\n%s\nwant the cycle kept and the link to a file left out without brackets", rules)
-		}
-		if !strings.Contains(rules, "sessions: []") {
-			t.Errorf("review-rules =\n%s\nwant no session", rules)
-		}
-	})
-
-	t.Run("one commit per project", func(t *testing.T) {
-		log := gitT(t, repo, "log", "--format=%s")
-		for _, dir := range []string{"~/dev/shop", "~/dev/the App", "~/---"} {
-			if strings.Count(log, "init: import the auto-memory of "+dir+"\n") != 1 {
-				t.Errorf("log =\n%s\nwant one import of %s", log, dir)
-			}
-		}
-		body := gitT(t, repo, "log", "-1", "--format=%b", "--grep=of ~/dev/shop$")
-		for _, want := range []string{"skipped.md", "secret", "broken.md", "spec_link.md", "memo.md", "ghost", "Import: "} {
-			if !strings.Contains(body, want) {
-				t.Errorf("body =\n%s\nwant %q", body, want)
-			}
-		}
-	})
-
-	t.Run("a name in two projects gives distinct names", func(t *testing.T) {
-		got := readT(t, filepath.Join(repo, "dev", "the App", "memories", "deploy-day-the-app.md"))
-		if !strings.Contains(got, "name: deploy-day-the-app") || !strings.Contains(got, "[[deploy-day-the-app]]") {
-			t.Errorf("the copy of the app =\n%s\nwant its own name, and its link to itself", got)
-		}
-		if _, err := os.Stat(filepath.Join(repo, store.Folder("---"), "memories", "care-rule-2.md")); err != nil {
-			t.Errorf("the copy of ~/--- is missing: %v", err)
-		}
-	})
-
-	t.Run("the files left out stay on disk", func(t *testing.T) {
-		for _, f := range []string{"skipped.md", "broken.md", "spec_link.md", "memo.md"} {
-			if _, err := os.Stat(filepath.Join(claude, "projects", projectFolder(shop), "memory", f)); err != nil {
-				t.Errorf("%s: %v", f, err)
-			}
-			if _, err := os.Stat(filepath.Join(repo, "dev", "shop", "memories", strings.TrimSuffix(f, ".md")+".md")); err == nil {
-				t.Errorf("%s was imported", f)
-			}
-		}
-		rec := readRecord(t, repo)
-		var reasons []string
-		for _, f := range rec.Files {
-			reasons = append(reasons, f.Reason)
-		}
-		all := strings.Join(reasons, "\n")
-		for _, want := range []string{"secret", "names no directory", "names 2 directories", "outside home", "dead link", "forbidden word"} {
-			if !strings.Contains(all, want) {
-				t.Errorf("reasons =\n%s\nwant %q", all, want)
-			}
-		}
-	})
-
-	t.Run("a second run makes no commit", func(t *testing.T) {
-		head := gitT(t, repo, "rev-parse", "HEAD")
-		importNow(t, home, repo, claude)
-		if got := gitT(t, repo, "rev-parse", "HEAD"); got != head {
-			t.Error("the second run made a commit")
-		}
-	})
-
-	t.Run("a file left out imports once its cause is gone", func(t *testing.T) {
-		commitByHand(t, repo, map[string]string{"dev/shop/notes/spec.md": "---\nname: spec\ndescription: \"Read when you read the spec.\"\n---\n\nThe spec.\n"})
-		importNow(t, home, repo, claude)
-		if _, err := os.Stat(filepath.Join(repo, "dev", "shop", "memories", "spec-link.md")); err != nil {
-			t.Errorf("spec-link was not imported: %v", err)
-		}
-	})
-
-	t.Run("a pending project after its commit and a revision", func(t *testing.T) {
-		later := mkdirT(t, filepath.Join(home, "dev", "later"))
-		autoMemory(t, claude, later, "fact.md", flat("later-fact", "Read when you test later.", "user", "Later."))
-		importNow(t, home, repo, claude)
-		token := strings.TrimSpace(gitT(t, repo, "log", "-1", "--format=%(trailers:key=Import,valueonly)", "--grep=of ~/dev/later$"))
-		if token == "" {
-			t.Fatal("the import of ~/dev/later has no token")
-		}
-		// The process stopped after the commit, before it marked the project done.
-		rec := readRecord(t, repo)
-		key := filepath.Join(claude, "projects", projectFolder(later), "memory", "fact.md")
-		rec.Pending = map[string]pendingProject{projectFolder(later): {Token: token, Files: map[string]importedFile{key: rec.Files[key]}}}
-		delete(rec.Files, key)
-		b, _ := json.Marshal(rec)
-		writeT(t, store.StateDir(repo), "import.json", string(b))
-		if out, err := run(t, later, memoryText("later-fact", "Read when you test later.", "Later, revised."), "revise", "later-fact", "--reason", "A test."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		head := gitT(t, repo, "rev-parse", "HEAD")
-		importNow(t, home, repo, claude)
-		if got := gitT(t, repo, "rev-parse", "HEAD"); got != head {
-			t.Error("the rerun imported the pending project again")
-		}
-		if rec := readRecord(t, repo); rec.Files[key].Path == "" || len(rec.Pending) != 0 {
-			t.Errorf("record = %+v, want the project done", rec)
-		}
-	})
-
-	t.Run("a changed file is not complete", func(t *testing.T) {
-		autoMemory(t, claude, shop, "review_rules.md", flat("review-rules", "Read before you review.", "feedback", "Review tiny diffs."))
-		complete, out := importNow(t, home, repo, claude)
-		if complete || !strings.Contains(out, "review_rules.md: it changed since its import") {
-			t.Errorf("complete = %v, output =\n%s\nwant the changed file named", complete, out)
-		}
-	})
+		n += len(vs)
+	}
+	return n
 }
 
-func TestImportSafety(t *testing.T) {
-	home, repo, _ := newMemory(t)
-	claude := filepath.Join(home, ".claude")
-	remember(t, home, "shared", "Read when you share a fact across projects.")
-	// The tokens are built from parts, so no scanner takes this file for a leak.
-	token := "ghp_" + strings.Repeat("a1B2", 9)
-
-	p := mkdirT(t, filepath.Join(home, "dev", "p"))
-	autoMemory(t, claude, p, "typed.md", "---\nname: typed\ndescription: Read when you test.\ntype: "+token+"\n---\nBody.\n")
-	autoMemory(t, claude, p, "escaped.md", "---\nname: escaped\ndescription: \"Read when you send Bearer\\u0020Abcd"+"1234efgh.\"\ntype: user\n---\nBody.\n")
-	autoMemory(t, claude, p, "a.md", flat("alpha_name", "Read when you test alpha.", "user", "Alpha."))
-	autoMemory(t, claude, p, "b.md", flat("beta", "Read when you test beta.", "user", "See [[alpha_name]] and [the note](../notes/x.md)."))
-	autoMemory(t, claude, p, "shared.md", flat("shared", "Read when you test shared.", "user", "token "+token))
-	autoMemory(t, claude, p, "c.md", flat("gamma", "Read when you test gamma.", "user", "See [[shared]]."))
-	importNow(t, home, repo, claude)
-
-	t.Run("no secret reaches a commit", func(t *testing.T) {
-		all := gitT(t, repo, "log", "-p", "--format=%B")
-		for _, s := range []string{token, "1234efgh"} {
-			if strings.Contains(all, s) {
-				t.Errorf("the history holds %q", s)
-			}
-		}
-		for _, f := range []string{"typed", "escaped"} {
-			if _, err := os.Stat(filepath.Join(repo, "dev", "p", "memories", f+".md")); err == nil {
-				t.Errorf("%s was imported", f)
-			}
-		}
-	})
-
-	t.Run("a link to a file left out does not reach another memory", func(t *testing.T) {
-		got := readT(t, filepath.Join(repo, "dev", "p", "memories", "gamma.md"))
-		if strings.Contains(got, "[[shared]]") || !strings.Contains(got, "See shared.") {
-			t.Errorf("gamma =\n%s\nwant the link to the file left out without brackets", got)
-		}
-	})
-
-	t.Run("a retry keeps the links by the original name", func(t *testing.T) {
-		commitByHand(t, repo, map[string]string{"dev/p/notes/x.md": "---\nname: x\ndescription: \"Read when you test x.\"\n---\n\nX.\n"})
-		importNow(t, home, repo, claude)
-		got := readT(t, filepath.Join(repo, "dev", "p", "memories", "beta.md"))
-		if !strings.Contains(got, "[[alpha-name]]") {
-			t.Errorf("beta =\n%s\nwant [[alpha-name]], by the original name of a file imported before", got)
-		}
-	})
-
-	t.Run("a crash before the commit leaves nothing behind", func(t *testing.T) {
-		s := mkdirT(t, filepath.Join(home, "dev", "s"))
-		autoMemory(t, claude, s, "fact.md", flat("s-fact", "Read when you test s.", "user", "S."))
-		// The process wrote the file and an index, then stopped before the commit.
-		planned := "dev/s/memories/s-fact.md"
-		writeT(t, repo, planned, "a half-written memory\n")
-		writeT(t, repo, "README.md", readT(t, filepath.Join(repo, "README.md"))+"- a stray line\n")
-		rec := readRecord(t, repo)
-		key := filepath.Join(claude, "projects", projectFolder(s), "memory", "fact.md")
-		rec.Pending = map[string]pendingProject{projectFolder(s): {Token: "0123456789abcdef", Files: map[string]importedFile{key: {Hash: "x", Path: planned}}}}
-		b, _ := json.Marshal(rec)
-		writeT(t, store.StateDir(repo), "import.json", string(b))
-
-		importNow(t, home, repo, claude)
-		if got := gitT(t, repo, "status", "--porcelain"); got != "" {
-			t.Errorf("status = %q, want a clean tree", got)
-		}
-		if got := readT(t, filepath.Join(repo, planned)); !strings.Contains(got, "name: s-fact") {
-			t.Errorf("s-fact =\n%s\nwant the imported memory", got)
-		}
-		if strings.Contains(readT(t, filepath.Join(repo, "README.md")), "stray") {
-			t.Error("the stray index line stayed")
-		}
-	})
+// headT returns the head at a path of the store, and fails the test on an error.
+func headT(t *testing.T, s *sqlstore.Store, level, kind, name string) sqlstore.Version {
+	t.Helper()
+	h, err := s.Head(level, kind, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }
 
-func TestImportBlockers(t *testing.T) {
-	home, repo, _ := newMemory(t)
-	claude := filepath.Join(home, ".claude")
-	shop := mkdirT(t, filepath.Join(home, "dev", "shop"))
-	autoMemory(t, claude, shop, "good.md", flat("good", "Read when you test.", "user", "Good."))
-	autoMemory(t, claude, shop, "leaky.md", flat("leaky", "Read when you test.", "user", "token ghp_"+strings.Repeat("a1B2", 9)))
+// storeCommandNames are the commands of the SQLite store that orient lists, in its order.
+var storeCommandNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "verify", "review", "accept", "import", "export", "init", "join", "version"}
 
-	if out, _ := run(t, home, "", "inbox"); strings.Contains(out, "Auto-memory") {
-		t.Errorf("inbox before any import =\n%s\nwant no word of auto-memory", out)
-	}
-	if complete, _ := importNow(t, home, repo, claude); complete {
-		t.Fatal("complete = true with a file left out")
-	}
-	out, err := run(t, home, "", "inbox")
-	if err != nil || !strings.Contains(out, "Auto-memory stays on") || !strings.Contains(out, "leaky.md: it holds a likely secret") {
-		t.Errorf("inbox: %v\n%s\nwant the file that keeps auto-memory on, with its reason", err, out)
-	}
+// storeHelpNames are the commands of the SQLite store that help lists, in its order: those of orient, and the
+// rare ones after draft.
+var storeHelpNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "post", "wait", "stats", "reflect", "verify", "review", "ui", "accept", "import", "export", "init", "join", "help", "version"}
 
-	var asked string
-	if ok, err := acceptExclusions(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(false, &asked)}, repo); err != nil || ok {
-		t.Errorf("acceptExclusions with no = %v, %v", ok, err)
-	}
-	if out, _ := run(t, home, "", "inbox"); !strings.Contains(out, "leaky.md: it holds a likely secret") {
-		t.Errorf("inbox after a no =\n%s\nwant the file still listed", out)
-	}
+// entry is the state of one path of a folder: its mode, and its bytes or the target of its link.
+type entry struct {
+	mode fs.FileMode
+	data string
+}
 
-	var shown strings.Builder
-	if ok, err := acceptExclusions(Env{Dir: home, Out: &shown, Confirm: answer(true, &asked)}, repo); err != nil || !ok {
-		t.Errorf("acceptExclusions with yes = %v, %v", ok, err)
+// snapshotOf returns the state of every path under dir, with .git.
+func snapshotOf(t *testing.T, dir string) map[string]entry {
+	t.Helper()
+	out := map[string]entry{}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		e := entry{mode: info.Mode()}
+		switch {
+		case info.Mode()&fs.ModeSymlink != 0:
+			e.data, err = os.Readlink(p)
+		case info.Mode().IsRegular():
+			var b []byte
+			b, err = os.ReadFile(p)
+			e.data = string(b)
+		}
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		out[filepath.ToSlash(rel)] = e
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(shown.String(), "leaky.md") || asked == "" {
-		t.Errorf("acceptExclusions showed\n%s\nand asked %q, want the file and one question", shown.String(), asked)
+	return out
+}
+
+func TestImportSkipsTheLeftovers(t *testing.T) {
+	storeEnv(t)
+	tree := writeTree(t, eachKind[:1])
+	for _, rel := range []string{
+		".DS_Store",
+		"dev/app/.DS_Store",
+		"memories/._greet.md",
+		"memories/greet.md~",
+		"memories/.greet.md.swp",
+		"memories/#greet.md#",
+		"memories/greet.md.orig",
+		".idea/workspace.xml",
+		"dev/.vscode/settings.json",
+		"Thumbs.db",
+	} {
+		writeT(t, tree, rel, "leftover")
 	}
-	if out, _ := run(t, home, "", "inbox"); strings.Contains(out, "Auto-memory stays on") {
-		t.Errorf("inbox after a yes =\n%s\nwant no blocker", out)
-	}
-	if complete, _ := importNow(t, home, repo, claude); !complete {
-		t.Error("complete = false after the person accepted the file")
+	out := importT(t, tree)
+	wantCounts(t, out, map[string]int{"first versions": 1, "skipped files": 0, "leftovers": 10})
+	for _, word := range []string{"DS_Store", "greet.md", "idea", "vscode", "Thumbs"} {
+		if strings.Contains(out, word) {
+			t.Errorf("the report names the leftover %s:\n%s", word, out)
+		}
 	}
 }
 
-func TestAcceptExclusionsRace(t *testing.T) {
-	home, repo, _ := newMemory(t)
-	claude := filepath.Join(home, ".claude")
-	shop := mkdirT(t, filepath.Join(home, "dev", "shop"))
-	leaky := autoMemory(t, claude, shop, "leaky.md", flat("leaky", "Read when you test.", "user", "token ghp_"+strings.Repeat("a1B2", 9)))
-	importNow(t, home, repo, claude)
-	ok, err := acceptExclusions(Env{Dir: home, Out: &strings.Builder{}, Confirm: func(string) (bool, error) {
-		// Auto-memory writes while the person answers.
-		writeT(t, filepath.Dir(leaky), "leaky.md", flat("leaky", "Read when you test.", "user", "token ghp_"+strings.Repeat("c3D4", 9)))
-		autoMemory(t, claude, shop, "fresh.md", flat("fresh", "Read when you test.", "user", "Fresh."))
-		return true, nil
-	}}, repo)
-	if err != nil || ok {
-		t.Errorf("acceptExclusions = %v, %v, want false: the files changed after the person saw them", ok, err)
+func TestImportOfEachKind(t *testing.T) {
+	home := newHome(t)
+	t.Setenv("MEMCORE_HOME", "")
+	tree := writeTree(t, eachKind)
+
+	out := importT(t, tree)
+
+	wantCounts(t, out, map[string]int{"first versions": len(eachKind), "new versions": 0, "unchanged files": 0,
+		"skipped files": 0, "leftovers": 0, "level indexes": 2, "kept documents": 0})
+	s := openStoreT(t, filepath.Join(home, ".memcore"))
+	for _, f := range eachKind {
+		h := headT(t, s, f.level, f.kind, f.name)
+		if h.Exec != f.exec {
+			t.Errorf("%s: the executable flag is %v, want %v", f.path, h.Exec, f.exec)
+		}
+		if want := sqlstore.StoredHash(f.kind, []byte(f.body)); h.Body != want {
+			t.Errorf("%s: the body is %s, want %s", f.path, h.Body, want)
+		}
+		b, err := s.Render(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.kind != "memory" && f.kind != "plan" && f.kind != "note" && string(b) != f.body {
+			t.Errorf("%s: the store renders %q, want %q", f.path, b, f.body)
+		}
 	}
-	out, _ := run(t, home, "", "inbox")
-	if !strings.Contains(out, "leaky.md") || !strings.Contains(out, "fresh.md") {
-		t.Errorf("inbox =\n%s\nwant the changed file and the new file listed", out)
+	h := headT(t, s, "", "memory", "greet")
+	if got, err := s.Sessions(h.Doc); err != nil || !reflect.DeepEqual(got, []string{"claude:1"}) {
+		t.Errorf("the sessions of greet are %v, %v, want [claude:1]", got, err)
+	}
+	h = headT(t, s, "dev/app", "plan", "release")
+	if got, err := s.Sessions(h.Doc); err != nil || len(got) != 0 {
+		t.Errorf("the sessions of release are %v, %v, want none", got, err)
 	}
 }
 
-func TestBlockersAfterTheSwitch(t *testing.T) {
-	home, repo, _ := newMemory(t)
-	claude := filepath.Join(home, ".claude")
-	shop := mkdirT(t, filepath.Join(home, "dev", "shop"))
-	src := autoMemory(t, claude, shop, "fact.md", flat("fact", "Read when you test.", "user", "A fact."))
-	if complete, _ := importNow(t, home, repo, claude); !complete {
-		t.Fatal("complete = false")
+func TestSecondImportWritesNothing(t *testing.T) {
+	dir := storeEnv(t)
+	tree := writeTree(t, eachKind)
+	importT(t, tree)
+	n := versionCount(t, dir)
+
+	out := importT(t, tree)
+
+	wantCounts(t, out, map[string]int{"first versions": 0, "new versions": 0, "unchanged files": len(eachKind), "kept documents": 0})
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the store holds %d versions after the second import, want %d", got, n)
 	}
-	writeT(t, claude, "settings.json", "{\n  \"autoMemoryEnabled\": false\n}\n")
-	writeT(t, filepath.Dir(src), "fact.md", flat("fact", "Read when you test.", "user", "A changed fact."))
-	out, _ := run(t, home, "", "inbox")
-	if strings.Contains(out, "stays on") || !strings.Contains(out, "fact.md: it changed since its import") {
-		t.Errorf("inbox =\n%s\nwant the changed file, without a claim that auto-memory is on", out)
+}
+
+func TestImportOfAChangedFile(t *testing.T) {
+	for _, c := range []struct {
+		what                    string
+		level, kind, name, path string
+		change                  func(t *testing.T, tree string)
+	}{
+		{"the body", "", "memory", "greet", "memories/greet.md", func(t *testing.T, tree string) {
+			writeFile(t, tree, "memories/greet.md", strings.Replace(eachKind[0].body, "hello", "hello again", 1), false)
+		}},
+		{"the executable flag", "bin", "script", "lib.py", "+bin/bin/lib.py", func(t *testing.T, tree string) {
+			writeFile(t, tree, "+bin/bin/lib.py", eachKind[6].body, true)
+		}},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			dir := storeEnv(t)
+			tree := writeTree(t, eachKind)
+			importT(t, tree)
+			s := openStoreT(t, dir)
+			old := headT(t, s, c.level, c.kind, c.name)
+			c.change(t, tree)
+
+			out := importT(t, tree)
+
+			wantCounts(t, out, map[string]int{"first versions": 0, "new versions": 1, "unchanged files": len(eachKind) - 1})
+			h := headT(t, s, c.level, c.kind, c.name)
+			if !reflect.DeepEqual(h.Parents, []string{old.ID}) || h.Doc != old.Doc {
+				t.Errorf("the new head %s of %s has the parents %v in %s, want [%s] in %s", h.ID, c.path, h.Parents, h.Doc, old.ID, old.Doc)
+			}
+		})
 	}
+}
+
+func TestImportOfNewSessionsOnly(t *testing.T) {
+	dir := storeEnv(t)
+	tree := writeTree(t, eachKind)
+	importT(t, tree)
+	s := openStoreT(t, dir)
+	old := headT(t, s, "", "memory", "greet")
+	writeFile(t, tree, "memories/greet.md", strings.Replace(eachKind[0].body, "  - claude:1\n", "  - claude:1\n  - codex:2\n", 1), false)
+
+	out := importT(t, tree)
+
+	wantCounts(t, out, map[string]int{"first versions": 0, "new versions": 0, "unchanged files": len(eachKind)})
+	if h := headT(t, s, "", "memory", "greet"); h.ID != old.ID {
+		t.Errorf("the head of greet is %s, want %s", h.ID, old.ID)
+	}
+	if got, err := s.Sessions(old.Doc); err != nil || !reflect.DeepEqual(got, []string{"claude:1", "codex:2"}) {
+		t.Errorf("the sessions of greet are %v, %v, want [claude:1 codex:2]", got, err)
+	}
+}
+
+func TestImportReportsWhatItSkips(t *testing.T) {
+	dir := storeEnv(t)
+	tree := writeTree(t, eachKind[:1])
+	writeT(t, tree, ".gitignore", ".DS_Store\n")
+	writeT(t, tree, "notes.txt", "no document")
+	writeT(t, tree, "memories/fact.txt", "no document")
+	writeT(t, tree, "bin/sub/tool", "#!/bin/sh\n")
+	if err := os.Symlink("greet.md", filepath.Join(tree, "memories", "link.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("memories", filepath.Join(tree, "dev", "linked")); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := run(t, tree, "", "import", tree)
+
+	if err != nil {
+		t.Fatalf("import: %v, want no error\n%s", err, out)
+	}
+	wantCounts(t, out, map[string]int{"first versions": 1, "skipped files": 6})
+	for _, line := range []string{
+		"skipped .gitignore: ",
+		"skipped notes.txt: ",
+		"skipped memories/fact.txt: ",
+		"skipped bin/sub/tool: ",
+		"skipped memories/link.md: a symbolic link",
+		"skipped dev/linked: a symbolic link",
+	} {
+		if !strings.Contains(out, "\n"+line) && !strings.HasPrefix(out, line) {
+			t.Errorf("the report has no line %q:\n%s", line, out)
+		}
+	}
+	if _, err := openStoreT(t, dir).Head("", "memory", "link"); !errors.Is(err, sqlstore.ErrNotFound) {
+		t.Errorf("the head of the link is %v, want ErrNotFound", err)
+	}
+}
+
+func TestImportNeverForgets(t *testing.T) {
+	dir := storeEnv(t)
+	tree := writeTree(t, eachKind)
+	importT(t, tree)
+	if err := os.Remove(filepath.Join(tree, "glossary.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(tree, "skills")); err != nil {
+		t.Fatal(err)
+	}
+
+	out := importT(t, tree)
+
+	wantCounts(t, out, map[string]int{"unchanged files": len(eachKind) - 2, "kept documents": 2})
+	s := openStoreT(t, dir)
+	headT(t, s, "", "glossary", "")
+	headT(t, s, "", "skill", "voice/SKILL.md")
+}
+
+func TestImportRefusesAStoreInsideItsTree(t *testing.T) {
+	tree := writeTree(t, eachKind[:1])
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(tree, link); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotOf(t, tree)
+	for _, dir := range []string{tree, filepath.Join(tree, "store"), filepath.Join(link, "a", "store")} {
+		t.Setenv("MEMCORE_HOME", dir)
+		if out, err := run(t, tree, "", "import", tree); err == nil {
+			t.Errorf("MEMCORE_HOME=%s: the import succeeded:\n%s", dir, out)
+		}
+	}
+	// In the first case the tree is the folder of the store, so the refused import logs its event there.
+	if err := os.Remove(filepath.Join(tree, storeLogFile)); err != nil {
+		t.Fatal(err)
+	}
+	if after := snapshotOf(t, tree); !reflect.DeepEqual(after, before) {
+		t.Errorf("a refused import changed its tree")
+	}
+}
+
+func TestImportSkipsAPathInConflict(t *testing.T) {
+	for _, c := range []struct {
+		what   string
+		forget bool // each head of the conflict is a forget
+	}{
+		{"two live heads", false},
+		{"two forgotten heads", true},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			dir := storeEnv(t)
+			tree := writeTree(t, eachKind)
+			importT(t, tree)
+			s := openStoreT(t, dir)
+			old := headT(t, s, "", "glossary", "")
+			for _, body := range []string{"# One\n", "# Two\n"} {
+				v, err := s.Write(sqlstore.Change{Parents: []string{old.ID}, Kind: "glossary", Body: []byte(body)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c.forget {
+					if _, err := s.Write(sqlstore.Change{Parents: []string{v.ID}, Kind: "glossary", Forgotten: true}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			n := versionCount(t, dir)
+			writeFile(t, tree, "glossary.md", "# Three\n", false)
+
+			out := importT(t, tree)
+
+			wantCounts(t, out, map[string]int{"first versions": 0, "new versions": 0, "skipped files": 1})
+			if !strings.Contains(out, "skipped glossary.md: a conflict of heads") {
+				t.Errorf("the report names no conflict of glossary.md:\n%s", out)
+			}
+			if got := versionCount(t, dir); got != n {
+				t.Errorf("the store holds %d versions after the import, want %d", got, n)
+			}
+		})
+	}
+}
+
+// shownT returns the shown version at a path of the store, and fails the test on an error.
+func shownT(t *testing.T, s *sqlstore.Store, level, kind, name string) sqlstore.Version {
+	t.Helper()
+	v, err := s.Shown(level, kind, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestImportAcceptsASkillAndAScript(t *testing.T) {
+	dir := storeEnv(t)
+	importT(t, writeTree(t, eachKind))
+	s := openStoreT(t, dir)
+	for _, f := range eachKind {
+		if !sqlstore.Waits(f.kind) {
+			continue
+		}
+		if h, v := headT(t, s, f.level, f.kind, f.name), shownT(t, s, f.level, f.kind, f.name); v.ID != h.ID {
+			t.Errorf("%s: the shown version is %s, want the imported head %s", f.path, v.ID, h.ID)
+		}
+	}
+	if vs, err := s.Unaccepted(); err != nil || len(vs) != 0 {
+		t.Errorf("after the import, Unaccepted returned %d versions, %v; want none", len(vs), err)
+	}
+}
+
+func TestImportAcceptsAnUnchangedUnacceptedHead(t *testing.T) {
+	dir := storeEnv(t)
+	const body = "#!/bin/sh\n# Run when you check.\n"
+	s := openStoreT(t, dir)
+	v, err := s.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "bin", Kind: "script", Name: "check", Exec: true, Body: []byte(body)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := writeTree(t, []treeFile{{"+bin/bin/check", "bin", "script", "check", true, body}})
+
+	out := importT(t, tree)
+
+	wantCounts(t, out, map[string]int{"first versions": 0, "new versions": 0, "unchanged files": 1})
+	if got := shownT(t, s, "bin", "script", "check"); got.ID != v.ID {
+		t.Errorf("the shown version is %s, want the unchanged head %s", got.ID, v.ID)
+	}
+}
+
+func TestImportRefusesTheFilesFolder(t *testing.T) {
+	dir := storeEnv(t)
+	files := filepath.Join(dir, "files")
+	writeFile(t, files, "skills/voice/SKILL.md", "---\ndescription: Read before you write.\n---\n", false)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(files, link); err != nil {
+		t.Fatal(err)
+	}
+	trees := []string{files, filepath.Join(files, "skills"), link, filepath.Join(link, "skills")}
+	if _, err := os.Stat(filepath.Join(dir, "FILES")); err == nil {
+		// The file system ignores case, so another spelling names the folder files too.
+		trees = append(trees, filepath.Join(dir, "FILES"), filepath.Join(dir, "Files", "Skills"))
+	}
+	for _, tree := range trees {
+		if out, err := run(t, t.TempDir(), "", "import", tree); err == nil || !strings.Contains(err.Error(), "files") {
+			t.Errorf("the import of %s returned %v, want a refusal that names the folder files\n%s", tree, err, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "memory.db")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused import opened the store, or the check failed: %v", err)
+	}
+}
+
+func TestImportRefusesAnAgent(t *testing.T) {
+	dir := storeEnv(t)
+	tree := writeTree(t, eachKind)
+	t.Setenv("CLAUDECODE", "1")
+	if out, err := run(t, tree, "", "import", tree); !errors.Is(err, guards.ErrNoPerson) {
+		t.Errorf("an agent's import returned %v, want ErrNoPerson\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "memory.db")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("an agent opened the store, or the check failed: %v", err)
+	}
+}
+
+func TestExportAfterImportIsTheSameTree(t *testing.T) {
+	storeEnv(t)
+	files := slices.Clone(eachKind)
+	for i, f := range files {
+		if f.kind == "plan" {
+			files[i].body = "---\nname: release\ndescription: Read when you release.\n---\n\n# Release\n" // no empty session list
+		}
+	}
+	tree := writeTree(t, files)
+	importT(t, tree)
+
+	dst := exportT(t)
+
+	got := exportedFiles(t, dst)
+	if len(got) != len(files) {
+		t.Errorf("the export holds %d files, want %d", len(got), len(files))
+	}
+	for _, f := range files {
+		mode, ok := got[f.path]
+		if !ok {
+			t.Errorf("the export misses %s", f.path)
+			continue
+		}
+		if want := exportedFiles(t, tree)[f.path]; mode != want {
+			t.Errorf("%s: the mode is %v, want %v", f.path, mode, want)
+		}
+		if data := readT(t, filepath.Join(dst, filepath.FromSlash(f.path))); data != f.body {
+			t.Errorf("%s: the export holds %q, want %q", f.path, data, f.body)
+		}
+	}
+}
+
+// TestImportRefusesReservedPath checks that import skips a document under -/, the prefix that the wiki keeps for
+// itself, and imports the others.
+func TestImportRefusesReservedPath(t *testing.T) {
+	newHome(t)
+	dir := storeEnv(t)
+	tree := t.TempDir()
+	writeT(t, tree, "-/memories/hidden.md", memoryText("hidden", "Read when you need a hidden fact.", "A hidden fact."))
+	writeT(t, tree, "work/memories/fact.md", memoryText("fact", "Read when you need a fact.", "A fact."))
+	out := importT(t, tree)
+	wantCounts(t, out, map[string]int{"first versions": 1, "skipped files": 1})
+	if !strings.Contains(out, "-/memories/hidden.md") || !strings.Contains(out, "-/") {
+		t.Errorf("the report names no skip of -/memories/hidden.md:\n%s", out)
+	}
+	hs, err := openStoreT(t, dir).Heads()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hs {
+		if h.Level == "-" {
+			t.Errorf("the store holds %s %s at the level -", h.Kind, h.Name)
+		}
+	}
+}
+
+// plainTree writes a tree of documents into a new folder for an import: memories at two levels, a note, a plan
+// and the voice skill. It returns the folder.
+func plainTree(t *testing.T) string {
+	t.Helper()
+	tree := t.TempDir()
+	writeT(t, tree, "memories/a-fact.md", memoryText("a-fact", "Read when you need a fact about the person.", "A fact."))
+	writeT(t, tree, "dev/memories/small-commits.md", memoryText("small-commits", "Read before you commit: one change per commit.", "One change per commit."))
+	writeT(t, tree, "dev/notes/slow.md", noteText("slow", "Search is slow."))
+	writeT(t, tree, "dev/plans/release.md", "---\nname: release\ndescription: \"Read when you cut a release.\"\n---\n")
+	writeT(t, tree, voicePath, shortVoice)
+	return tree
 }

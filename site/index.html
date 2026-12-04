@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>memcore</title>
-<meta name="description" content="Long-term memory for the agents you work with, kept as plain markdown in git.">
+<meta name="description" content="Long-term memory for the agents you work with, kept in a local SQLite store and synced through a bucket.">
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <style>
   :root { --fg: #000; --bg: #fff; --muted: #555; --line: #ddd; }
@@ -46,7 +46,7 @@
     </div>
   </header>
 
-  <p>memcore is long-term memory for the agents you work with, kept as plain markdown in git. The working tree holds what is true now, and history holds earlier beliefs. The <code>memcore</code> command does the git work for the agents. It runs the installed git, so you install nothing else.</p>
+  <p>memcore is long-term memory for the agents you work with. It keeps each document as markdown in a local SQLite store. The head of a document holds what is true now, and its history holds earlier beliefs. A bucket on S3, or a shared folder, syncs the store between your machines. memcore is one executable, so you install nothing else.</p>
 
   <p>Agents forget between sessions, so you repeat the same instructions again and again. Your attention is the scarcest resource in this work. memcore keeps what you teach your agents, so you never tell an agent the same thing twice.</p>
 
@@ -56,19 +56,19 @@
   <p><strong>Homebrew</strong></p>
   <p>If you already use the shell installer, <a href="https://github.com/atmin/memcore/blob/main/docs/install.md#switch-from-the-shell-installer-to-homebrew">follow the steps to switch to Homebrew</a>.</p>
   <pre>brew install atmin/tap/memcore</pre>
-  <p>To update, run <code>brew upgrade atmin/tap/memcore</code>. If you want the desktop application, run <code>memcore ui --install</code> after installation and each upgrade.</p>
+  <p>To update, run <code>brew upgrade atmin/tap/memcore</code>. If you want the application of the wiki, run <code>memcore ui --install</code> after installation and each upgrade.</p>
 
   <p><strong>Shell installer</strong></p>
   <pre>curl -fsSL https://memco.re/install | sh</pre>
-  <p>The script checks the SHA-256 of the download, installs memcore in <code>~/.local/bin</code> and adds the desktop application. It needs no <code>sudo</code>. To update, run the installer again. <a href="https://github.com/atmin/memcore/blob/main/site/install">Read the install script</a>.</p>
+  <p>The script checks the SHA-256 of the download, installs memcore in <code>~/.local/bin</code> and adds the application of the wiki. It needs no <code>sudo</code>. To update, run the installer again. <a href="https://github.com/atmin/memcore/blob/main/site/install">Read the install script</a>.</p>
 
-  <p>After either method, run <code>command -v memcore</code>. For Homebrew, the path should be <code>$(brew --prefix)/bin/memcore</code>. For the shell installer, it should be <code>~/.local/bin/memcore</code>. Then set up the machine with your memory remote.</p>
-  <pre>memcore init git@github.com:you/memory.git</pre>
+  <p>After either method, run <code>command -v memcore</code>. For Homebrew, the path should be <code>$(brew --prefix)/bin/memcore</code>. For the shell installer, it should be <code>~/.local/bin/memcore</code>. Then set up the machine.</p>
+  <pre>memcore init</pre>
 
   <h2>Uninstall</h2>
-  <p>Use the command for your install method. Both keep your memory repo.</p>
+  <p>Use the command for your install method. Both keep your store.</p>
   <p><strong>Homebrew</strong></p>
-  <pre>memcore init --undo &amp;&amp; memcore ui --uninstall &amp;&amp; brew uninstall atmin/tap/memcore</pre>
+  <pre>memcore init --undo &amp;&amp; memcore ui --stop &amp;&amp; memcore ui --uninstall &amp;&amp; brew uninstall atmin/tap/memcore</pre>
   <p><strong>Shell installer</strong></p>
   <pre>curl -fsSL https://memco.re/uninstall | sh</pre>
   <p>For switching install methods or building from source, see the <a href="https://github.com/atmin/memcore/blob/main/docs/install.md">install guide</a>.</p>

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
 
@@ -58,92 +60,21 @@ func Late(name string, args []string) bool {
 	return name == "hook" && len(args) == 1 && args[0] == "tool"
 }
 
-// Run runs one command of the table, then appends its event to the use log of the memory repo.
-// A command outside a memory repo, such as a failed init, logs nothing. A command of the SQLite store runs
-// before Run locates the memory repo, and runStore appends its event to the use log of the store.
+// Run runs one command of the store, and runStore appends its event to the use log of the store.
 func Run(env Env, name string, args []string) error {
-	if run, ok := sqlCommand(name); ok {
-		return runStore(env, name, args, run)
+	run, ok := storeCommand(name)
+	if !ok {
+		return fmt.Errorf("%w %q", ErrUnknown, name)
 	}
-	var cmd *Command
-	for _, c := range Table() {
-		if c.Name == name {
-			cmd = &c
-			break
-		}
-	}
-	e := &Event{Command: name}
-	e.Agent, e.Session = agentSession()
-	repo, rerr := memoryRepo()
-	late := Late(name, args)
-	if !late {
-		locate(e, env.Dir, repo, rerr == nil)
-	}
-	env.Event = e
-	var err error
-	switch {
-	case cmd == nil:
-		err = fmt.Errorf("%w %q", ErrUnknown, name)
-	case slices.Contains(args, "--help") || slices.Contains(args, "-h"):
-		_, err = io.WriteString(env.Out, help(*cmd))
-	default:
-		err = cmd.Run(env, args)
-	}
-	if isInput(err) {
-		err = fmt.Errorf("%w; memcore help %s shows the input", err, name)
-	}
-	warnings := env.Err
-	if late {
-		if e.quiet || rerr != nil {
-			return nil // nothing to log
-		}
-		// A read changes no commit, so the commits after the command equal the commits before it.
-		locate(e, env.Dir, repo, rerr == nil)
-		warnings = io.Discard
-	}
-	if internal() {
-		// A session of a reflect pass is memcore's own work, so it logs nothing and starts no background work.
-		if late {
-			return nil
-		}
-		return err
-	}
-	e.Time = time.Now().UTC().Format(time.RFC3339)
-	e.Outcome = "ok"
-	if err != nil {
-		e.Outcome, e.Error = "error", redact(err, e.inputs)
-	}
-	if rerr == nil {
-		if e.Commit == "" {
-			e.Commit = headCommit(repo) // init made the first commit
-		}
-		if lerr := appendEvent(repo, e); lerr != nil {
-			fmt.Fprintf(warnings, "warning: %v\n", lerr)
-		}
-		if kerr := keep(repo, e); kerr != nil {
-			fmt.Fprintf(warnings, "warning: %v\n", kerr)
-		}
-		if _, serr := os.Stat(filepath.Join(repo, ".git")); serr == nil {
-			if berr := autoSnapshot(repo, name, e.started); berr != nil {
-				fmt.Fprintf(warnings, "warning: %v\n", berr)
-			}
-			if berr := autoPush(repo, name); berr != nil {
-				fmt.Fprintf(warnings, "warning: %v\n", berr)
-			}
-		}
-	}
-	if late {
-		return nil
-	}
-	return err
+	return runStore(env, name, args, run)
 }
 
-// runSQL runs a command of the SQLite store. It prints the help for --help and -h, and ends an input error with
-// the pointer to the help, as Run does for a command of the git store. runStore writes its event.
-func runSQL(env Env, name string, args []string, run func(Env, []string) error) error {
+// runCommand runs a command of the SQLite store. It prints the help for --help and -h, and ends an input error with
+// the pointer to the help. runStore writes its event.
+func runCommand(env Env, name string, args []string, run func(Env, []string) error) error {
 	var err error
 	if slices.Contains(args, "--help") || slices.Contains(args, "-h") {
-		err = runSQLHelp(env, []string{name})
+		err = runHelp(env, []string{name})
 	} else {
 		err = run(env, args)
 	}
@@ -161,44 +92,12 @@ func internal() bool {
 	return os.Getenv(internalEnv) != ""
 }
 
-// locate fills the level of the working directory, when the event has none, and the commits of the memory repo.
-func locate(e *Event, dir, repo string, hasRepo bool) {
-	if e.Level == "" {
-		if h, err := home(); err == nil {
-			if level, err := store.Level(dir, h); err == nil {
-				e.Level = title(level)
-			}
-		}
-	}
-	if hasRepo {
-		e.Commit, e.Accepted = headCommit(repo), acceptedCommit(repo)
-	}
-}
-
 // title writes a level as orient titles it: ~ for the root, ~/<level> otherwise.
 func title(level string) string {
 	if level == "" {
 		return "~"
 	}
 	return "~/" + level
-}
-
-// headCommit returns the commit at HEAD of the memory repo, or "" when it has none.
-func headCommit(repo string) string {
-	out, err := store.Git(repo, "rev-parse", "-q", "--verify", "HEAD")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(out)
-}
-
-// acceptedCommit returns the accepted commit of the memory repo, or "" when it has none.
-func acceptedCommit(repo string) string {
-	out, err := store.Git(repo, "rev-parse", "-q", "--verify", acceptedRef)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(out)
 }
 
 // input marks text that came from standard input, so the log never holds it, even inside an error.
@@ -225,50 +124,124 @@ func redact(err error, inputs []string) string {
 	return msg
 }
 
-// appendEvent appends one event to the use log, when the memory repo exists.
-func appendEvent(repo string, e *Event) error {
-	if _, err := os.Stat(filepath.Join(repo, ".git")); err != nil {
+// storeLogFile is the use log of the SQLite store, in the folder of the store. It holds one event for each line,
+// in the form of the use log of the memory repo. It does not sync.
+const storeLogFile = "log.jsonl"
+
+// runStore runs a command of the SQLite store, then appends its event to the use log of the store, starts a sync,
+// and starts the resident memcore by autoServe. The event holds no commit of git, and Run calls no keep for it: the store has no ref. Run appends nothing
+// for sync and serve, for a quiet call, in a session of a reflect pass, and when the folder of the store does not exist after
+// the command. A session of a reflect pass starts no sync either. A failed append or start warns, and keeps the
+// result of the command. For a late call, Run returns no error and prints no warning.
+func runStore(env Env, name string, args []string, run func(Env, []string) error) error {
+	late := Late(name, args)
+	e := &Event{Command: name}
+	e.Agent, e.Session = agentSession()
+	if !late {
+		e.Level = storeLevel(env.Dir)
+	}
+	env.Event = e
+	err := runCommand(env, name, args, run)
+	if internal() {
+		// A session of a reflect pass is memcore's own work, so it logs nothing and starts no background work.
+		if late {
+			return nil
+		}
+		return err
+	}
+	warnings := env.Err
+	if late {
+		warnings = io.Discard
+	}
+	if name != "sync" && name != "serve" && !(late && e.quiet) {
+		e.Time = time.Now().UTC().Format(time.RFC3339)
+		e.Outcome = "ok"
+		if err != nil {
+			e.Outcome, e.Error = "error", redact(err, e.inputs)
+		}
+		if dir, derr := storeDir(); derr == nil {
+			if lerr := appendStoreEvent(dir, e); lerr != nil {
+				fmt.Fprintf(warnings, "warning: %v\n", lerr)
+			}
+		}
+	}
+	if serr := autoSync(name, args); serr != nil {
+		fmt.Fprintf(warnings, "warning: %v\n", serr)
+	}
+	autoServe(name, args, err)
+	if late {
 		return nil
 	}
-	if err := os.MkdirAll(store.StateDir(repo), 0o755); err != nil {
-		return fmt.Errorf("create the local state: %w", err)
+	return err
+}
+
+// storeLevel returns the level of the working directory dir as orient titles it, by levelOf, or "" outside home.
+func storeLevel(dir string) string {
+	h, err := home()
+	if err != nil {
+		return ""
+	}
+	level, err := levelOf(dir, h)
+	if err != nil {
+		return ""
+	}
+	return title(level)
+}
+
+// appendStoreEvent appends one event to the use log of the store in dir, as one line with one write, when the
+// folder exists. The file has the mode 0600, also when it existed with a wider mode.
+func appendStoreEvent(dir string, e *Event) error {
+	info, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("find the store folder: %w", err)
+	}
+	if !info.IsDir() {
+		return nil
 	}
 	line, err := json.Marshal(e)
 	if err != nil {
 		return fmt.Errorf("encode the event: %w", err)
 	}
-	f, err := os.OpenFile(filepath.Join(store.StateDir(repo), "log.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(filepath.Join(dir, storeLogFile), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return fmt.Errorf("open the use log: %w", err)
+		return fmt.Errorf("open the use log of the store: %w", err)
 	}
 	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return fmt.Errorf("make the use log of the store private: %w", err)
+	}
 	if _, err := f.Write(append(line, '\n')); err != nil {
-		return fmt.Errorf("append to the use log: %w", err)
+		return fmt.Errorf("append to the use log of the store: %w", err)
 	}
 	return nil
 }
 
-// keep makes a ref under refs/memcore/seen/ for each commit of an event, accepted or not. So no rewrite and
-// no garbage collection loses a version that a session saw. push never sends these refs.
-func keep(repo string, e *Event) error {
-	if _, err := os.Stat(filepath.Join(repo, ".git")); err != nil {
-		return nil
-	}
-	var b strings.Builder
-	seen := map[string]bool{}
-	for _, list := range [][]string{{e.Commit, e.Accepted}, e.Made, e.Dropped, e.Folded, e.Pushed} {
-		for _, sha := range list {
-			if sha != "" && !seen[sha] {
-				seen[sha] = true
-				fmt.Fprintf(&b, "update refs/memcore/seen/%s %s\n", sha, sha)
-			}
+// readStoreLog reads the use log of the store in dir, as readLog reads the use log of the memory repo. It returns
+// the events, and the count of the broken lines.
+func readStoreLog(dir string) ([]Event, int, error) {
+	return readLogFile(filepath.Join(dir, storeLogFile))
+}
+
+// versionPaths returns the paths of the versions vs, each once and sorted, for the event of a command.
+func versionPaths(vs ...sqlstore.Version) []string {
+	var out []string
+	for _, v := range vs {
+		if p, err := sqlstore.PathOf(v.Level, v.Kind, v.Name); err == nil {
+			out = append(out, p)
 		}
 	}
-	if b.Len() == 0 {
-		return nil
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// versionIDs returns the ids of the versions vs, in their order, for the field Made of an event.
+func versionIDs(vs []sqlstore.Version) []string {
+	var out []string
+	for _, v := range vs {
+		out = append(out, v.ID)
 	}
-	if _, err := store.GitStdin(repo, b.String(), "update-ref", "--stdin"); err != nil {
-		return fmt.Errorf("keep the logged commits: %w", err)
-	}
-	return nil
+	return out
 }

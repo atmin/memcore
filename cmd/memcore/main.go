@@ -6,24 +6,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"runtime"
-	"strings"
 
 	"github.com/atmin/memcore/internal/commands"
 	"github.com/atmin/memcore/internal/guards"
 )
 
-// init locks the main goroutine to the main thread, where the native windows of memcore ui must live.
-func init() { runtime.LockOSThread() }
-
 func main() {
-	if exe, err := os.Executable(); err == nil {
-		if args, ok := bundleArgs(exe, os.Args[1:]); ok {
-			os.Args = append(os.Args[:1], args...)
-			logToFile()
-		}
-	}
 	if len(os.Args) < 2 {
 		usage(os.Stderr)
 		os.Exit(2)
@@ -68,36 +56,4 @@ func usage(w io.Writer) {
 			fmt.Fprintf(w, "  %-18s %s\n", c.Name+" "+c.Args, c.Text())
 		}
 	}
-}
-
-// bundleArgs returns the arguments of memcore.app: ui --app, when memcore runs inside a bundle with no command,
-// or with only the -psn_ argument of an old macOS.
-func bundleArgs(exe string, args []string) ([]string, bool) {
-	if !strings.Contains(exe, ".app/Contents/MacOS/") {
-		return nil, false
-	}
-	if len(args) == 0 || (len(args) == 1 && strings.HasPrefix(args[0], "-psn_")) {
-		return []string{"ui", "--app"}, true
-	}
-	return nil, false
-}
-
-// logToFile sends standard error to ~/Library/Logs/memcore.log, because an application has no terminal.
-func logToFile() {
-	h, err := os.UserHomeDir()
-	if err != nil {
-		return
-	}
-	dir := filepath.Join(h, "Library", "Logs")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
-	}
-	f, err := os.OpenFile(filepath.Join(dir, "memcore.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
-	}
-	if err := redirectStderr(f); err != nil {
-		fmt.Fprintf(f, "memcore: point standard error at the log: %v\n", err)
-	}
-	os.Stderr = f
 }

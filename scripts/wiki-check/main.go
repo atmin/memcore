@@ -88,7 +88,6 @@ func run() error {
 	if err := st.Close(); err != nil {
 		return fmt.Errorf("close the store: %w", err)
 	}
-	os.Setenv("MEMCORE_STORE", "sqlite")
 	os.Setenv("MEMCORE_HOME", dir)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -1,0 +1,121 @@
+# Wiki
+
+The wiki shows the documents of the store in the default browser. It lets you read, follow links and search. It writes nothing.
+
+The wiki shows documents only. The transcripts stay at the terminal, with `search` and `show session:<id>`.
+
+## The server
+
+The package `internal/wiki` holds an HTTP server that only reads. It answers GET and HEAD, and every other method gets the status 405.
+
+The server needs no token and no cookie. Any program on the machine can read the wiki over HTTP, as any user of the machine. The store folder has the mode `0700`, so another user of the machine cannot read its files. That user can read the wiki. A machine with several users must treat the wiki as open to all of them.
+
+A document has the address `http://localhost:6362/<path>`, with the path that `show` takes. The address of the root ends in `/`.
+
+The prefix `/-/` holds the pages of memcore itself, such as the search at `/-/search`. The store refuses a write to a path that starts with `-/`, so no document has an address under the prefix.
+
+The page renders the Markdown of a document, and turns each `[[name]]` link into a path. It writes each link of a body as an HTTP link, so a click stays in the same tab. A level, a kind folder and a topic folder show their index lines.
+
+The page embeds two vendored files, pinned by SHA-256: marked and DOMPurify. memcore fetches no file at run time, so the wiki works offline.
+
+## The port
+
+The port is 6362 on every machine. The server listens on `127.0.0.1` and on `::1`. A machine with no `::1` gets only `127.0.0.1`.
+
+Two settings name another port. The file `port` in the folder of the store holds one number. The variable `MEMCORE_PORT` wins over the file.
+
+The server never takes another port by itself. When another program holds the port, the server writes the cause to the file `serve.error` in the folder of the store. `ui` prints that cause.
+
+## The resident memcore
+
+The resident memcore is one process that serves the wiki at any time. It outlives the browser tabs and the sessions of agents. The hidden command `serve` is that process.
+
+`serve` holds the lock `serve.lock` in the folder of the store, so one resident memcore runs for each store. It writes its process id to `serve.pid`, and it writes nothing to the store.
+
+memcore installs no launch agent and no login item. After a restart of the machine, a link fails until a command of memcore or `ui` starts the resident memcore.
+
+### The start
+
+Each command of the store that succeeds starts `serve` in a detached process. `help`, `sync`, `serve` and `hook tool` start none. The start sends no request to the resident memcore.
+
+The automatic start waits in three cases:
+- the folder of the store holds no `memory.db`;
+- the mark `serve.stopped` exists;
+- the last start is less than 30 seconds old.
+
+A start that fails prints nothing. The next command starts it again.
+
+### The version
+
+A new `serve` asks the running one for its version and its store at `/-/version`. The store is a hash of its folder.
+
+When the version differs, the new `serve` stops the running one and takes its place. When the version is the same, the new `serve` ends at once. A resident memcore of another store never counts as the resident memcore of this store.
+
+### The stop
+
+`ui --stop` stops the resident memcore, and writes the mark `serve.stopped`. While the mark exists, no command starts the resident memcore, and each `serve` ends at once. `ui` removes the mark.
+
+## The scheme memcore
+
+An address of the scheme `memcore` is a second name for a page. It follows the form of `file://`:
+- `memcore:///<path>` names a document or a folder. The path is the path that `show` takes. `memcore:///` is the root.
+- `memcore://app/<path>` names a page of memcore itself. It maps to the HTTP path `/-/<path>`. `memcore://app` names the start page.
+- Every other host is an error. The error names the address with three slashes.
+
+A top folder named `app` has the address `memcore:///app`, so no folder collides with the host `app`.
+
+A link of the scheme holds no port. So the setting for another port breaks no such link.
+
+The scheme serves outside the wiki: in a terminal, in a chat, in a document and in a bookmark. Many renderers remove a link with an unknown scheme. There, use the HTTP address.
+
+## The command ui
+
+Only the person runs `ui`. An agent gets a refusal.
+
+`ui [<address>]` does four things:
+1. It removes the mark `serve.stopped`.
+2. It starts the resident memcore when none of its version runs. It ignores the wait of 30 seconds.
+3. It waits up to 5 seconds for an answer of this store and this version.
+4. It opens the address in the default browser.
+
+The address is a path as `show` takes it, a path with a leading slash, or an address of the scheme. These forms open the same page: `ui dev/memcore/plans`, `ui /dev/memcore/plans` and `ui memcore:///dev/memcore/plans`. With no address, `ui` opens the root.
+
+When the resident memcore cannot listen, `ui` prints the cause and the settings that name another port.
+
+### The application
+
+`ui --install` registers the scheme, so a click on a link of the scheme opens the wiki.
+- On macOS, it writes `memcore.app` as an AppleScript applet from `osacompile`, and signs it ad hoc. The applet shows no icon in the Dock.
+- On Linux, it writes a desktop entry for the type `x-scheme-handler/memcore`, and runs `xdg-mime`.
+
+The launcher of the application runs `ui` with the address of the link. It sets `MEMCORE_HOME` and `MEMCORE_PORT` when the call of `ui --install` has them set. A click on the application with no link opens the root.
+
+`ui --uninstall` removes the application, and the entry of the scheme.
+
+## What stops a web page
+
+A page of another site must never read the wiki. A token does not give that protection, because a browser sends a cookie with a request from another site too. The protection comes from the browser and from five rules of the server:
+
+1. **No CORS header.** The server never sends `Access-Control-Allow-Origin`. A page of another origin can send a GET, but the browser gives it no answer to read.
+2. **The `Host` check.** In DNS rebinding, a hostile name resolves to loopback, and the request carries that name in `Host`. The server answers only `localhost`, `127.0.0.1` and `::1` with the port of the wiki.
+3. **The `Sec-Fetch-Site` check.** The server answers a request that this header marks as `same-origin` or `none`. It also answers a request with no such header, which a program such as `curl` sends. It refuses `cross-site` and `same-site`, so a page learns nothing, not even whether a document exists. Another local server on another port is `same-site`.
+4. **One exception for a link.** A click on a link in another site is a cross-site request. The server answers it only when it is a GET that loads a whole tab: `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`. The other page cannot read that tab.
+5. **Headers on each answer.** The server sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Resource-Policy: same-origin`. No page loads a document as a script, shows it in a frame, or keeps a handle on its tab.
+
+Each answer also carries `Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
+
+A request with no `Sec-Fetch-Site` header passes rule 3, but rules 1 and 2 still hold for it.
+
+## What a hostile document can do
+
+A document can hold hostile text, because an agent can copy text from a web page into a memory. A script in the origin of the wiki would read every document. Two rules stop it:
+
+- **The page cleans each document.** marked renders the Markdown, and DOMPurify removes scripts and handlers from the result.
+- **A strict Content Security Policy.** Every answer carries it. The policy allows scripts, styles, images and connections from the origin of the wiki only. It allows no inline script, no frame, no object, no form action and no base address. So a script that passes the cleaning does not run. No document loads a remote image, and nothing sends data out.
+
+## What stays possible
+
+- A browser extension with access to every site reads each page.
+- A local program of your own user reads the wiki over HTTP. It can already read the files of the store folder.
+- A local program of another user reads the wiki over HTTP, though it cannot read the private store folder.
+- A fault in a browser can break a rule above.

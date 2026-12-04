@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -82,30 +81,9 @@ func plistID(b []byte) string {
 	}
 }
 
-// installApp writes the application of the window: memcore.app on macOS, or a desktop entry on Linux. The
-// application runs a launcher, which runs memcore ui with the PATH of this call, and with MEMCORE_REPO when
-// this call has it set.
-func installApp(env Env) error {
-	exe, err := appExecutable()
-	if err != nil {
-		return err
-	}
-	h, err := home()
-	if err != nil {
-		return err
-	}
-	switch appOS {
-	case "darwin":
-		return installBundle(env, h, func(app string) error { return writeBundle(app, exe) })
-	case "linux":
-		return installDesktop(env, h, false, launcher(exe))
-	}
-	return fmt.Errorf("the application of the window works on macOS and Linux only, not on %s", appOS)
-}
-
 // installWikiApp writes the application of the wiki, which claims the scheme memcore: an AppleScript applet as
 // memcore.app on macOS, or a desktop entry on Linux. It runs a launcher, which runs memcore ui with the address of a
-// link, or with none on a click. The launcher sets the switch, and the variables of the store that this call has set.
+// link, or with none on a click. The launcher sets the variables of the store that this call has set.
 func installWikiApp(env Env) error {
 	exe, err := appExecutable()
 	if err != nil {
@@ -119,7 +97,7 @@ func installWikiApp(env Env) error {
 	case "darwin":
 		return installBundle(env, h, func(app string) error { return writeApplet(app, exe) })
 	case "linux":
-		if err := installDesktop(env, h, true, wikiLauncher(exe)); err != nil {
+		if err := installDesktop(env, h, wikiLauncher(exe)); err != nil {
 			return err
 		}
 		if out, err := exec.Command(xdgMime, "default", "memcore.desktop", "x-scheme-handler/"+wiki.Scheme).CombinedOutput(); err != nil {
@@ -130,7 +108,7 @@ func installWikiApp(env Env) error {
 	return fmt.Errorf("the application of the wiki works on macOS and Linux only, not on %s", appOS)
 }
 
-// uninstallApp removes what installApp wrote.
+// uninstallApp removes what installWikiApp wrote.
 func uninstallApp(env Env) error {
 	h, err := home()
 	if err != nil {
@@ -143,7 +121,7 @@ func uninstallApp(env Env) error {
 	case "linux":
 		removed, err = uninstallDesktop(env, h)
 	default:
-		return fmt.Errorf("the application of the window works on macOS and Linux only, not on %s", appOS)
+		return fmt.Errorf("the application of the wiki works on macOS and Linux only, not on %s", appOS)
 	}
 	for _, p := range removed {
 		fmt.Fprintf(env.Out, "Removed %s.\n", tilde(p))
@@ -152,31 +130,18 @@ func uninstallApp(env Env) error {
 		return err
 	}
 	if len(removed) == 0 {
-		fmt.Fprintln(env.Out, "The application of the window is not installed, so there is nothing to remove.")
+		fmt.Fprintln(env.Out, "The application of the wiki is not installed, so there is nothing to remove.")
 	}
 	return nil
 }
 
-// launcher returns the text of the script that the desktop entry runs on Linux.
-func launcher(exe string) string {
-	var b strings.Builder
-	b.WriteString("#!/bin/sh\n# The launcher of the window of memcore. memcore ui --install wrote it.\n")
-	fmt.Fprintf(&b, "export PATH=%s\n", shellQuote(os.Getenv("PATH")))
-	if repo := os.Getenv("MEMCORE_REPO"); repo != "" {
-		fmt.Fprintf(&b, "export MEMCORE_REPO=%s\n", shellQuote(repo))
-	}
-	fmt.Fprintf(&b, "exec %s ui\n", shellQuote(exe))
-	return b.String()
-}
-
 // wikiLauncher returns the text of the script that runs memcore ui for the application of the wiki, with the
 // arguments of the script. An application that the system starts reads no shell profile, so the script sets the
-// PATH of this call, the switch, and MEMCORE_HOME and MEMCORE_PORT when this call has them set.
+// PATH of this call, and MEMCORE_HOME and MEMCORE_PORT when this call has them set.
 func wikiLauncher(exe string) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n# The launcher of the wiki of memcore. memcore ui --install wrote it.\n")
 	fmt.Fprintf(&b, "export PATH=%s\n", shellQuote(os.Getenv("PATH")))
-	fmt.Fprintf(&b, "export %s=sqlite\n", storeSwitch)
 	for _, name := range []string{"MEMCORE_HOME", portVar} {
 		if v := os.Getenv(name); v != "" {
 			fmt.Fprintf(&b, "export %s=%s\n", name, shellQuote(v))
@@ -241,50 +206,6 @@ func installBundle(env Env, h string, write func(app string) error) error {
 	}
 	fmt.Fprintf(env.Out, "Wrote %s. Spotlight and the Finder open it as memcore.\n", tilde(app))
 	return nil
-}
-
-// writeBundle writes the files of memcore.app into the folder app.
-func writeBundle(app, exe string) error {
-	if err := os.Mkdir(app, 0o755); err != nil {
-		return fmt.Errorf("create the application: %w", err)
-	}
-	macos := filepath.Join(app, "Contents", "MacOS")
-	resources := filepath.Join(app, "Contents", "Resources")
-	for _, d := range []string{macos, resources} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return fmt.Errorf("create the application: %w", err)
-		}
-	}
-	icns, err := ui.ICNS()
-	if err != nil {
-		return err
-	}
-	files := []struct {
-		path string
-		data []byte
-		mode os.FileMode
-	}{
-		{filepath.Join(resources, "memcore.icns"), icns, 0o644},
-		{filepath.Join(app, "Contents", "Info.plist"), []byte(fmt.Sprintf(infoPlist, appID, html.EscapeString(bundleVersion()), bundleEnv())), 0o644},
-	}
-	for _, f := range files {
-		if err := os.WriteFile(f.path, f.data, f.mode); err != nil {
-			return fmt.Errorf("write %s of the application: %w", filepath.Base(f.path), err)
-		}
-	}
-	// memcore.app runs a copy of memcore, so the process of the window is the application, with its name and
-	// icon in the Dock. An update of memcore writes the copy again with memcore ui --install.
-	return copyExecutable(exe, filepath.Join(macos, "memcore"))
-}
-
-// bundleEnv returns the LSEnvironment of memcore.app: the PATH of this call, because an application that the
-// Finder starts reads no shell profile, and MEMCORE_REPO only when this call has it set.
-func bundleEnv() string {
-	env := "\t\t<key>PATH</key><string>" + html.EscapeString(os.Getenv("PATH")) + "</string>\n"
-	if repo := os.Getenv("MEMCORE_REPO"); repo != "" {
-		env += "\t\t<key>MEMCORE_REPO</key><string>" + html.EscapeString(repo) + "</string>\n"
-	}
-	return env
 }
 
 // writeApplet builds memcore.app at app as an AppleScript applet, which runs the launcher of the wiki on a click,
@@ -382,27 +303,6 @@ const appletPlist = `<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 `
 
-// copyExecutable copies the executable unchanged, with mode 0755, so its signature stays valid.
-func copyExecutable(from, to string) error {
-	in, err := os.Open(from)
-	if err != nil {
-		return fmt.Errorf("copy memcore into the application: %w", err)
-	}
-	defer in.Close()
-	out, err := os.OpenFile(to, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
-	if err != nil {
-		return fmt.Errorf("copy memcore into the application: %w", err)
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return fmt.Errorf("copy memcore into the application: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("copy memcore into the application: %w", err)
-	}
-	return nil
-}
-
 // bundleVersion returns the version of memcore without its v, or 0.0.0 for a build from source.
 func bundleVersion() string {
 	if Version == "dev" || Version == "" {
@@ -464,9 +364,9 @@ func desktopFiles(h string) (launch, entry, icon string) {
 		filepath.Join(data, "icons", "hicolor", "256x256", "apps", "memcore.png")
 }
 
-// installDesktop writes the launcher, the desktop entry and the icon on Linux: of the wiki, which claims the scheme
-// memcore and passes the address of a link to the launcher, or of the window.
-func installDesktop(env Env, h string, forWiki bool, script string) error {
+// installDesktop writes the launcher, the desktop entry and the icon of the wiki on Linux. The entry claims the
+// scheme memcore and passes the address of a link to the launcher.
+func installDesktop(env Env, h string, script string) error {
 	launch, entry, icon := desktopFiles(h)
 	if strings.ContainsAny(launch, "\n\r") {
 		return fmt.Errorf("the path %q holds a line break, which a desktop entry cannot hold", launch)
@@ -475,13 +375,9 @@ func installDesktop(env Env, h string, forWiki bool, script string) error {
 	if err != nil {
 		return err
 	}
-	text := "[Desktop Entry]\nType=Application\nName=memcore\nComment=Review, push, browse and search the memory repo\n" +
-		"Exec=" + desktopExec(launch) + "\nIcon=memcore\nTerminal=false\nCategories=Development;\n"
-	if forWiki {
-		text = "[Desktop Entry]\nType=Application\nName=memcore\nComment=Read and search the memory in the browser\n" +
-			"Exec=" + desktopExec(launch) + " %u\nIcon=memcore\nTerminal=false\nCategories=Development;\n" +
-			"MimeType=x-scheme-handler/" + wiki.Scheme + ";\n"
-	}
+	text := "[Desktop Entry]\nType=Application\nName=memcore\nComment=Read and search the memory in the browser\n" +
+		"Exec=" + desktopExec(launch) + " %u\nIcon=memcore\nTerminal=false\nCategories=Development;\n" +
+		"MimeType=x-scheme-handler/" + wiki.Scheme + ";\n"
 	files := []struct {
 		path string
 		data []byte

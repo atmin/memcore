@@ -1,6 +1,7 @@
 #!/bin/sh
-# Uninstalls memcore. It removes what init added to the settings of Claude Code, the application of the
-# window, and ~/.local/bin/memcore. It keeps the memory repo, which holds your memories and transcripts.
+# Uninstalls memcore. It removes what init added to the settings of Claude Code, stops the resident memcore,
+# and removes the application of the wiki and ~/.local/bin/memcore. It keeps the store, which holds your memories
+# and transcripts.
 # It needs no sudo. Read it before you run it: curl -fsSL https://memco.re/uninstall
 # The script is one group, which sh reads whole before it runs any of it.
 # So a download that stops early runs nothing.
@@ -21,15 +22,20 @@ main() {
 	# A hook that runs memcore would fail in every session without it. So a failed or refused undo stops here.
 	"$memcore" init --undo ||
 		fail "the settings of Claude Code still run memcore, so memcore stays: fix the settings, then run the uninstall again"
+	# A memcore before the resident memcore has no ui --stop, and nothing to stop.
+	if "$memcore" help ui 2>/dev/null | grep -q -e '--stop'; then
+		"$memcore" ui --stop ||
+			fail "the resident memcore may still run, so memcore stays: fix the cause, then run the uninstall again"
+	fi
 	"$memcore" ui --uninstall ||
-		fail "the application of the window stays, so memcore stays: fix the cause, then run the uninstall again"
+		fail "the application of the wiki stays, so memcore stays: fix the cause, then run the uninstall again"
 	rm -f "$memcore"
 
-	repo=${MEMCORE_REPO:-$HOME/memory}
-	case "$repo" in
-	"$HOME"/*) repo="~/${repo#"$HOME"/}" ;;
+	store=${MEMCORE_HOME:-$HOME/.memcore}
+	case "$store" in
+	"$HOME"/*) store="~/${store#"$HOME"/}" ;;
 	esac
-	printf 'Removed memcore. The memory repo stays in %s: remove it yourself when you no longer need it.\n' "$repo"
+	printf 'Removed memcore. The store stays in %s: remove it yourself when you no longer need it.\n' "$store"
 }
 
 main "$@"

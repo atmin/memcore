@@ -22,25 +22,31 @@ func uninstallScript(t *testing.T) []byte {
 	return b
 }
 
-// uninstallHome makes a home with memcore in ~/.local/bin, a memory repo, and a link of an accepted script.
+// uninstallHome makes a home with memcore in ~/.local/bin, a store in ~/.memcore, and a link of an accepted script.
 // The fake memcore records its arguments in $HOME/memcore-calls, and fails for the command failOn. A memcore
-// on the returned PATH fails always, so a call through PATH shows.
-func uninstallHome(t *testing.T, failOn string) (home, path string) {
+// on the returned PATH fails always, so a call through PATH shows. The fake memcore knows ui --stop, as its help
+// of ui says, unless old is true.
+func uninstallHome(t *testing.T, failOn string, old ...bool) (home, path string) {
 	t.Helper()
 	home = t.TempDir()
 	bin := filepath.Join(home, ".local", "bin")
-	accepted := filepath.Join(home, "memory", ".git", "memcore", "accepted", "bin")
+	accepted := filepath.Join(home, ".memcore", "files", "bin")
 	for _, d := range []string{bin, accepted} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	fake := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/memcore-calls\"\n"
+	usage := "memcore ui [<address>] | --stop | --install | --uninstall"
+	if len(old) > 0 && old[0] {
+		usage = "memcore ui [--install | --uninstall]"
+	}
+	fake += fmt.Sprintf("[ \"$1 $2\" != 'help ui' ] || { echo '%s'; exit 0; }\n", usage)
 	if failOn != "" {
 		fake += fmt.Sprintf("[ \"$1\" != %s ] || { echo 'memcore %s: it failed' >&2; exit 1; }\n", failOn, failOn)
 	}
 	write(t, filepath.Join(bin, "memcore"), fake, 0o755)
-	write(t, filepath.Join(home, "memory", "notes.md"), "a memory\n", 0o644)
+	write(t, filepath.Join(home, ".memcore", "memory.db"), "a store\n", 0o644)
 	write(t, filepath.Join(accepted, "hello"), "#!/bin/sh\necho hello\n", 0o755)
 	if err := os.Symlink(filepath.Join(accepted, "hello"), filepath.Join(bin, "hello")); err != nil {
 		t.Fatal(err)
@@ -69,11 +75,11 @@ func uninstall(shell string, text []byte, home, path string, env ...string) (str
 	return string(out), err
 }
 
-// kept checks that the memory repo and the link of the accepted script stay.
+// kept checks that the store and the link of the accepted script stay.
 func kept(t *testing.T, home string) {
 	t.Helper()
-	if b, err := os.ReadFile(filepath.Join(home, "memory", "notes.md")); err != nil || string(b) != "a memory\n" {
-		t.Errorf("the memory repo changed: %q, %v", b, err)
+	if b, err := os.ReadFile(filepath.Join(home, ".memcore", "memory.db")); err != nil || string(b) != "a store\n" {
+		t.Errorf("the store changed: %q, %v", b, err)
 	}
 	if _, err := os.Lstat(filepath.Join(home, ".local", "bin", "hello")); err != nil {
 		t.Errorf("the link of the accepted script is gone: %v", err)
@@ -91,9 +97,9 @@ func shells() []string {
 func TestUninstall(t *testing.T) {
 	for _, shell := range shells() {
 		for _, tt := range []struct{ name, repo, want string }{
-			{"the memory repo in ~/memory", "", "~/memory"},
-			{"MEMCORE_REPO under home", "memories/main", "~/memories/main"},
-			{"MEMCORE_REPO elsewhere", "/srv/memory", "/srv/memory"},
+			{"the store in ~/.memcore", "", "~/.memcore"},
+			{"MEMCORE_HOME under home", "stores/main", "~/stores/main"},
+			{"MEMCORE_HOME elsewhere", "/srv/memcore", "/srv/memcore"},
 		} {
 			t.Run(shell+" "+tt.name, func(t *testing.T) {
 				t.Parallel()
@@ -104,19 +110,19 @@ func TestUninstall(t *testing.T) {
 					if !filepath.IsAbs(repo) {
 						repo = filepath.Join(home, repo)
 					}
-					env = append(env, "MEMCORE_REPO="+repo)
+					env = append(env, "MEMCORE_HOME="+repo)
 				}
 				out, err := uninstall(shell, uninstallScript(t), home, path, env...)
 				if err != nil {
 					t.Fatalf("uninstall: %v\n%s", err, out)
 				}
-				if got := calls(t, home); got != "init --undo\nui --uninstall\n" {
-					t.Errorf("memcore ran with %q, want init --undo, then ui --uninstall", got)
+				if got := calls(t, home); got != "init --undo\nhelp ui\nui --stop\nui --uninstall\n" {
+					t.Errorf("memcore ran with %q, want init --undo, help ui, ui --stop, then ui --uninstall", got)
 				}
 				if _, err := os.Stat(filepath.Join(home, ".local", "bin", "memcore")); err == nil {
 					t.Error("~/.local/bin/memcore stays")
 				}
-				want := "Removed memcore. The memory repo stays in " + tt.want + ": remove it yourself when you no longer need it.\n"
+				want := "Removed memcore. The store stays in " + tt.want + ": remove it yourself when you no longer need it.\n"
 				if !strings.HasSuffix(out, want) {
 					t.Errorf("output =\n%s\nwant it to end with\n%s", out, want)
 				}
@@ -129,7 +135,7 @@ func TestUninstall(t *testing.T) {
 func TestUninstallStops(t *testing.T) {
 	for _, tt := range []struct{ failOn, calls, says string }{
 		{"init", "init --undo\n", "the settings of Claude Code still run memcore"},
-		{"ui", "init --undo\nui --uninstall\n", "the application of the window stays"},
+		{"ui", "init --undo\nhelp ui\nui --stop\n", "the resident memcore may still run"},
 	} {
 		t.Run(tt.failOn, func(t *testing.T) {
 			t.Parallel()
@@ -150,6 +156,19 @@ func TestUninstallStops(t *testing.T) {
 			kept(t, home)
 		})
 	}
+}
+
+// TestUninstallOlderMemcore checks the uninstall of a memcore whose ui knows no --stop: it skips the stop.
+func TestUninstallOlderMemcore(t *testing.T) {
+	home, path := uninstallHome(t, "", true)
+	out, err := uninstall("sh", uninstallScript(t), home, path)
+	if err != nil {
+		t.Fatalf("uninstall: %v\n%s", err, out)
+	}
+	if got := calls(t, home); got != "init --undo\nhelp ui\nui --uninstall\n" {
+		t.Errorf("memcore ran with %q, want init --undo, help ui, then ui --uninstall", got)
+	}
+	kept(t, home)
 }
 
 func TestUninstallMissing(t *testing.T) {

@@ -7,7 +7,7 @@ description: Use after a reflect pass, when corrections are open. It turns each 
 
 A reflect pass finds the corrections of the person, and judges each one against memory. A miss is a correction that memory should have prevented. A miss is open until it has an answer. This skill gives each open correction its answer, in a session with the person.
 
-Make every change through a memcore command, so it lands in the review queue. Never edit a file of the memory repo by hand.
+Make every change through a memcore command, so it lands in the store. Never edit a file of the store by hand.
 
 ## Survey
 
@@ -65,8 +65,8 @@ When `remember` warns about the bytes of `orient`, add no more memory at the top
 
 ## Limits
 
-- Make at most ten changes in one session. The person reviews each one, so a short queue gets a careful review.
-- Never push. The person reviews the queue and pushes.
+- Make at most ten changes in one session. The person reviews each one, so a short list gets a careful review.
+- Never accept. `memcore review` lists what waits, and only the person runs `memcore accept`.
 - Never run a reflect pass. Only the person runs one, at a terminal.
 
 ## Record

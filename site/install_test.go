@@ -66,14 +66,13 @@ func sumLine(name, body string) string {
 	return fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(body)), name)
 }
 
-// assetNames are the executables of a release: one build for each macOS processor, and two for each Linux processor.
+// assetNames are the executables of a release: one static build for each system and processor.
 var assetNames = []string{
 	"memcore-darwin-arm64", "memcore-darwin-amd64",
-	"memcore-linux-arm64-glibc", "memcore-linux-arm64-static",
-	"memcore-linux-amd64-glibc", "memcore-linux-amd64-static",
+	"memcore-linux-arm64", "memcore-linux-amd64",
 }
 
-// loaders are the glibc loaders that pick the glibc build, by processor.
+// loaders are the glibc loaders, by processor. The one Linux build runs with or without them.
 var loaders = map[string]string{"arm64": "/lib/ld-linux-aarch64.so.1", "amd64": "/lib64/ld-linux-x86-64.so.2"}
 
 // fullRelease returns the assets of all targets, and their SHA256SUMS.
@@ -108,8 +107,8 @@ func script(t *testing.T) []byte {
 	return b
 }
 
-// install pipes the script into the shell, with only the environment that the test sets. The loaders of
-// the glibc build are looked up under root, so the test decides which Linux build the script picks.
+// install pipes the script into the shell, with only the environment that the test sets. root is the root of
+// the file system that an older script looked up the glibc loaders under.
 func install(shell string, text []byte, home, url, path, root string) (string, error) {
 	cmd := exec.Command(shell)
 	cmd.Stdin = bytes.NewReader(text)
@@ -139,11 +138,10 @@ func TestInstall(t *testing.T) {
 	}{
 		{"Darwin", "arm64", "", "memcore-darwin-arm64"},
 		{"Darwin", "x86_64", "", "memcore-darwin-amd64"},
-		{"Linux", "aarch64", loaders["arm64"], "memcore-linux-arm64-glibc"},
-		{"Linux", "aarch64", "", "memcore-linux-arm64-static"},
-		{"Linux", "x86_64", loaders["amd64"], "memcore-linux-amd64-glibc"},
-		{"Linux", "x86_64", "", "memcore-linux-amd64-static"},
-		{"Linux", "x86_64", loaders["arm64"], "memcore-linux-amd64-static"},
+		{"Linux", "aarch64", loaders["arm64"], "memcore-linux-arm64"},
+		{"Linux", "aarch64", "", "memcore-linux-arm64"},
+		{"Linux", "x86_64", loaders["amd64"], "memcore-linux-amd64"},
+		{"Linux", "x86_64", "", "memcore-linux-amd64"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.system+" "+tt.processor+" "+tt.loader, func(t *testing.T) {
@@ -190,19 +188,41 @@ func TestInstall(t *testing.T) {
 			if got := calls(t, home); got != "version\nui --install\n" {
 				t.Errorf("memcore ran with %q, want version, then ui --install", got)
 			}
+			if want := "Set up a machine with: memcore init\n"; !strings.HasSuffix(out, want) {
+				t.Errorf("the output ends with no %q:\n%s", want, out)
+			}
 		})
 	}
 }
 
+// TestInstallOlderRelease checks the install from a release that still has two builds for each Linux processor:
+// the script takes the static one, so the install works before the first release with one Linux build.
+func TestInstallOlderRelease(t *testing.T) {
+	assets := map[string]string{
+		"memcore-linux-amd64-glibc":  "#!/bin/sh\nexit 3\n",
+		"memcore-linux-amd64-static": fakeMemcore,
+	}
+	sums := sumLine("memcore-linux-amd64-glibc", assets["memcore-linux-amd64-glibc"]) + sumLine("memcore-linux-amd64-static", fakeMemcore)
+	r := serve(t, assets, sums)
+	home := t.TempDir()
+	out, err := install("sh", script(t), home, r.url, fakeUname(t, "Linux", "x86_64")+":"+os.Getenv("PATH"), t.TempDir())
+	if err != nil {
+		t.Fatalf("install: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "memcore v0.0.0-test") {
+		t.Errorf("the output holds no version:\n%s", out)
+	}
+}
+
 func TestInstallAppFails(t *testing.T) {
-	failing := "#!/bin/sh\ncase \"$1\" in\nversion) echo 'memcore v0.0.0-test' ;;\nui) echo 'memcore ui: no window here' >&2; exit 1 ;;\nesac\n"
-	r := serve(t, map[string]string{"memcore-linux-amd64-static": failing}, sumLine("memcore-linux-amd64-static", failing))
+	failing := "#!/bin/sh\ncase \"$1\" in\nversion) echo 'memcore v0.0.0-test' ;;\nui) echo 'memcore ui: no application here' >&2; exit 1 ;;\nesac\n"
+	r := serve(t, map[string]string{"memcore-linux-amd64": failing}, sumLine("memcore-linux-amd64", failing))
 	home := t.TempDir()
 	out, err := install("sh", script(t), home, r.url, fakeUname(t, "Linux", "x86_64")+":"+os.Getenv("PATH"), t.TempDir())
 	if err != nil {
 		t.Fatalf("install failed with the application: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "memcore install: the application of the window failed, so open the window with: memcore ui") {
+	if !strings.Contains(out, "memcore install: the application of the wiki failed, so open the wiki with: memcore ui") {
 		t.Errorf("no warning about the application:\n%s", out)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".local", "bin", "memcore")); err != nil {
@@ -218,12 +238,12 @@ func TestInstallRefuses(t *testing.T) {
 		sums                    string
 		folder                  bool // ~/.local/bin/memcore is a folder
 	}{
-		{"a wrong digest", "Linux", "x86_64", assets, sumLine("memcore-linux-amd64-static", "another executable"), false},
+		{"a wrong digest", "Linux", "x86_64", assets, sumLine("memcore-linux-amd64", "another executable"), false},
 		{"a target missing from SHA256SUMS", "Linux", "x86_64", assets, sumLine("memcore-darwin-arm64", fakeMemcore), false},
 		{"a 404 for the asset", "Linux", "x86_64", map[string]string{}, sums, false},
 		{"an unsupported system", "FreeBSD", "amd64", assets, sums, false},
 		{"an unsupported processor", "Linux", "i686", assets, sums, false},
-		{"an executable that does not run", "Linux", "x86_64", map[string]string{"memcore-linux-amd64-static": "#!/bin/sh\nexit 3\n"}, sumLine("memcore-linux-amd64-static", "#!/bin/sh\nexit 3\n"), false},
+		{"an executable that does not run", "Linux", "x86_64", map[string]string{"memcore-linux-amd64": "#!/bin/sh\nexit 3\n"}, sumLine("memcore-linux-amd64", "#!/bin/sh\nexit 3\n"), false},
 		{"memcore is a folder", "Linux", "x86_64", assets, sums, true},
 	}
 	for _, tt := range tests {

@@ -3,10 +3,14 @@ package main
 import (
 	"bytes"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -25,7 +29,7 @@ func TestVersionLdflags(t *testing.T) {
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
 		switch name {
-		case "HOME", "MEMCORE_REPO", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID":
+		case "HOME", "MEMCORE_HOME", "MEMCORE_PORT", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CODE_SESSION_ID":
 			continue
 		}
 		env = append(env, kv)
@@ -66,52 +70,6 @@ func TestWorkingDir(t *testing.T) {
 	}
 }
 
-func TestBundleArgs(t *testing.T) {
-	const bundle = "/Users/a/Applications/memcore.app/Contents/MacOS/memcore"
-	for _, tt := range []struct {
-		name, exe  string
-		args, want []string
-	}{
-		{"a bundle with no arguments", bundle, nil, []string{"ui", "--app"}},
-		{"a bundle with the -psn_ argument", bundle, []string{"-psn_0_123"}, []string{"ui", "--app"}},
-		{"a bundle with a command", bundle, []string{"version"}, nil},
-		{"an executable outside a bundle", "/Users/a/.local/bin/memcore", nil, nil},
-	} {
-		got, ok := bundleArgs(tt.exe, tt.args)
-		if ok != (tt.want != nil) || strings.Join(got, " ") != strings.Join(tt.want, " ") {
-			t.Errorf("%s: bundleArgs = %q, %v, want %q", tt.name, got, ok, tt.want)
-		}
-	}
-}
-
-// TestBundleLog runs memcore as memcore.app, where it writes its errors to ~/Library/Logs/memcore.log.
-func TestBundleLog(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("only macOS runs memcore.app")
-	}
-	bin := filepath.Join(t.TempDir(), "memcore.app", "Contents", "MacOS", "memcore")
-	build := exec.Command("go", "build", "-o", bin, ".")
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
-	}
-	home := t.TempDir()
-	// An agent may not run memcore ui, so the application fails at once, and writes why.
-	cmd := exec.Command(bin)
-	cmd.Env = []string{"HOME=" + home, "CLAUDECODE=1", "PATH=" + os.Getenv("PATH")}
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("memcore.app ran as an agent:\n%s", out)
-	}
-	if len(out) != 0 {
-		t.Errorf("memcore.app wrote to its standard error, not the log:\n%s", out)
-	}
-	log, err := os.ReadFile(filepath.Join(home, "Library", "Logs", "memcore.log"))
-	if err != nil || !strings.Contains(string(log), "memcore ui:") || !strings.Contains(string(log), "CLAUDECODE") {
-		t.Errorf("memcore.log = %q, %v, want the refusal of ui", log, err)
-	}
-}
-
 func TestUsage(t *testing.T) {
 	var b bytes.Buffer
 	usage(&b)
@@ -119,35 +77,112 @@ func TestUsage(t *testing.T) {
 	if !strings.HasPrefix(out, "usage: memcore <command> [arguments]\n") {
 		t.Errorf("usage = %q, want the line of the form first", out)
 	}
-	show, post, wait := false, false, false
+	rows := map[string]string{}
 	for _, row := range strings.Split(out, "\n") {
-		f := strings.Fields(row)
-		if len(f) == 0 {
-			continue
+		if f := strings.Fields(row); len(f) > 0 {
+			rows[f[0]] = row
 		}
-		if f[0] == "hook" {
-			t.Errorf("the usage names hook: %q", row)
+	}
+	for _, name := range []string{"show", "history", "post", "wait", "help", "version", "init", "join"} {
+		if _, ok := rows[name]; !ok {
+			t.Errorf("the usage has no row of %s:\n%s", name, out)
 		}
-		if f[0] == "post" {
-			post = true
+	}
+	for _, name := range []string{"hook", "sync", "serve", "push", "inbox", "drop", "recover", "snapshot"} {
+		if row, ok := rows[name]; ok {
+			t.Errorf("the usage names %s: %q", name, row)
 		}
-		if f[0] == "wait" {
-			wait = true
-		}
-		if f[0] == "show" {
-			show = true
-			if !strings.Contains(row, "Prints a document by its path in the memory repo. It prints a skill as the person accepted it.") {
-				t.Errorf("the row of show = %q, want both of its sentences", row)
+	}
+	if !strings.Contains(rows["show"], "Prints a document, an index, or an old version of a document from the store. It prints each head of a document in conflict.") {
+		t.Errorf("the row of show = %q, want its sentences", rows["show"])
+	}
+}
+
+// gitCalls returns the position of each call in file that runs git: exec.Command, exec.CommandContext or
+// exec.LookPath with the argument "git", and each use of store.Git.
+func gitCalls(fset *token.FileSet, file *ast.File) []token.Position {
+	var found []token.Position
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.SelectorExpr:
+			if pkg, ok := n.X.(*ast.Ident); ok && pkg.Name == "store" && n.Sel.Name == "Git" {
+				found = append(found, fset.Position(n.Pos()))
+			}
+		case *ast.CallExpr:
+			sel, ok := n.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			pkg, ok := sel.X.(*ast.Ident)
+			if !ok || pkg.Name != "exec" || !slices.Contains([]string{"Command", "CommandContext", "LookPath"}, sel.Sel.Name) {
+				return true
+			}
+			for _, arg := range n.Args {
+				if lit, ok := arg.(*ast.BasicLit); ok && lit.Kind == token.STRING && lit.Value == `"git"` {
+					found = append(found, fset.Position(n.Pos()))
+				}
 			}
 		}
+		return true
+	})
+	return found
+}
+
+// TestNoCodeRunsGit checks that no Go file under cmd/ or internal/ runs git, tests included. Only
+// cmd/memcore/release_test.go runs git, for the scripts of the release that push the Homebrew tap.
+func TestNoCodeRunsGit(t *testing.T) {
+	t.Run("the calls that run git", func(t *testing.T) {
+		src := "package x\n\nfunc a() {\n\texec.CommandContext(\n\t\tctx,\n\t\t\"git\",\n\t)\n\texec.Command(\"git\", \"status\")\n" +
+			"\texec.LookPath(\"git\")\n\tstore.Git(dir)\n\texec.Command(\"go\", \"git\")\n\texec.Command(\"go\")\n}\n"
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "x.go", src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lines []int
+		for _, p := range gitCalls(fset, file) {
+			lines = append(lines, p.Line)
+		}
+		if want := []int{4, 8, 9, 10, 11}; !slices.Equal(lines, want) {
+			t.Errorf("the calls that run git are on lines %v, want %v", lines, want)
+		}
+	})
+
+	root := filepath.Join("..", "..")
+	release := filepath.Join(root, "cmd", "memcore", "release_test.go")
+	for _, top := range []string{"cmd", "internal"} {
+		err := filepath.WalkDir(filepath.Join(root, top), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasSuffix(path, ".go") || path == release {
+				return nil
+			}
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return err
+			}
+			for _, p := range gitCalls(fset, file) {
+				t.Errorf("%s runs git", p)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !show {
-		t.Errorf("the usage has no row of show:\n%s", out)
+}
+
+// TestGoModHoldsNoWindow checks that the modules of the native window left go.mod.
+func TestGoModHoldsNoWindow(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !post {
-		t.Errorf("the usage has no row of post:\n%s", out)
-	}
-	if !wait {
-		t.Errorf("the usage has no row of wait:\n%s", out)
+	for _, module := range []string{"glaze", "purego"} {
+		if strings.Contains(string(data), module) {
+			t.Errorf("go.mod names %s:\n%s", module, data)
+		}
 	}
 }

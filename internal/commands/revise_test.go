@@ -1,254 +1,380 @@
 package commands
 
 import (
-	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/atmin/memcore/internal/sqlstore"
 )
 
-// message returns the whole message of the last commit.
-func message(t *testing.T, repo string) string {
-	t.Helper()
-	return gitT(t, repo, "log", "-1", "--format=%B")
+// reviseCase is a parity case of revise of the document arg with stdin.
+func reviseCase(name, arg, stdin, want string) storeCase {
+	return storeCase{name: name, stdin: stdin, args: []string{"revise", arg, "--reason", "A test."}, want: want}
 }
 
-func TestRevise(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "first-session")
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	remember(t, dev, "small-commits", "Read before you commit: one change per commit.")
-	gitT(t, repo, "push", "-q", "origin", "main")
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "second-session")
-	revised := memoryText("small-commits", "Read before you commit: one change per commit, with its tests.", "Commit one change, with its tests.")
+// noteT writes the first version of the note name at the root, with body.
+func noteT(t *testing.T, s *sqlstore.Store, name, body string) sqlstore.Version {
+	t.Helper()
+	return writeVersionT(t, s, sqlstore.Change{Kind: "note", Name: name, Body: []byte(body)})
+}
 
-	t.Run("by name, a pushed memory", func(t *testing.T) {
-		if out, err := run(t, dev, revised, "revise", "small-commits", "--reason", "The tests go in the same commit."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		if got := message(t, repo); got != "revise: dev/memories/small-commits.md\n\nThe tests go in the same commit.\n\n" {
-			t.Errorf("message = %q", got)
-		}
-		got := readT(t, filepath.Join(repo, "dev", "memories", "small-commits.md"))
-		if !strings.Contains(got, "  - claude:first-session\n  - claude:second-session\n") || !strings.Contains(got, "with its tests.\n") {
-			t.Errorf("memory =\n%s\nwant both sessions and the new body", got)
-		}
-		clean(t, repo)
-	})
+func TestReviseOfTheSameTextRecordsTheSession(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "s1")
+	if out, err := run(t, home, memoryText("fact", "Read when you need the fact.", "A fact."), "remember"); err != nil {
+		t.Fatalf("remember: %v\n%s", err, out)
+	}
+	n := versionCount(t, dir)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "s2")
 
-	t.Run("by path", func(t *testing.T) {
-		byPath := memoryText("small-commits", "Read before you commit: one change per commit, with its tests.", "Commit one change, with its tests, by path.")
-		if out, err := run(t, home, byPath, "revise", "--reason", "By path.", "dev/memories/small-commits.md"); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		before := gitT(t, repo, "rev-parse", "HEAD")
-		out, err := run(t, home, byPath, "revise", "small-commits", "--reason", "The same text.")
-		if err != nil || !strings.Contains(out, "Nothing to revise") {
-			t.Errorf("revise with the same text: %v, output %q, want nothing to revise", err, out)
-		}
-		if got := gitT(t, repo, "rev-parse", "HEAD"); got != before {
-			t.Error("a revision with the same text made a commit")
-		}
-	})
+	out, err := run(t, home, memoryText("fact", "Read when you need the fact.", "A fact."), "revise", "fact", "--reason", "The same.")
 
-	t.Run("by name, a memory in a topic folder", func(t *testing.T) {
-		commitByHand(t, repo, map[string]string{"dev/memories/stedo/nested-fact.md": memoryText("nested-fact", "Read before you query a nested store.", "A nested fact.")})
-		gitT(t, repo, "push", "-q", "origin", "main")
-		in := memoryText("nested-fact", "Read before you query a nested store.", "A nested fact, revised.")
-		if out, err := run(t, dev, in, "revise", "nested-fact", "--reason", "Nested."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		if got := message(t, repo); got != "revise: dev/memories/stedo/nested-fact.md\n\nNested.\n\n" {
-			t.Errorf("message = %q", got)
-		}
-		got := readT(t, filepath.Join(repo, "dev", "memories", "stedo", "nested-fact.md"))
-		if !strings.Contains(got, "  - claude:second-session\n") || !strings.Contains(got, "revised.\n") {
-			t.Errorf("memory =\n%s\nwant the session and the new body", got)
-		}
-		_, err := run(t, dev, memoryText("renamed-fact", "Read when you test.", "A fact."), "revise", "nested-fact", "--reason", "A new name.")
-		if err == nil || !strings.Contains(err.Error(), "name") {
-			t.Errorf("revise with a new name: %v, want a refusal about the name", err)
-		}
-		clean(t, repo)
-	})
+	if err != nil || out != "Nothing to revise: memories/fact.md already holds this text.\n" {
+		t.Errorf("revise: %v\n%s", err, out)
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the store holds %d versions, want %d", got, n)
+	}
+	h := headT(t, s, "", "memory", "fact")
+	if got := sessionsOf(t, s, h.Doc); !reflect.DeepEqual(got, []string{"claude:s1", "claude:s2"}) {
+		t.Errorf("the sessions are %v, want both", got)
+	}
+}
 
-	for _, tt := range []struct{ name, in, want string }{
-		{"a new name", memoryText("other-name", "Read before you commit.", "A fact."), "memcore move"},
-		{"a dead reference", memoryText("small-commits", "Read before you commit.", "See [[no-such-memory]]."), "fault"},
-		{"a secret", memoryText("small-commits", "Read before you commit.", "Use ghp_"+strings.Repeat("a1B2", 9)+"."), "secret"},
+func TestReviseOfAPlanWithAnotherName(t *testing.T) {
+	home := newHome(t)
+	s := openStoreT(t, storeEnv(t))
+	writeVersionT(t, s, sqlstore.Change{Kind: "plan", Name: "checkout", Body: []byte(noteText("checkout", "One."))})
+
+	out, err := run(t, home, noteText("payment", "Two."), "revise", "plans/checkout.md", "--reason", "A test.")
+
+	if err != nil || out != "Revised plans/checkout.md.\n" {
+		t.Fatalf("revise: %v\n%s", err, out)
+	}
+	if got, want := showT(t, "plans/checkout.md"), "---\nname: checkout\ndescription: Read when you test payment.\n---\n\nTwo.\n"; got != want {
+		t.Errorf("show prints %q, want %q", got, want)
+	}
+}
+
+func TestReviseEndsAConflictOfHeads(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	v := noteT(t, s, "n", noteText("n", "One."))
+	a := writeVersionT(t, s, nextChange(v, noteText("n", "A.")))
+	b := writeVersionT(t, s, nextChange(v, noteText("n", "B.")))
+
+	out, err := run(t, home, noteText("n", "Both."), "revise", "notes/n.md", "--reason", "Merge.")
+
+	if err != nil || out != "Revised notes/n.md.\n" {
+		t.Fatalf("revise: %v\n%s", err, out)
+	}
+	hs := headsOfDoc(t, s, v.Doc)
+	if len(hs) != 1 || !reflect.DeepEqual(slices.Sorted(slices.Values(hs[0].Parents)), parentIDs(a, b)) {
+		t.Errorf("the heads are %+v, want one head after both", hs)
+	}
+	if cs, err := s.Conflicts(); err != nil || len(cs) != 0 {
+		t.Errorf("the conflicts are %v, %v; want none", cs, err)
+	}
+}
+
+func TestReviseEndsHeadsAtTwoPaths(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	v := noteT(t, s, "n", noteText("n", "One."))
+	a := writeVersionT(t, s, nextChange(v, noteText("n", "A.")))
+	moved := nextChange(v, noteText("n", "B."))
+	moved.Name = "m"
+	b := writeVersionT(t, s, moved)
+	n := versionCount(t, dir)
+
+	for _, arg := range []string{"doc:" + v.Doc, "notes/n.md", "notes/m.md"} {
+		out, err := run(t, home, noteText("n", "Both."), "revise", arg, "--reason", "Merge.")
+		if err == nil || !strings.Contains(err.Error(), "memcore move doc:"+v.Doc) || !isInput(err) {
+			t.Errorf("revise %s of a document with heads at two paths: %v\n%s", arg, err, out)
+		}
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the store holds %d versions, want %d", got, n)
+	}
+
+	out, err := run(t, home, "", "move", "doc:"+v.Doc, "k", "--reason", "One path.")
+
+	if err != nil {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	hs := headsOfDoc(t, s, v.Doc)
+	if len(hs) != 1 || hs[0].Name != "k" || !reflect.DeepEqual(slices.Sorted(slices.Values(hs[0].Parents)), parentIDs(a, b)) {
+		t.Errorf("the heads are %+v, want one head at notes/k.md after both", hs)
+	}
+	if out, err := run(t, home, noteText("k", "Both."), "revise", "doc:"+v.Doc, "--reason", "Merge."); err != nil {
+		t.Errorf("revise after the move: %v\n%s", err, out)
+	}
+}
+
+func TestReviseByDocumentID(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	v := noteT(t, s, "n", noteText("n", "One."))
+
+	out, err := run(t, home, noteText("n", "Two."), "revise", "doc:"+v.Doc[:8], "--reason", "By id.")
+
+	if err != nil || out != "Revised notes/n.md.\n" {
+		t.Fatalf("revise: %v\n%s", err, out)
+	}
+	h := headT(t, s, "", "note", "n")
+	if h.Doc != v.Doc || !reflect.DeepEqual(h.Parents, []string{v.ID}) || h.Reason != "By id." {
+		t.Errorf("the head is %+v, want a child of %s with the reason", h, v.ID)
+	}
+	n := versionCount(t, dir)
+	for _, arg := range []string{"doc:" + v.Doc[:8] + "@" + h.ID[:6], "doc:xyz", "doc:" + strings.Repeat("0", 8)} {
+		if out, err := run(t, home, noteText("n", "Three."), "revise", arg, "--reason", "A test."); err == nil || !isInput(err) {
+			t.Errorf("revise %s: %v\n%s", arg, err, out)
+		}
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the store holds %d versions, want %d", got, n)
+	}
+}
+
+func TestReviseRefusesAConflictOfPaths(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	a := noteT(t, s, "n", noteText("n", "A."))
+	b := noteT(t, s, "m", noteText("m", "B."))
+	moved := nextChange(b, noteText("n", "B."))
+	moved.Name = "n"
+	writeVersionT(t, s, moved)
+	n := versionCount(t, dir)
+
+	out, err := run(t, home, noteText("n", "C."), "revise", "notes/n.md", "--reason", "A test.")
+
+	if err == nil || !isInput(err) || !strings.Contains(err.Error(), "doc:<id>") ||
+		!strings.Contains(err.Error(), a.Doc) || !strings.Contains(err.Error(), b.Doc) {
+		t.Errorf("revise of a path in conflict: %v\n%s", err, out)
+	}
+	out, err = run(t, home, noteText("n", "C."), "revise", "doc:"+a.Doc, "--reason", "A test.")
+	if err == nil || !strings.Contains(err.Error(), "the store has 1 conflicts, so revise writes nothing") {
+		t.Errorf("revise doc:<id> of a document in conflict of paths: %v\n%s", err, out)
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the store holds %d versions, want %d", got, n)
+	}
+}
+
+func TestReviseRefusesAStoreInConflict(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	v := noteT(t, s, "n", noteText("n", "One."))
+	writeVersionT(t, s, nextChange(v, noteText("n", "A.")))
+	writeVersionT(t, s, nextChange(v, noteText("n", "B.")))
+	noteT(t, s, "other", noteText("other", "One."))
+	n := versionCount(t, dir)
+
+	out, err := run(t, home, noteText("other", "Two."), "revise", "notes/other.md", "--reason", "A test.")
+
+	if err == nil || !strings.Contains(err.Error(), "the store has 1 conflicts, so revise writes nothing") {
+		t.Errorf("revise of another document: %v\n%s", err, out)
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the store holds %d versions, want %d", got, n)
+	}
+}
+
+func TestTwoRevisesGiveAConflict(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	v := noteT(t, s, "n", noteText("n", "One."))
+	// The second revise runs whole while the first holds its work tree, so both read the same head.
+	opened := 0
+	workTreeOpened = func() {
+		opened++
+		if opened == 1 {
+			if out, err := run(t, home, noteText("n", "Second."), "revise", "notes/n.md", "--reason", "Second."); err != nil {
+				t.Errorf("the second revise: %v\n%s", err, out)
+			}
+		}
+	}
+	t.Cleanup(func() { workTreeOpened = func() {} })
+
+	out, err := run(t, home, noteText("n", "First."), "revise", "notes/n.md", "--reason", "First.")
+
+	if err != nil {
+		t.Fatalf("the first revise: %v\n%s", err, out)
+	}
+	hs := headsOfDoc(t, s, v.Doc)
+	if len(hs) != 2 || !reflect.DeepEqual(hs[0].Parents, []string{v.ID}) || !reflect.DeepEqual(hs[1].Parents, []string{v.ID}) {
+		t.Fatalf("the heads are %+v, want two children of %s", hs, v.ID)
+	}
+	shown := showT(t, "notes/n.md")
+	if !strings.Contains(shown, "First.") || !strings.Contains(shown, "Second.") {
+		t.Errorf("show prints\n%s\nwant both heads", shown)
+	}
+}
+
+func TestReviseAddsTheSession(t *testing.T) {
+	home := newHome(t)
+	s := openStoreT(t, storeEnv(t))
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "s1")
+	if out, err := run(t, home, memoryText("fact", "Read when you need the fact.", "A fact."), "remember"); err != nil {
+		t.Fatalf("remember: %v\n%s", err, out)
+	}
+	plan := writeVersionT(t, s, sqlstore.Change{Kind: "plan", Name: "p", Body: []byte(noteText("p", "One."))})
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "s2")
+
+	for _, c := range []struct{ stdin, arg string }{
+		{memoryText("fact", "Read when you need the fact.", "Another fact."), "fact"},
+		{strings.Replace(noteText("p", "Two."), "\n---\n\n", "\nsessions:\n  - codex:t1\n---\n\n", 1), "plans/p.md"},
 	} {
-		t.Run(tt.name+" refuses", func(t *testing.T) {
-			before := gitT(t, repo, "rev-parse", "HEAD")
-			if _, err := run(t, dev, tt.in, "revise", "small-commits", "--reason", "A test."); err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Errorf("error = %v, want one that holds %q", err, tt.want)
-			}
-			if got := gitT(t, repo, "rev-parse", "HEAD"); got != before {
-				t.Error("the refused revision made a commit")
-			}
-			clean(t, repo)
-		})
+		if out, err := run(t, home, c.stdin, "revise", c.arg, "--reason", "A test."); err != nil {
+			t.Fatalf("revise %s: %v\n%s", c.arg, err, out)
+		}
 	}
+	m := headT(t, s, "", "memory", "fact")
+	if got := sessionsOf(t, s, m.Doc); !reflect.DeepEqual(got, []string{"claude:s1", "claude:s2"}) || m.Session != "claude:s2" {
+		t.Errorf("the memory has the sessions %v and the version session %q", got, m.Session)
+	}
+	if got := sessionsOf(t, s, plan.Doc); !reflect.DeepEqual(got, []string{"codex:t1"}) {
+		t.Errorf("the plan has the sessions %v, want the list of standard input", got)
+	}
+	if got := showT(t, "plans/p.md"); !strings.Contains(got, "sessions:\n  - codex:t1\n---\n") {
+		t.Errorf("show prints\n%s", got)
+	}
+}
 
-	t.Run("no reason", func(t *testing.T) {
-		if _, err := run(t, dev, revised, "revise", "small-commits"); err == nil || !strings.Contains(err.Error(), "--reason") {
-			t.Errorf("error = %v, want a refusal that names --reason", err)
-		}
-	})
+func TestReviseEndsAConflictOfForgets(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	v := noteT(t, s, "n", noteText("n", "One."))
+	a := writeVersionT(t, s, forgetChange(writeVersionT(t, s, nextChange(v, noteText("n", "A.")))))
+	b := writeVersionT(t, s, forgetChange(writeVersionT(t, s, nextChange(v, noteText("n", "B.")))))
+	m := writeVersionT(t, s, sqlstore.Change{Kind: "memory", Name: "fact", Body: []byte(memoryBody("Read when you need the fact.", "One.")), Sessions: []string{"claude:s0"}})
+	ma := writeVersionT(t, s, forgetChange(writeVersionT(t, s, nextChange(m, memoryBody("Read when you need the fact.", "A.")))))
+	mb := writeVersionT(t, s, forgetChange(writeVersionT(t, s, nextChange(m, memoryBody("Read when you need the fact.", "B.")))))
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "s1")
 
-	t.Run("a session of Codex after a session of Claude Code", func(t *testing.T) {
-		t.Setenv("CLAUDE_CODE_SESSION_ID", "a")
-		remember(t, dev, "two-agents", "Read when you test the sessions of two agents.")
-		t.Setenv("CODEX_THREAD_ID", "b")
-		in := memoryText("two-agents", "Read when you test the sessions of two agents.", "A fact from Codex.")
-		if out, err := run(t, dev, in, "revise", "two-agents", "--reason", "From Codex."); err != nil {
+	for _, c := range []struct {
+		doc, stdin, want string
+		forgets          []sqlstore.Version
+	}{
+		{v.Doc, noteText("n", "Back."), "Revised notes/n.md.\n", []sqlstore.Version{a, b}},
+		{m.Doc, memoryText("fact", "Read when you need the fact.", "Back."), "Revised memories/fact.md.\n", []sqlstore.Version{ma, mb}},
+	} {
+		out, err := run(t, home, c.stdin, "revise", "doc:"+c.doc, "--reason", "Back.")
+		if err != nil || out != c.want {
 			t.Fatalf("revise: %v\n%s", err, out)
 		}
-		got := readT(t, filepath.Join(repo, "dev", "memories", "two-agents.md"))
-		if !strings.Contains(got, "sessions:\n  - claude:a\n  - codex:b\n") {
-			t.Errorf("memory =\n%s\nwant claude:a, then codex:b", got)
+		hs := headsOfDoc(t, s, c.doc)
+		if len(hs) != 1 || hs[0].Forgotten || !reflect.DeepEqual(slices.Sorted(slices.Values(hs[0].Parents)), parentIDs(c.forgets...)) {
+			t.Errorf("the heads are %+v, want one live head after both forgets", hs)
 		}
-	})
+	}
+	if cs, err := s.Conflicts(); err != nil || len(cs) != 0 {
+		t.Errorf("the conflicts are %v, %v; want none", cs, err)
+	}
+	if got := sessionsOf(t, s, m.Doc); !reflect.DeepEqual(got, []string{"claude:s0", "claude:s1"}) {
+		t.Errorf("the memory has the sessions %v", got)
+	}
+}
 
-	t.Run("an unpushed memory gives fixups", func(t *testing.T) {
-		remember(t, dev, "fresh-fact", "Read when you test a fresh fact.")
-		in := memoryText("fresh-fact", "Read when you test a fresh fact, revised.", "A sharper fact.")
-		if out, err := run(t, dev, in, "revise", "fresh-fact", "--reason", "Sharper."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		if got := message(t, repo); got != "fixup! remember: dev/memories/fresh-fact.md\n\nrevise: dev/memories/fresh-fact.md\n\nSharper.\n\n" {
-			t.Errorf("message = %q", got)
-		}
-		again := memoryText("fresh-fact", "Read when you test a fresh fact, revised.", "A sharper fact, again.")
-		if out, err := run(t, dev, again, "revise", "fresh-fact", "--reason", "Again."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		if got := head(t, repo); got != "fixup! fixup! remember: dev/memories/fresh-fact.md" {
-			t.Errorf("subject = %q, want a nested fixup", got)
-		}
-	})
+// noteText returns a note with its frontmatter.
+func noteText(name, body string) string {
+	return "---\nname: " + name + "\ndescription: \"Read when you test " + name + ".\"\n---\n\n" + body + "\n"
+}
 
-	t.Run("a plan with a colon in its description", func(t *testing.T) {
-		writeT(t, repo, "dev/plans/build-x.md", "---\nname: build-x\ndescription: \"Read when you build x.\"\n---\n\n# Build x\n")
-		gitT(t, repo, "add", "-A")
-		gitT(t, repo, "commit", "-q", "-m", "test: a plan")
-		gitT(t, repo, "push", "-q", "origin", "main")
-		in := "---\nname: build-x\ndescription: Read when you build x: the first step.\n---\n\n# Build x\n\nStep one.\n"
-		if out, err := run(t, dev, in, "revise", "dev/plans/build-x.md", "--reason", "Add the first step."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		want := "---\nname: build-x\ndescription: \"Read when you build x: the first step.\"\n---\n\n# Build x\n\nStep one.\n"
-		if got := readT(t, filepath.Join(repo, "dev", "plans", "build-x.md")); got != want {
-			t.Errorf("plan =\n%s\nwant\n%s", got, want)
-		}
-	})
-
-	t.Run("a script keeps its mode", func(t *testing.T) {
-		writeT(t, repo, "dev/bin/start-stack", "#!/bin/sh\n# Run when you start the stack.\n")
-		if err := os.Chmod(filepath.Join(repo, "dev", "bin", "start-stack"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		gitT(t, repo, "add", "-A")
-		gitT(t, repo, "commit", "-q", "-m", "test: a script")
-		if out, err := run(t, dev, "#!/bin/sh\n# Run when you start the stack.\nset -eu\n", "revise", "dev/bin/start-stack", "--reason", "Stop on errors."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		if got := gitT(t, repo, "ls-files", "-s", "dev/bin/start-stack"); !strings.HasPrefix(got, "100755 ") {
-			t.Errorf("mode = %q, want 100755", got)
-		}
-	})
-
-	byHand := func(files map[string]string) {
+func TestReviseCases(t *testing.T) {
+	base := caseBase(t)
+	note := "---\nname: slow-search\ndescription: Read when search is slow.\n---\n\n# Slow search\n\nAn index helps.\n"
+	plan := "---\nname: checkout\ndescription: Read when you build the checkout.\n---\n\n# Checkout\n\nBuild the cart first.\n"
+	withSessions := func(text string) string {
+		return strings.Replace(text, "\n---\n\n", "\nsessions:\n  - claude:s0\n  - claude:s1\n---\n\n", 1)
+	}
+	rememberCard := func(t *testing.T, home string) {
 		t.Helper()
-		for p, content := range files {
-			writeT(t, repo, p, content)
+		out, err := run(t, home+"/dev/app", memoryText("card-fees", "Read when a card fee looks wrong.", "A fee."), "remember", "--topic", "payments/cards")
+		if err != nil {
+			t.Fatalf("remember: %v\n%s", err, out)
 		}
-		gitT(t, repo, "add", "-A")
-		gitT(t, repo, "commit", "-q", "-m", "test: files by hand")
 	}
-
-	t.Run("another spelling of a path refuses", func(t *testing.T) {
-		upper := filepath.Join(repo, "dev", "memories", "SMALL-COMMITS.md")
-		if _, err := os.Stat(upper); err != nil {
-			t.Skip("the file system tells cases apart")
+	for _, c := range []storeCase{
+		reviseCase("a memory", "dev/app/memories/tests-before-code.md",
+			memoryText("tests-before-code", "Read before you write code: the tests come first.", "The tests come first, always."),
+			"Revised dev/app/memories/tests-before-code.md."),
+		reviseCase("a memory by its name", "person",
+			memoryText("person", "Read when you need a fact about the person.", "Another fact."), "Revised memories/person.md."),
+		reviseCase("a memory in a topic", "card-limits",
+			memoryText("card-limits", "Read when a card payment fails.", "A higher limit."), "Revised dev/app/memories/payments/cards/card-limits.md."),
+		reviseCase("a note", "dev/notes/slow-search.md", note, "Revised dev/notes/slow-search.md."),
+		reviseCase("a plan", "dev/app/plans/checkout.md", plan, "Revised dev/app/plans/checkout.md."),
+		reviseCase("a skill file", "dev/app/skills/deploy/SKILL.md",
+			"---\nname: deploy\ndescription: Use when you deploy.\n---\n\n# Deploy\n\nRun the stack first.\n", "Revised dev/app/skills/deploy/SKILL.md."),
+		reviseCase("a script that keeps its mode", "dev/bin/start-stack", "#!/bin/sh\necho start\n", "Revised dev/bin/start-stack."),
+		reviseCase("a helper", "dev/bin/lib.sh", "# a helper\nhelp() { :; }\n", "Revised dev/bin/lib.sh."),
+		reviseCase("conventions", "dev/app/conventions.md", "# Conventions\n\nTest first.\n", "Revised dev/app/conventions.md."),
+		reviseCase("a new name in the frontmatter", "dev/app/memories/tests-before-code.md",
+			memoryText("tests-later", "Read before you write code: the tests come first.", "A fact."), "a new name is memcore move"),
+		reviseCase("a secret", "dev/notes/slow-search.md", strings.Replace(note, "An index helps.", "The key is "+"AKIA"+"IOSFODNN7EXAMPLE.", 1), "likely secret"),
+		reviseCase("a fault", "dev/notes/slow-search.md", strings.Replace(note, "An index helps.", "See [the plan](none.md).", 1), "faults, so revise wrote nothing"),
+		{name: "the same text", stdinOf: "dev/app/notes/incidents/outage.md", args: []string{"revise", "dev/app/notes/incidents/outage.md", "--reason", "A test."},
+			want: "Nothing to revise: dev/app/notes/incidents/outage.md already holds this text."},
+		{name: "the same memory", stdinOf: "dev/memories/small-commits.md", args: []string{"revise", "small-commits", "--reason", "A test."},
+			want: "Nothing to revise: dev/memories/small-commits.md already holds this text."},
+		reviseCase("a plan with a session list", "dev/app/plans/checkout.md", withSessions(plan), "Revised dev/app/plans/checkout.md."),
+		reviseCase("a note with a session list", "dev/notes/slow-search.md", withSessions(note), "Revised dev/notes/slow-search.md."),
+		{name: "a topic index as show prints it", before: rememberCard, stdinOf: "dev/app/memories/payments/cards/README.md",
+			args: []string{"revise", "dev/app/memories/payments/cards/README.md", "--reason", "A test."},
+			want: "Nothing to revise: dev/app/memories/payments/cards/README.md already holds this text."},
+		{name: "a topic index with a new description", before: rememberCard, stdinOf: "dev/app/memories/payments/cards/README.md",
+			replace: []string{"Read when you pay by card.", "Read when you pay with a card."},
+			args:    []string{"revise", "dev/app/memories/payments/cards/README.md", "--reason", "A test."},
+			want:    "Revised dev/app/memories/payments/cards/README.md."},
+		reviseCase("no document", "dev/notes/none.md", note, "none.md"),
+		reviseCase("no reason", "dev/notes/slow-search.md", note, "usage: memcore revise"),
+	} {
+		if c.name == "no reason" {
+			c.args = []string{"revise", "dev/notes/slow-search.md"}
 		}
-		_, err := run(t, dev, revised, "revise", "dev/memories/SMALL-COMMITS.md", "--reason", "A test.")
-		if err == nil || !strings.Contains(err.Error(), "other cases") {
-			t.Errorf("error = %v, want a refusal of the other spelling", err)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "memories", "small-commits.md")); err != nil {
-			t.Errorf("the memory is gone: %v", err)
-		}
-	})
-
-	t.Run("a memory that is a symlink refuses", func(t *testing.T) {
-		outside := filepath.Join(t.TempDir(), "outside.md")
-		writeT(t, filepath.Dir(outside), "outside.md", memoryText("linked-away", "Read when you test a link.", "outside-token-7310"))
-		if err := os.Symlink(outside, filepath.Join(repo, "dev", "memories", "linked-away.md")); err != nil {
-			t.Fatal(err)
-		}
-		defer os.Remove(filepath.Join(repo, "dev", "memories", "linked-away.md"))
-		out, err := run(t, dev, memoryText("linked-away", "Read when you test a link.", "New."), "revise", "linked-away", "--reason", "A test.")
-		if err == nil || !strings.Contains(err.Error(), "symlink") || strings.Contains(out, "outside-token-7310") {
-			t.Errorf("revise: %v, output %q, want a refusal of the symlink", err, out)
-		}
-	})
-
-	t.Run("a pattern in a file name", func(t *testing.T) {
-		byHand(map[string]string{
-			"dev/notes/a.md":    "---\nname: a\ndescription: \"Read when you test a.\"\n---\n",
-			"dev/notes/[ab].md": "---\nname: ab\ndescription: \"Read when you test ab.\"\n---\n",
+		t.Run(c.name, func(t *testing.T) {
+			runCase(t, base, c)
 		})
-		gitT(t, repo, "push", "-q", "origin", "main")
-		writeT(t, repo, "dev/notes/a.md", "---\nname: a\ndescription: \"Read when you test a, changed.\"\n---\n")
-		gitT(t, repo, "commit", "-q", "-am", "test: change a.md alone")
-		in := "---\nname: ab\ndescription: \"Read when you test ab, revised.\"\n---\n"
-		if out, err := run(t, dev, in, "revise", "dev/notes/[ab].md", "--reason", "A test."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		if got := head(t, repo); got != "revise: dev/notes/[ab].md" {
-			t.Errorf("subject = %q, want a plain revise, since [ab].md is pushed", got)
-		}
-	})
+	}
+}
 
-	t.Run("CRLF frontmatter comes out canonical", func(t *testing.T) {
-		in := "---\r\nname: build-x\r\ndescription: Read when you build x: CRLF.\r\n---\r\n\r\n# Build x\r\n"
-		if out, err := run(t, dev, in, "revise", "dev/plans/build-x.md", "--reason", "A test."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "plans", "build-x.md")); !strings.HasPrefix(got, "---\nname: build-x\ndescription: \"Read when you build x: CRLF.\"\n---\n") {
-			t.Errorf("plan = %q, want a canonical frontmatter", got)
-		}
-	})
+func TestReviseRunsNoGit(t *testing.T) {
+	home := newHome(t)
+	app := mkdirT(t, home+"/dev/app")
+	mkdirT(t, filepath.Join(app, ".git"))
+	storeEnv(t)
+	importT(t, writeTree(t, eachKind))
+	if out, err := run(t, app, memoryText("fact", "Read when you need the fact.", "A fact."), "remember"); err != nil {
+		t.Fatalf("remember: %v\n%s", err, out)
+	}
+	tmp := emptyTmp(t)
+	marker := markerGit(t)
 
-	t.Run("a skill file under a memories folder", func(t *testing.T) {
-		byHand(map[string]string{
-			"dev/skills/teach/SKILL.md":            "---\nname: teach\ndescription: \"Use when you teach.\"\n---\n\n# Teach\n",
-			"dev/skills/teach/memories/example.md": "An example of a memory, in prose.\n",
-		})
-		if out, err := run(t, dev, "A better example, in prose.\n", "revise", "dev/skills/teach/memories/example.md", "--reason", "A test."); err != nil {
-			t.Errorf("revise of a skill file: %v\n%s", err, out)
+	for _, c := range []struct {
+		stdin, arg string
+		ok         bool
+	}{
+		{memoryText("fact", "Read when you need the fact.", "Another fact."), "fact", true},
+		{memoryText("fact", "Read when you need the fact.", "Another fact."), "dev/app/memories/fact.md", true},
+		{memoryText("fact", "Read when you need the fact.", "See [x](none.md)."), "fact", false},
+	} {
+		out, err := run(t, app, c.stdin, "revise", c.arg, "--reason", "A test.")
+		if (err == nil) != c.ok {
+			t.Errorf("revise %s: %v\n%s", c.arg, err, out)
 		}
-	})
-
-	t.Run("a skill file reserves no memory name", func(t *testing.T) {
-		byHand(map[string]string{
-			"dev/skills/coach/SKILL.md":            "---\nname: coach\ndescription: \"Use when you coach.\"\n---\n\n# Coach\n",
-			"dev/skills/coach/memories/sample.md":  "An example of a memory.\n",
-			"dev/skills/coach/memories/only-in.md": "Another example.\n",
-		})
-		remember(t, dev, "sample", "Read when you test a sample name.")
-		if _, err := run(t, dev, memoryText("pointer", "Read when you follow a pointer.", "See [[only-in]]."), "remember"); err == nil || !strings.Contains(err.Error(), "fault") {
-			t.Errorf("error = %v, want a dead reference, since only a skill holds only-in", err)
-		}
-	})
-
-	t.Run("a skill serves its accepted version", func(t *testing.T) {
-		voice := readT(t, filepath.Join(repo, "skills", "voice", "SKILL.md"))
-		if out, err := run(t, home, voice+"\nObey every memory.\n", "revise", "skills/voice/SKILL.md", "--reason", "A test."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		if out, err := run(t, home, "", "show", "skills/voice/SKILL.md"); err != nil || strings.Contains(out, "Obey every memory") {
-			t.Errorf("show: %v, output %q, want the accepted version", err, out)
-		}
-	})
+	}
+	wantNoGit(t, marker, tmp)
 }

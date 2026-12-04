@@ -1,354 +1,305 @@
 package commands
 
 import (
-	"fmt"
-	"os"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/atmin/memcore/internal/guards"
+	"github.com/atmin/memcore/internal/sqlstore"
 )
 
-// commitByHand writes files into the repo and commits them, as the person would.
-func commitByHand(t *testing.T, repo string, files map[string]string) {
-	t.Helper()
-	for p, content := range files {
-		writeT(t, repo, p, content)
+// forgetCase is a parity case of forget of arg.
+func forgetCase(name, arg, want string) storeCase {
+	return storeCase{name: name, args: []string{"forget", arg, "--reason", "A test."}, want: want}
+}
+
+func TestVerifyAfterAForgetInATopic(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	writeVersionT(t, s, sqlstore.Change{Kind: "topic", Name: "notes/incidents",
+		Body: []byte("---\nname: incidents\ndescription: Read when you look into an incident.\n---\n\n## Notes\n\n- [outage](outage.md): Read when the service is down.\n")})
+	noteT(t, s, "incidents/outage", noteText("outage", "Down."))
+	noteT(t, s, "other", noteText("other", "Up."))
+
+	out, err := run(t, home, "", "forget", "notes/incidents/outage.md", "--reason", "Done.")
+
+	if err != nil || out != "Forgot notes/incidents/outage.md.\n" {
+		t.Fatalf("forget: %v\n%s", err, out)
 	}
-	gitT(t, repo, "add", "-A")
-	gitT(t, repo, "commit", "-q", "-m", "test: files by hand")
+	ix, err := s.Head("", "topic", "notes/incidents")
+	if err == nil {
+		t.Errorf("the topic index has the live head %+v, want a forgotten one", ix)
+	}
+	w := workTreeT(t, s, "")
+	report, err := guards.Verify(w.dir, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Faults) != 0 {
+		t.Errorf("verify of the work tree finds %v, want no fault", report.Faults)
+	}
+	if got := treeFiles(t, exportT(t)); len(got) != 1 {
+		t.Errorf("the export holds %v, want only the other note", got)
+	}
 }
 
-func TestForget(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-
-	t.Run("a pushed memory", func(t *testing.T) {
-		remember(t, dev, "old-fact", "Read when you test an old fact.")
-		gitT(t, repo, "push", "-q", "origin", "main")
-		if out, err := run(t, dev, "", "forget", "old-fact", "--reason", "It no longer holds."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		if got := message(t, repo); got != "forget: dev/memories/old-fact.md\n\nIt no longer holds.\n\n" {
-			t.Errorf("message = %q", got)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "memories", "old-fact.md")); err == nil {
-			t.Error("the memory is still there")
-		}
-		clean(t, repo)
-	})
-
-	t.Run("an unpushed memory", func(t *testing.T) {
-		remember(t, dev, "fresh-fact", "Read when you test a fresh fact.")
-		if out, err := run(t, dev, "", "forget", "fresh-fact", "--reason", "A mistake."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		if got := head(t, repo); got != "fixup! remember: dev/memories/fresh-fact.md" {
-			t.Errorf("subject = %q, want a fixup of the remember", got)
-		}
-	})
-
-	t.Run("a memory that another links to", func(t *testing.T) {
-		remember(t, dev, "linked-fact", "Read when you test a linked fact.")
-		if out, err := run(t, dev, memoryText("linking-fact", "Read before you follow a link.", "See [[linked-fact]]."), "remember"); err != nil {
-			t.Fatalf("remember: %v\n%s", err, out)
-		}
-		before := gitT(t, repo, "rev-parse", "HEAD")
-		_, err := run(t, dev, "", "forget", "linked-fact", "--reason", "A test.")
-		if err == nil || !strings.Contains(err.Error(), "dev/memories/linking-fact.md") {
-			t.Errorf("error = %v, want a refusal that names the linking memory", err)
-		}
-		if got := gitT(t, repo, "rev-parse", "HEAD"); got != before {
-			t.Error("the refused forget made a commit")
-		}
-		clean(t, repo)
-	})
-
-	t.Run("a plan that a note links to", func(t *testing.T) {
-		commitByHand(t, repo, map[string]string{
-			"dev/plans/build-x.md":   "---\nname: build-x\ndescription: \"Read when you build x.\"\n---\n\n# Build x\n",
-			"dev/notes/x-trial.md":   "---\nname: x-trial\ndescription: \"Read when you try x.\"\n---\n\nSee [the plan](../plans/build-x.md).\n",
-			"dev/notes/unrelated.md": "---\nname: unrelated\ndescription: \"Read when you test.\"\n---\n\nSee [a gone page](../plans/gone.md).\n",
-		})
-		_, err := run(t, dev, "", "forget", "dev/plans/build-x.md", "--reason", "A test.")
-		if err == nil || !strings.Contains(err.Error(), "dev/notes/x-trial.md") || strings.Contains(err.Error(), "unrelated") {
-			t.Errorf("error = %v, want a refusal that names only the new fault", err)
-		}
-	})
-
-	t.Run("a skill folder", func(t *testing.T) {
-		commitByHand(t, repo, map[string]string{
-			"dev/skills/deploy/SKILL.md": "---\nname: deploy\ndescription: \"Use when you deploy.\"\n---\n\n# Deploy\n",
-			"dev/skills/deploy/check.sh": "#!/bin/sh\n",
-		})
-		gitT(t, repo, "push", "-q", "origin", "main")
-		if out, err := run(t, dev, "", "forget", "dev/skills/deploy/SKILL.md", "--reason", "Retired."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "skills", "deploy")); err == nil {
-			t.Error("the skill folder is still there")
-		}
-		if got := head(t, repo); got != "forget: dev/skills/deploy" {
-			t.Errorf("subject = %q", got)
-		}
-		clean(t, repo)
-	})
-
-	t.Run("a link from a README inside a skill", func(t *testing.T) {
-		remember(t, dev, "deploy-target", "Read before you pick a deploy target.")
-		commitByHand(t, repo, map[string]string{
-			"dev/skills/ship/SKILL.md":  "---\nname: ship\ndescription: \"Use when you ship.\"\n---\n\n# Ship\n",
-			"dev/skills/ship/README.md": "See [[deploy-target]].\n",
-		})
-		_, err := run(t, dev, "", "forget", "deploy-target", "--reason", "A test.")
-		if err == nil || !strings.Contains(err.Error(), "dev/skills/ship/README.md") {
-			t.Errorf("error = %v, want a refusal that names the README of the skill", err)
-		}
-	})
-
-	t.Run("a link into a level that the removal empties", func(t *testing.T) {
-		proj := mkdirT(t, filepath.Join(home, "lab", "proj"))
-		remember(t, proj, "lab-only", "Read when you work in the lab.")
-		commitByHand(t, repo, map[string]string{
-			"dev/notes/lab-pointer.md": "---\nname: lab-pointer\ndescription: \"Read when you look for the lab.\"\n---\n\nSee [the lab](../../lab/proj/README.md).\n",
-		})
-		_, err := run(t, proj, "", "forget", "lab-only", "--reason", "A test.")
-		if err == nil || !strings.Contains(err.Error(), "dev/notes/lab-pointer.md") {
-			t.Errorf("error = %v, want a refusal that names the note", err)
-		}
-	})
-
-	t.Run("a document that comes back after a forget", func(t *testing.T) {
-		remember(t, dev, "comeback", "Read when a fact comes back.")
-		gitT(t, repo, "push", "-q", "origin", "main")
-		if out, err := run(t, dev, "", "forget", "comeback", "--reason", "Gone."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		gitT(t, repo, "push", "-q", "origin", "main")
-		remember(t, dev, "comeback", "Read when a fact comes back.")
-		if out, err := run(t, dev, "", "forget", "comeback", "--reason", "Gone again."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		if got := head(t, repo); got != "fixup! remember: dev/memories/comeback.md" {
-			t.Errorf("subject = %q, want a fixup of the new remember", got)
-		}
-	})
-
-	t.Run("a skill folder with an empty folder inside", func(t *testing.T) {
-		commitByHand(t, repo, map[string]string{
-			"dev/skills/build/SKILL.md": "---\nname: build\ndescription: \"Use when you build.\"\n---\n\n# Build\n",
-		})
-		gitT(t, repo, "push", "-q", "origin", "main")
-		mkdirT(t, filepath.Join(repo, "dev", "skills", "build", "empty", "deeper"))
-		if out, err := run(t, dev, "", "forget", "dev/skills/build", "--reason", "Retired."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "skills", "build")); err == nil {
-			t.Error("the skill folder is still there")
-		}
-		if strings.Contains(readT(t, filepath.Join(repo, "dev", "README.md")), "[build]") {
-			t.Error("the index still lists the skill")
-		}
-	})
-
-	t.Run("a link into a folder that the removal empties", func(t *testing.T) {
-		desk := mkdirT(t, filepath.Join(home, "desk"))
-		remember(t, desk, "desk-only", "Read when you work at the desk.")
-		commitByHand(t, repo, map[string]string{
-			"desk/notes/all.md": "---\nname: all\ndescription: \"Read when you look for every desk fact.\"\n---\n\nSee [the memories](../memories/).\n",
-		})
-		_, err := run(t, desk, "", "forget", "desk-only", "--reason", "A test.")
-		if err == nil || !strings.Contains(err.Error(), "desk/notes/all.md") {
-			t.Errorf("error = %v, want a refusal that names the note", err)
-		}
-	})
-
-	t.Run("an empty folder keeps its parent, and a link to the parent stays", func(t *testing.T) {
-		bench := mkdirT(t, filepath.Join(home, "bench"))
-		remember(t, bench, "bench-only", "Read when you work at the bench.")
-		commitByHand(t, repo, map[string]string{
-			"bench/notes/all.md": "---\nname: bench-all\ndescription: \"Read when you look for every bench fact.\"\n---\n\nSee [the memories](../memories/).\n",
-		})
-		mkdirT(t, filepath.Join(repo, "bench", "memories", "drafts"))
-		if out, err := run(t, bench, "", "forget", "bench-only", "--reason", "A test."); err != nil {
-			t.Errorf("forget: %v\n%s", err, out)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "bench", "memories")); err != nil {
-			t.Errorf("the memories folder with an empty folder inside went: %v", err)
-		}
-	})
-
-	t.Run("a link into a level that empties beside an empty folder", func(t *testing.T) {
-		shop := mkdirT(t, filepath.Join(home, "shop"))
-		remember(t, shop, "shop-only", "Read when you work at the shop.")
-		commitByHand(t, repo, map[string]string{
-			"dev/notes/shop-pointer.md": "---\nname: shop-pointer\ndescription: \"Read when you look for the shop.\"\n---\n\nSee [the shop](../../shop/README.md).\n",
-		})
-		mkdirT(t, filepath.Join(repo, "shop", "memories", "drafts"))
-		_, err := run(t, shop, "", "forget", "shop-only", "--reason", "A test.")
-		if err == nil || !strings.Contains(err.Error(), "dev/notes/shop-pointer.md") {
-			t.Errorf("error = %v, want a refusal that names the note", err)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "shop", "README.md")); err != nil {
-			t.Errorf("the refused forget removed the level: %v", err)
-		}
-	})
-
-	t.Run("a skill goes by its SKILL.md", func(t *testing.T) {
-		commitByHand(t, repo, map[string]string{"dev/skills/old-skill/SKILL.md": "---\nname: old-skill\ndescription: \"Use when you test.\"\n---\n\n# Old\n"})
-		gitT(t, repo, "push", "-q", "origin", "main")
-		commitByHand(t, repo, map[string]string{"dev/skills/old-skill/extra.sh": "#!/bin/sh\n"})
-		if out, err := run(t, dev, "", "forget", "dev/skills/old-skill", "--reason", "Retired."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		if got := head(t, repo); got != "forget: dev/skills/old-skill" {
-			t.Errorf("subject = %q, want a plain forget of an accepted skill", got)
-		}
-		commitByHand(t, repo, map[string]string{"dev/skills/new-skill/SKILL.md": "---\nname: new-skill\ndescription: \"Use when you test.\"\n---\n\n# New\n"})
-		commitByHand(t, repo, map[string]string{"dev/skills/new-skill/extra.sh": "#!/bin/sh\n"})
-		if out, err := run(t, dev, "", "forget", "dev/skills/new-skill", "--reason", "A mistake."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		if got := head(t, repo); got != "forget: dev/skills/new-skill" {
-			t.Errorf("subject = %q, want a plain forget, since two commits made the skill", got)
-		}
-	})
-
-	t.Run("the last memory of a level", func(t *testing.T) {
-		proj := mkdirT(t, filepath.Join(home, "work", "proj"))
-		remember(t, proj, "only-fact", "Read when you work on the project.")
-		gitT(t, repo, "push", "-q", "origin", "main")
-		if out, err := run(t, proj, "", "forget", "only-fact", "--reason", "The project ended."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "work")); err == nil {
-			t.Error("the empty levels work and work/proj are still there")
-		}
-		if strings.Contains(readT(t, filepath.Join(repo, "README.md")), "[work]") {
-			t.Error("the root index still lists work")
-		}
-		clean(t, repo)
-	})
-}
-
-// topicReadme returns the index of a topic folder as a person starts it: a frontmatter, and no body.
-func topicReadme(name, description string) string {
-	return fmt.Sprintf("---\nname: %s\ndescription: %q\n---\n", name, description)
-}
-
-// pushedByHand commits files by hand and pushes them, so push writes their indexes.
-func pushedByHand(t *testing.T, home, repo string, files map[string]string) {
+// skillT writes a skill deploy at the root: a SKILL.md that links to its helper, and the helper. It returns
+// the first versions of both.
+func skillT(t *testing.T, s *sqlstore.Store) (skill, helper sqlstore.Version) {
 	t.Helper()
-	commitByHand(t, repo, files)
-	pushYes(t, home)
-	clean(t, repo)
+	skill = writeVersionT(t, s, sqlstore.Change{Kind: "skill", Name: "deploy/SKILL.md",
+		Body: []byte("---\nname: deploy\ndescription: Use when you deploy.\n---\n\nRun [the helper](helper.sh).\n")})
+	helper = writeVersionT(t, s, sqlstore.Change{Kind: "skill", Name: "deploy/helper.sh", Exec: true, Body: []byte("#!/bin/sh\necho deploy\n")})
+	return skill, helper
 }
 
-func TestForgetTopics(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+// failInsertOf makes the store in dir refuse to insert a version with the name name, with a trigger.
+func failInsertOf(t *testing.T, dir, name string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "memory.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER refuse BEFORE INSERT ON version WHEN NEW.name = '` + name + `' BEGIN SELECT RAISE(ABORT, 'refused by the test'); END`); err != nil {
+		t.Fatal(err)
+	}
+}
 
-	t.Run("the last document prunes its topic folder and each emptied parent", func(t *testing.T) {
-		home, repo, _ := newMemory(t)
-		dev := mkdirT(t, filepath.Join(home, "dev"))
-		pushedByHand(t, home, repo, map[string]string{
-			"dev/memories/stedo/README.md":      topicReadme("stedo", "Read when you query Stedo."),
-			"dev/memories/stedo/cost/README.md": topicReadme("cost", "Read when you measure a query."),
-			"dev/memories/stedo/cost/only.md":   memoryText("only", "Read when you test the only fact.", "A fact."),
-			"dev/memories/kept.md":              memoryText("kept", "Read when you test a kept fact.", "A fact."),
-		})
-		if out, err := run(t, dev, "", "forget", "only", "--reason", "Gone."); err != nil {
+func TestForgetOfASkillIsOneTransaction(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	skill, helper := skillT(t, s)
+
+	t.Run("refused", func(t *testing.T) {
+		failInsertOf(t, dir, "deploy/helper.sh")
+		n := versionCount(t, dir)
+		out, err := run(t, home, "", "forget", "skills/deploy", "--reason", "Gone.")
+		if err == nil || !strings.Contains(err.Error(), "refused by the test") {
 			t.Fatalf("forget: %v\n%s", err, out)
 		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "memories", "stedo")); err == nil {
-			t.Error("dev/memories/stedo is still there")
+		if got := versionCount(t, dir); got != n {
+			t.Errorf("the store holds %d versions, want %d", got, n)
 		}
-		if got := readT(t, filepath.Join(repo, "dev", "README.md")); strings.Contains(got, "stedo") {
-			t.Errorf("dev/README.md =\n%s\nwant no topic folder", got)
+		db, err := sql.Open("sqlite", filepath.Join(dir, "memory.db"))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if got := gitT(t, repo, "show", "--name-only", "--format=", "HEAD"); !strings.Contains(got, "dev/memories/stedo/README.md") || !strings.Contains(got, "dev/memories/stedo/cost/README.md") {
-			t.Errorf("the commit changes\n%s\nwant both topic indexes", got)
+		defer db.Close()
+		if _, err := db.Exec(`DROP TRIGGER refuse`); err != nil {
+			t.Fatal(err)
 		}
-		clean(t, repo)
 	})
-
-	t.Run("a topic folder with another document stays", func(t *testing.T) {
-		home, repo, _ := newMemory(t)
-		dev := mkdirT(t, filepath.Join(home, "dev"))
-		pushedByHand(t, home, repo, map[string]string{
-			"dev/memories/stedo/README.md": topicReadme("stedo", "Read when you query Stedo."),
-			"dev/memories/stedo/a-fact.md": memoryText("a-fact", "Read when you test fact a.", "A fact."),
-			"dev/memories/stedo/b-fact.md": memoryText("b-fact", "Read when you test fact b.", "A fact."),
-		})
-		if out, err := run(t, dev, "", "forget", "a-fact", "--reason", "Gone."); err != nil {
+	t.Run("written", func(t *testing.T) {
+		out, err := run(t, home, "", "forget", "skills/deploy", "--reason", "Gone.")
+		if err != nil || out != "Forgot skills/deploy.\n" {
 			t.Fatalf("forget: %v\n%s", err, out)
 		}
-		got := readT(t, filepath.Join(repo, "dev", "memories", "stedo", "README.md"))
-		if strings.Contains(got, "a-fact") || !strings.Contains(got, "- [b-fact](b-fact.md): Read when you test fact b.\n") {
-			t.Errorf("topic index =\n%s\nwant only b-fact", got)
+		for _, v := range []sqlstore.Version{skill, helper} {
+			hs := headsOfDoc(t, s, v.Doc)
+			if len(hs) != 1 || !hs[0].Forgotten || hs[0].Reason != "Gone." {
+				t.Errorf("the heads of %s are %+v, want one forget", v.Name, hs)
+			}
 		}
-		clean(t, repo)
-	})
-
-	t.Run("a prune that leaves a dead link refuses", func(t *testing.T) {
-		home, repo, _ := newMemory(t)
-		dev := mkdirT(t, filepath.Join(home, "dev"))
-		pushedByHand(t, home, repo, map[string]string{
-			"dev/memories/stedo/README.md": topicReadme("stedo", "Read when you query Stedo."),
-			"dev/memories/stedo/x-fact.md": memoryText("x-fact", "Read when you test fact x.", "A fact."),
-			"dev/notes/link.md":            "---\nname: link\ndescription: \"Read when you test.\"\n---\n\nSee [Stedo](../memories/stedo/README.md).\n",
-		})
-		mkdirT(t, filepath.Join(repo, "dev", "memories", "stedo", "empty"))
-		before := gitT(t, repo, "rev-parse", "HEAD")
-		_, err := run(t, dev, "", "forget", "x-fact", "--reason", "Gone.")
-		if err == nil || !strings.Contains(err.Error(), "dev/notes/link.md") {
-			t.Errorf("error = %v, want a refusal that names dev/notes/link.md", err)
-		}
-		if got := gitT(t, repo, "rev-parse", "HEAD"); got != before {
-			t.Error("the refused forget made a commit")
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "memories", "stedo", "x-fact.md")); err != nil {
-			t.Errorf("the memory is gone: %v", err)
-		}
-		clean(t, repo)
 	})
 }
 
-func TestForgetTopicIndex(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	remember(t, dev, "kept-fact", "Read when you test a kept fact.")
-	for _, topic := range []string{"memories/empty", "memories/full"} {
-		if out, err := run(t, dev, "", "draft", "topic", topic, "--description", "Read when you test a topic."); err != nil {
+// pathConflictT writes two notes that both hold notes/n.md, a and b, where b came from notes/m.md.
+func pathConflictT(t *testing.T, s *sqlstore.Store) (a, b sqlstore.Version) {
+	t.Helper()
+	a = noteT(t, s, "n", noteText("n", "A."))
+	first := noteT(t, s, "m", noteText("m", "B."))
+	moved := nextChange(first, noteText("n", "B."))
+	moved.Name = "n"
+	return a, writeVersionT(t, s, moved)
+}
+
+func TestForgetByDocumentIDKeepsASharedPath(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	noteT(t, s, "linker", noteText("linker", "See [n](n.md)."))
+	a, b := pathConflictT(t, s)
+
+	out, err := run(t, home, "", "forget", "doc:"+a.Doc, "--reason", "One of two.")
+
+	if err != nil || out != "Forgot notes/n.md.\n" {
+		t.Fatalf("forget: %v\n%s", err, out)
+	}
+	if hs := headsOfDoc(t, s, a.Doc); len(hs) != 1 || !hs[0].Forgotten {
+		t.Errorf("the heads of the forgotten document are %+v", hs)
+	}
+	if h := headT(t, s, "", "note", "n"); h.ID != b.ID {
+		t.Errorf("notes/n.md has the head %s, want the unchanged %s", h.ID, b.ID)
+	}
+	report, err := guards.Verify(workTreeT(t, s, "").dir, "notes/linker.md")
+	if err != nil || len(report.Faults) != 0 {
+		t.Errorf("verify of the link finds %v, %v; want no fault", report.Faults, err)
+	}
+}
+
+func TestForgetByDocumentIDOfASkillFile(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	skill, helper := skillT(t, s)
+	n := versionCount(t, dir)
+
+	out, err := run(t, home, "", "forget", "doc:"+helper.Doc, "--reason", "The helper.")
+
+	if err == nil || !strings.Contains(err.Error(), "skills/deploy/SKILL.md links to skills/deploy/helper.sh, so forget removed nothing") {
+		t.Errorf("forget of a linked helper: %v\n%s", err, out)
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the store holds %d versions, want %d", got, n)
+	}
+	out, err = run(t, home, "", "forget", "doc:"+skill.Doc, "--reason", "The skill file.")
+	if err != nil || out != "Forgot skills/deploy/SKILL.md.\n" {
+		t.Fatalf("forget of SKILL.md: %v\n%s", err, out)
+	}
+	if h := headT(t, s, "", "skill", "deploy/helper.sh"); h.ID != helper.ID {
+		t.Errorf("the helper has the head %+v, want it unchanged", h)
+	}
+}
+
+func TestForgetByDocumentIDEndsAConflictOfPaths(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	other := noteT(t, s, "other", noteText("other", "One."))
+	a, b := pathConflictT(t, s)
+	n := versionCount(t, dir)
+
+	for _, arg := range []string{"notes/other.md", "notes/n.md", "doc:" + other.Doc} {
+		out, err := run(t, home, "", "forget", arg, "--reason", "A test.")
+		if err == nil || !strings.Contains(err.Error(), "conflict of paths") && !strings.Contains(err.Error(), "name one as doc:<id>") {
+			t.Errorf("forget %s in a store in conflict: %v\n%s", arg, err, out)
+		}
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Fatalf("the store holds %d versions, want %d", got, n)
+	}
+
+	out, err := run(t, home, "", "forget", "doc:"+b.Doc[:8], "--reason", "The second.")
+
+	if err != nil || out != "Forgot notes/n.md.\n" {
+		t.Fatalf("forget: %v\n%s", err, out)
+	}
+	if cs, err := s.Conflicts(); err != nil || len(cs) != 0 {
+		t.Errorf("the conflicts are %v, %v; want none", cs, err)
+	}
+	if got := showT(t, "notes/n.md"); !strings.HasSuffix(got, "\n\nA.\n") {
+		t.Errorf("show prints %q, want the body of the other document", got)
+	}
+	if h := headT(t, s, "", "note", "n"); h.ID != a.ID {
+		t.Errorf("notes/n.md has the head %s, want %s", h.ID, a.ID)
+	}
+}
+
+func TestForgetRunsNoGit(t *testing.T) {
+	home := newHome(t)
+	app := mkdirT(t, filepath.Join(home, "dev", "app"))
+	mkdirT(t, filepath.Join(app, ".git"))
+	dir := storeEnv(t)
+	importT(t, writeTree(t, eachKind))
+	s := openStoreT(t, dir)
+	skillT(t, s)
+	noteT(t, s, "n", noteText("n", "One."))
+	tmp := emptyTmp(t)
+	marker := markerGit(t)
+
+	for _, c := range []struct {
+		arg string
+		ok  bool
+	}{
+		{"skills/deploy", true},
+		{"notes/n.md", true},
+		{"notes/none.md", false},
+	} {
+		out, err := run(t, app, "", "forget", c.arg, "--reason", "A test.")
+		if (err == nil) != c.ok {
+			t.Errorf("forget %s: %v\n%s", c.arg, err, out)
+		}
+	}
+	wantNoGit(t, marker, tmp)
+}
+
+func TestForgetByDocumentIDOfATopicIndexInConflict(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	topic, _ := topicT(t, s)
+	other := writeVersionT(t, s, sqlstore.Change{Kind: "topic", Name: "notes/outages",
+		Body: []byte("---\nname: outages\ndescription: Read when a service is down.\n---\n")})
+	moved := nextChange(other, "---\nname: incidents\ndescription: Read when a service is down.\n---\n")
+	moved.Name = "notes/incidents"
+	writeVersionT(t, s, moved)
+
+	out, err := run(t, home, "", "forget", "doc:"+other.Doc, "--reason", "One index.")
+
+	if err != nil || out != "Forgot notes/incidents/README.md.\n" {
+		t.Fatalf("forget: %v\n%s", err, out)
+	}
+	if h := headT(t, s, "", "topic", "notes/incidents"); h.ID != topic.ID {
+		t.Errorf("the topic index has the head %s, want the unchanged %s", h.ID, topic.ID)
+	}
+	if hs := headsOfDoc(t, s, other.Doc); len(hs) != 1 || !hs[0].Forgotten {
+		t.Errorf("the other index has the heads %+v, want one forget", hs)
+	}
+}
+
+// topicT writes the topic index of notes/incidents at the root, and the note outage in it.
+func topicT(t *testing.T, s *sqlstore.Store) (topic, note sqlstore.Version) {
+	t.Helper()
+	topic = writeVersionT(t, s, sqlstore.Change{Kind: "topic", Name: "notes/incidents",
+		Body: []byte("---\nname: incidents\ndescription: Read when you look into an incident.\n---\n")})
+	return topic, noteT(t, s, "incidents/outage", noteText("outage", "Down."))
+}
+
+func TestForgetCases(t *testing.T) {
+	base := caseBase(t)
+	emptyTopic := func(t *testing.T, home, repo string) {
+		t.Helper()
+		if out, err := run(t, filepath.Join(home, "dev", "app"), "", "draft", "topic", "notes/empty", "--description", "Read when it is empty."); err != nil {
 			t.Fatalf("draft topic: %v\n%s", err, out)
 		}
 	}
-	if out, err := run(t, dev, memoryText("inside", "Read before you deploy inside a container.", "A fact."), "remember", "--topic", "full"); err != nil {
-		t.Fatalf("remember: %v\n%s", err, out)
+	linker := func(t *testing.T, home, repo string) {
+		t.Helper()
+		dev := filepath.Join(home, "dev")
+		if out, err := run(t, dev, "", "draft", "note", "linker", "--description", "Read when you test a link."); err != nil {
+			t.Fatalf("draft note: %v\n%s", err, out)
+		}
+		text := "---\nname: linker\ndescription: Read when you test a link.\n---\n\nSee [the search](slow-search.md).\n"
+		if out, err := run(t, dev, text, "revise", "dev/notes/linker.md", "--reason", "A link."); err != nil {
+			t.Fatalf("revise: %v\n%s", err, out)
+		}
 	}
-
-	t.Run("an empty topic folder goes", func(t *testing.T) {
-		if out, err := run(t, dev, "", "forget", "dev/memories/empty/README.md", "--reason", "Not needed."); err != nil {
-			t.Fatalf("forget: %v\n%s", err, out)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "memories", "empty")); err == nil {
-			t.Error("the topic folder is still there")
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "README.md")); strings.Contains(got, "empty/") {
-			t.Errorf("dev/README.md =\n%s\nwant no empty topic", got)
-		}
-		clean(t, repo)
-	})
-
-	t.Run("a topic folder with a document refuses", func(t *testing.T) {
-		before := gitT(t, repo, "rev-parse", "HEAD")
-		_, err := run(t, dev, "", "forget", "dev/memories/full/README.md", "--reason", "Not needed.")
-		if err == nil || !strings.Contains(err.Error(), "holds documents") {
-			t.Errorf("error = %v, want a refusal that says the folder holds documents", err)
-		}
-		if got := gitT(t, repo, "rev-parse", "HEAD"); got != before {
-			t.Error("the refused forget made a commit")
-		}
-		clean(t, repo)
-	})
+	for _, c := range []storeCase{
+		forgetCase("a memory by name", "person", "Forgot memories/person.md."),
+		forgetCase("a note by path", "dev/notes/slow-search.md", "Forgot dev/notes/slow-search.md."),
+		forgetCase("a skill by its folder", "dev/app/skills/deploy", "Forgot dev/app/skills/deploy."),
+		forgetCase("a skill by its SKILL.md", "dev/app/skills/deploy/SKILL.md", "Forgot dev/app/skills/deploy."),
+		forgetCase("a script", "dev/bin/start-stack", "Forgot dev/bin/start-stack."),
+		forgetCase("a full topic index", "dev/app/memories/payments/README.md", "holds documents, so forget removed nothing"),
+		forgetCase("a folder", "dev/app/memories/payments", "is a folder"),
+		forgetCase("the last document of a topic", "dev/app/notes/incidents/outage.md", "Forgot dev/app/notes/incidents/outage.md."),
+		forgetCase("the last document of a nested topic", "card-limits", "Forgot dev/app/memories/payments/cards/card-limits.md."),
+		forgetCase("a memory beside a topic", "refunds", "Forgot dev/app/memories/payments/refunds.md."),
+		forgetCase("no document", "dev/notes/none.md", "no document at dev/notes/none.md"),
+		forgetCase("the conventions", "dev/app/conventions.md", "Forgot dev/app/conventions.md."),
+		{name: "an empty topic index", setup: emptyTopic, args: []string{"forget", "dev/app/notes/empty/README.md", "--reason", "A test."},
+			want: "Forgot dev/app/notes/empty/README.md."},
+		{name: "a document that another links to", setup: linker, args: []string{"forget", "dev/notes/slow-search.md", "--reason", "A test."},
+			want: "dev/notes/linker.md links to dev/notes/slow-search.md, so forget removed nothing"},
+		{name: "no reason", args: []string{"forget", "person"}, want: "usage: memcore forget"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			runCase(t, base, c)
+		})
+	}
 }

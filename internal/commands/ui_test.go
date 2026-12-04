@@ -1,377 +1,253 @@
 package commands
 
 import (
-	"context"
-	"errors"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/atmin/memcore/internal/store"
-	"github.com/atmin/memcore/internal/ui"
+	"github.com/atmin/memcore/internal/wiki"
 )
 
-// oddPaths are paths that git quotes unless it runs with -z.
-var oddPaths = []string{"lab/notes/two words.md", "lab/notes/café.md", "lab/notes/a\"quote.md"}
-
-// commitOddPaths commits a file at each odd path, by hand, with the word "needle" in it.
-func commitOddPaths(t *testing.T, repo string) {
+// residentInProcess makes each start of serve run in the test process, on the port of MEMCORE_PORT, and makes
+// killResident end it. It returns the number of starts so far. The cleanup ends every serve that still runs.
+func residentInProcess(t *testing.T) func() int {
 	t.Helper()
-	for _, p := range oddPaths {
-		writeT(t, repo, p, "A needle in "+filepath.Base(p)+".\n")
+	var mu sync.Mutex
+	var stops []chan os.Signal
+	var dones []chan error
+	oldStart, oldSignals, oldKill := startStoreBackground, serveSignals, killResident
+	serveSignals = func() (<-chan os.Signal, func()) {
+		mu.Lock()
+		defer mu.Unlock()
+		stop := make(chan os.Signal, 1)
+		stops = append(stops, stop)
+		return stop, func() {}
 	}
-	gitT(t, repo, "add", "-A")
-	gitT(t, repo, "commit", "-q", "-m", "test: odd paths")
+	startStoreBackground = func(dir string, args ...string) error {
+		if len(args) == 0 || args[0] != "serve" {
+			return nil
+		}
+		done := make(chan error, 1)
+		mu.Lock()
+		dones = append(dones, done)
+		mu.Unlock()
+		go func() {
+			done <- Run(Env{Dir: dir, In: strings.NewReader(""), Out: io.Discard, Err: io.Discard}, "serve", nil)
+		}()
+		return nil
+	}
+	killResident = func(int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, stop := range stops {
+			select {
+			case stop <- os.Interrupt:
+			default:
+			}
+		}
+		return nil
+	}
+	t.Cleanup(func() {
+		killResident(0)
+		mu.Lock()
+		all := dones
+		mu.Unlock()
+		for _, done := range all {
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Error("a serve did not end within 10s")
+			}
+		}
+		startStoreBackground, serveSignals, killResident = oldStart, oldSignals, oldKill
+	})
+	return func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(dones)
+	}
 }
 
-func TestUIQueue(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	ctx := context.Background()
-
-	t.Run("the order of inbox, with a fixup that folds", func(t *testing.T) {
-		home, repo, _ := newMemory(t)
-		dev := mkdirT(t, filepath.Join(home, "dev"))
-		pushYes(t, home)
-		remember(t, dev, "deploy-fact", "Read when you deploy the shop.")
-		reviseT(t, dev, memoryText("deploy-fact", "Read when you deploy the shop.", "Sharper."), "deploy-fact", "Sharper.")
-		remember(t, dev, "merge-fact", "Read before you merge a branch.")
-		commitOddPaths(t, repo)
-		q, err := uiBackend{repo: repo, dir: home}.Queue(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !q.Folded || q.Warning != "" || q.Main != headCommit(repo) || q.Accepted == "" {
-			t.Errorf("queue = %+v", q)
-		}
-		inbox, err := run(t, home, "", "inbox")
-		if err != nil {
-			t.Fatalf("inbox: %v\n%s", err, inbox)
-		}
-		at := 0
-		for _, e := range q.Entries {
-			i := strings.Index(inbox[at:], e.Subject)
-			if i < 0 {
-				t.Fatalf("inbox lacks %q after byte %d, or lists it earlier:\n%s", e.Subject, at, inbox)
-			}
-			at += i + len(e.Subject)
-		}
-		if len(q.Entries) != 3 || q.Entries[0].Subject != "test: odd paths" || q.Entries[2].Subject != "remember: dev/memories/deploy-fact.md" || len(q.Entries[2].Fixups) != 1 {
-			t.Fatalf("entries = %+v, want the odd paths, merge-fact, and deploy-fact with its fixup", q.Entries)
-		}
-		var paths []string
-		for _, f := range q.Entries[0].Files {
-			paths = append(paths, f.Path)
-			if !strings.HasPrefix(f.Path, "lab/notes/") {
-				continue // the fold writes the indexes into the commit
-			}
-			if f.After == nil || f.Before != nil || !strings.Contains(f.Patch, "+A needle") {
-				t.Errorf("file %+v", f)
-			}
-		}
-		for _, p := range oddPaths {
-			if !strings.Contains(strings.Join(paths, "\n"), p) {
-				t.Errorf("paths %q lack %q", paths, p)
-			}
-		}
-	})
-
-	t.Run("no accepted history", func(t *testing.T) {
-		home, repo, _ := newMemory(t)
-		q, err := uiBackend{repo: repo, dir: home}.Queue(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if q.Accepted != "" || len(q.Entries) == 0 || q.Entries[len(q.Entries)-1].Subject != "init: create the memory repo" {
-			t.Errorf("queue = %+v, want the first commit of the repo", q)
-		}
-		for _, f := range q.Entries[len(q.Entries)-1].Files {
-			if f.Before != nil || f.After == nil {
-				t.Errorf("a file of the first commit: %+v", f)
-			}
-		}
-	})
-
-	t.Run("the fallback when the preview fails", func(t *testing.T) {
-		home, repo, _ := newMemory(t)
-		dev := mkdirT(t, filepath.Join(home, "dev"))
-		pushYes(t, home)
-		remember(t, dev, "deploy-fact", "Read when you deploy the shop.")
-		// A fixup that conflicts with its target stops the fold, as in TestPreviewErrors.
-		writeT(t, repo, "dev/memories/deploy-fact.md", memoryText("deploy-fact", "Read when you deploy the shop.", "B."))
-		gitT(t, repo, "commit", "-q", "-a", "-m", "test: an edit by hand")
-		writeT(t, repo, "dev/memories/deploy-fact.md", memoryText("deploy-fact", "Read when you deploy the shop.", "C."))
-		gitT(t, repo, "commit", "-q", "-a", "-m", "fixup! remember: dev/memories/deploy-fact.md")
-		q, err := uiBackend{repo: repo, dir: home}.Queue(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if q.Folded || !strings.Contains(q.Warning, "a rebase stopped on a conflict in dev/memories/deploy-fact.md") || len(q.Entries) != 3 {
-			t.Fatalf("queue = %+v, want the warning and three commits as they are", q)
-		}
-		if !strings.HasPrefix(q.Entries[0].Subject, "fixup! ") || q.Entries[0].Commit != headCommit(repo) || len(q.Entries[0].Files) == 0 || q.Entries[0].Files[0].Patch == "" {
-			t.Errorf("newest entry = %+v, want the fixup with its patch", q.Entries[0])
-		}
-	})
+// browserOpens replaces openBrowser, and returns the addresses that it opened.
+func browserOpens(t *testing.T) *[]string {
+	t.Helper()
+	var opened []string
+	old := openBrowser
+	openBrowser = func(link string) error {
+		opened = append(opened, link)
+		return nil
+	}
+	t.Cleanup(func() { openBrowser = old })
+	return &opened
 }
 
-func TestUITree(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	remember(t, dev, "deploy-fact", "Read when you deploy the shop.")
-	pushYes(t, home)
-	commitOddPaths(t, repo)
-	tree, err := uiBackend{repo: repo, dir: home}.Tree(context.Background())
+// uiStore returns a new store with one document, on a free port of MEMCORE_PORT, with no agent set.
+func uiStore(t *testing.T) (string, string, int) {
+	t.Helper()
+	home := newHome(t)
+	dir := storeEnv(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	port := freePort(t)
+	t.Setenv("MEMCORE_PORT", strconv.Itoa(port))
+	t.Setenv("CLAUDECODE", "")
+	return home, dir, port
+}
+
+func TestUIOpensRoot(t *testing.T) {
+	home, dir, port := uiStore(t)
+	starts := residentInProcess(t)
+	opened := browserOpens(t)
+	if err := os.WriteFile(filepath.Join(dir, serveStopped), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("http://localhost:%d/", port)
+	for i := range 2 {
+		out, err := run(t, home, "", "ui")
+		if err != nil {
+			t.Fatalf("ui %d: %v\n%s", i+1, err, out)
+		}
+		if out != "Opened "+want+"\n" {
+			t.Errorf("ui %d printed %q, want Opened %s", i+1, out, want)
+		}
+	}
+	if len(*opened) != 2 || (*opened)[0] != want || (*opened)[1] != want {
+		t.Errorf("ui opened %q, want %s twice", *opened, want)
+	}
+	if n := starts(); n != 1 {
+		t.Errorf("two runs of ui started the resident memcore %d times, want 1", n)
+	}
+	if _, err := os.Stat(filepath.Join(dir, serveStopped)); !os.IsNotExist(err) {
+		t.Errorf("ui left the mark serve.stopped: %v", err)
+	}
+	if code, _ := getWiki(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), port, "/memory/memories/fact.md"); code != 200 {
+		t.Errorf("the page of the document answered %d, want 200", code)
+	}
+	t.Setenv("CLAUDECODE", "1")
+	if _, err := run(t, home, "", "ui"); err == nil || !strings.Contains(err.Error(), "CLAUDECODE") {
+		t.Errorf("ui by an agent: error = %v, want a refusal that names CLAUDECODE", err)
+	}
+}
+
+func TestUIPortHeld(t *testing.T) {
+	home, dir, port := uiStore(t)
+	residentInProcess(t)
+	opened := browserOpens(t)
+	ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	docs := map[string]ui.TreeDoc{}
-	for _, d := range tree.Docs {
-		docs[d.Path] = d
+	defer ln.Close()
+	_, err = run(t, home, "", "ui")
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("another program holds the port %d", port)) || !strings.Contains(err.Error(), "MEMCORE_PORT") {
+		t.Errorf("ui on a held port: error = %v, want the cause and the setting", err)
 	}
-	for _, p := range oddPaths {
-		if d, ok := docs[p]; !ok || !d.Unreviewed || d.Kind != "notes" {
-			t.Errorf("tree entry of %s = %+v, %v, want an unreviewed note", p, d, ok)
-		}
+	if len(*opened) != 0 {
+		t.Errorf("ui on a held port opened %q", *opened)
 	}
-	if d := docs["dev/memories/deploy-fact.md"]; d.Kind != "memories" || d.Unreviewed {
-		t.Errorf("tree entry of the accepted memory = %+v", d)
-	}
-	if tree.Main != headCommit(repo) || tree.Accepted == "" {
-		t.Errorf("tree = %s %s", tree.Main, tree.Accepted)
+	if residentRuns(dir) {
+		t.Error("a resident memcore runs after it failed to listen")
 	}
 }
 
-func TestUITreePinned(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	pushYes(t, home)
-	commitOddPaths(t, repo)
-	main := headCommit(repo)
-	defer func(f func()) { uiResolved = f }(uiResolved)
-	uiResolved = func() { gitT(t, repo, "update-ref", acceptedRef, main) } // a push lands in the middle of the read
-	tree, err := uiBackend{repo: repo, dir: home}.Tree(context.Background())
+func TestUIStop(t *testing.T) {
+	home, dir, _ := uiStore(t)
+	starts := residentInProcess(t)
+	browserOpens(t)
+	if out, err := run(t, home, "", "ui"); err != nil {
+		t.Fatalf("ui: %v\n%s", err, out)
+	}
+	out, err := run(t, home, "", "ui", "--stop")
+	if err != nil || out != "Stopped the wiki. No command starts it again until memcore ui.\n" {
+		t.Errorf("ui --stop = %q, %v", out, err)
+	}
+	if residentRuns(dir) {
+		t.Error("the resident memcore runs after ui --stop")
+	}
+	if _, err := os.Stat(filepath.Join(dir, serveStopped)); err != nil {
+		t.Errorf("ui --stop wrote no mark serve.stopped: %v", err)
+	}
+	os.Remove(filepath.Join(dir, serveStarted)) // outside the wait of 30 seconds
+	if out, err := run(t, home, "", "orient"); err != nil {
+		t.Fatalf("orient: %v\n%s", err, out)
+	}
+	if n := starts(); n != 1 {
+		t.Errorf("a command after ui --stop started the resident memcore: %d starts, want 1", n)
+	}
+	out, err = run(t, home, "", "ui", "--stop")
+	if err != nil || out != "The wiki does not run. No command starts it until memcore ui.\n" {
+		t.Errorf("a second ui --stop = %q, %v", out, err)
+	}
+	for _, args := range [][]string{{"ui", "--stop", "--stop"}, {"ui", "--stop", "dev"}, {"ui", "dev", "notes"}} {
+		if _, err := run(t, home, "", args...); err == nil || !strings.Contains(err.Error(), "usage") {
+			t.Errorf("%v: error = %v, want the usage", args, err)
+		}
+	}
+}
+
+func TestUIOtherStore(t *testing.T) {
+	home, _, port := uiStore(t)
+	residentInProcess(t)
+	opened := browserOpens(t)
+	// The wiki of another store, of this version, holds the port.
+	ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tree.Accepted == main {
-		t.Fatal("the read saw the accepted commit after the move")
+	other := &wiki.Server{Backend: WikiBackend(), Port: port, Version: residentVersion(), Store: storeID(t.TempDir())}
+	go other.Serve(ln)
+	defer ln.Close()
+	_, err = run(t, home, "", "ui")
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("another program holds the port %d", port)) {
+		t.Errorf("ui with the wiki of another store on the port: error = %v, want the held port", err)
 	}
-	for _, d := range tree.Docs {
-		if strings.HasPrefix(d.Path, "lab/notes/") && !d.Unreviewed {
-			t.Errorf("%s is reviewed, but the accepted commit of the read lacks it", d.Path)
-		}
+	if len(*opened) != 0 {
+		t.Errorf("ui opened %q, the wiki of another store", *opened)
 	}
 }
 
-func TestUIDoc(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	pushYes(t, home)
-	commitOddPaths(t, repo)
-	b := uiBackend{repo: repo, dir: home}
-	for _, tt := range []struct {
-		path string
-		want error
-		text string
-	}{
-		{"lab/notes/café.md", nil, "A needle in café.md.\n"},
-		{"skills/voice/SKILL.md", nil, ""},
-		{"/etc/passwd", ui.ErrBadInput, ""},
-		{"../outside.md", ui.ErrBadInput, ""},
-		{"lab/../skills/voice/SKILL.md", ui.ErrBadInput, ""},
-		{"", ui.ErrBadInput, ""},
-		{"lab/notes/absent.md", ui.ErrNotFound, ""},
-		{"lab/notes", ui.ErrNotFound, ""},
+func TestUIOpensAddress(t *testing.T) {
+	home, dir, port := uiStore(t)
+	starts := residentInProcess(t)
+	opened := browserOpens(t)
+	base := fmt.Sprintf("http://localhost:%d", port)
+	for _, tt := range []struct{ addr, want string }{
+		{"memory/memories/fact.md", "/memory/memories/fact.md"},
+		{"/memory/memories/fact.md", "/memory/memories/fact.md"},
+		{"memcore:///memory/memories/fact.md", "/memory/memories/fact.md"},
+		{"memcore://app", "/"},
+		{"memcore://app/search", "/-/search"},
+		{"app", "/app"},
 	} {
-		d, err := b.Doc(context.Background(), tt.path)
-		if !errors.Is(err, tt.want) || (tt.want == nil && err != nil) {
-			t.Errorf("Doc(%q) error = %v, want %v", tt.path, err, tt.want)
-			continue
-		}
-		if tt.text != "" && d.Text != tt.text {
-			t.Errorf("Doc(%q) = %q, want %q", tt.path, d.Text, tt.text)
-		}
-		if tt.path == "lab/notes/café.md" && !d.Unreviewed {
-			t.Errorf("Doc(%q) is reviewed, want unreviewed", tt.path)
-		}
-		if tt.path == "skills/voice/SKILL.md" && (d.Unreviewed || d.Text == "") {
-			t.Errorf("Doc(%q) = %+v, want the accepted skill", tt.path, d)
+		*opened = nil
+		out, err := run(t, home, "", "ui", tt.addr)
+		if err != nil || len(*opened) != 1 || (*opened)[0] != base+tt.want || out != "Opened "+base+tt.want+"\n" {
+			t.Errorf("ui %s opened %q and printed %q, %v, want %s", tt.addr, *opened, out, err, base+tt.want)
 		}
 	}
-}
-
-func TestUISearch(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	commitOddPaths(t, repo)
-	b := uiBackend{repo: repo, dir: home}
-	ctx := context.Background()
-
-	h, err := b.Search(ctx, "NEEDLE")
-	if err != nil {
+	if code, _ := getWiki(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), port, "/memory/memories/fact.md"); code != 200 {
+		t.Errorf("the page of the document answered %d, want 200", code)
+	}
+	// An address with another host opens nothing, and removes no mark.
+	if _, err := run(t, home, "", "ui", "--stop"); err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]int{}
-	for _, hit := range h.Hits {
-		got[hit.Path] = hit.Line
+	*opened = nil
+	before := starts()
+	_, err := run(t, home, "", "ui", "memcore://memory/memories/fact.md")
+	if err == nil || !strings.Contains(err.Error(), "memcore:///memory/memories/fact.md") {
+		t.Errorf("ui with another host: error = %v, want one that names memcore:///memory/memories/fact.md", err)
 	}
-	for _, p := range oddPaths {
-		if got[p] != 1 {
-			t.Errorf("hits = %+v, want %s at line 1", h.Hits, p)
-		}
+	if len(*opened) != 0 || starts() != before {
+		t.Errorf("ui with another host opened %q and started %d times", *opened, starts()-before)
 	}
-	if h.More || h.Main != headCommit(repo) {
-		t.Errorf("hits = %+v", h)
-	}
-
-	if h, err := b.Search(ctx, "no such words anywhere"); err != nil || len(h.Hits) != 0 || h.Hits == nil {
-		t.Errorf("search without a hit = %+v, %v", h, err)
-	}
-	if _, err := b.Search(ctx, " "); !errors.Is(err, ui.ErrBadInput) {
-		t.Errorf("an empty search: %v, want ErrBadInput", err)
-	}
-	if h, err := b.Search(ctx, "-e"); err != nil || len(h.Hits) != 0 {
-		t.Errorf("a search for -e = %+v, %v", h, err)
-	}
-
-	writeT(t, repo, "lab/notes/haystack.md", strings.Repeat("needle\n", searchLimit+50))
-	gitT(t, repo, "add", "-A")
-	gitT(t, repo, "commit", "-q", "-m", "test: a haystack")
-	if h, err := b.Search(ctx, "needle"); err != nil || len(h.Hits) != searchLimit || !h.More {
-		t.Errorf("a search past the limit = %d hits, more %v, %v", len(h.Hits), h.More, err)
-	}
-}
-
-func TestUINoHelpers(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	pushYes(t, home)
-	remember(t, dev, "deploy-fact", "Read when you deploy the shop.")
-	marker := filepath.Join(t.TempDir(), "ran")
-	helper := filepath.Join(t.TempDir(), "helper")
-	if err := os.WriteFile(helper, []byte("#!/bin/sh\ntouch '"+marker+"'\ncat \"$1\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	gitT(t, repo, "config", "diff.external", helper)
-	gitT(t, repo, "config", "diff.mark.textconv", helper)
-	writeT(t, repo, ".git/info/attributes", "* diff=mark\n")
-	b := uiBackend{repo: repo, dir: home}
-	ctx := context.Background()
-	if _, err := b.Queue(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.Doc(ctx, "dev/memories/deploy-fact.md"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.Search(ctx, "deploy"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.Tree(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(marker); err == nil {
-		t.Error("a read of the window ran a diff helper of the git configuration")
-	}
-	// The check above means something only if git runs the helper without the flags.
-	gitT(t, repo, "diff", "HEAD~1", "HEAD")
-	if _, err := os.Stat(marker); err != nil {
-		t.Errorf("git diff did not run the helper, so the test proves nothing: %v", err)
-	}
-}
-
-func TestUIPush(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	ctx := context.Background()
-
-	t.Run("the head pushes, and a queue with a skill pushes", func(t *testing.T) {
-		home, repo, remote := newMemory(t) // the first commit holds the voice skill
-		b := uiBackend{repo: repo, dir: home}
-		r, err := b.Push(ctx, headCommit(repo))
-		if err != nil || r.Error != "" || !strings.Contains(r.Output, "Pushed") {
-			t.Fatalf("push = %+v, %v", r, err)
-		}
-		if got := gitT(t, remote, "rev-parse", "main"); got != gitT(t, repo, "rev-parse", "HEAD") {
-			t.Errorf("remote main = %s, want the tip of the queue", got)
-		}
-		e := last(t, repo)
-		if e.Command != "push" || e.By == "agent" || len(e.Pushed) == 0 {
-			t.Errorf("event = %+v, want a push of the person", e)
-		}
-	})
-
-	t.Run("a stale head pushes nothing", func(t *testing.T) {
-		home, repo, remote := newMemory(t)
-		seen := headCommit(repo)
-		remember(t, mkdirT(t, filepath.Join(home, "dev")), "deploy-fact", "Read when you deploy the shop.")
-		r, err := uiBackend{repo: repo, dir: home}.Push(ctx, seen)
-		if err != nil || !strings.Contains(r.Error, "the queue changed since the review") {
-			t.Fatalf("push = %+v, %v, want the refusal in the result", r, err)
-		}
-		if _, err := store.Git(remote, "rev-parse", "--verify", "-q", "main"); err == nil {
-			t.Error("the remote has main after the refusal")
-		}
-	})
-
-	t.Run("no head", func(t *testing.T) {
-		home, repo, _ := newMemory(t)
-		for _, head := range []string{"", "--help", "main"} {
-			if _, err := (uiBackend{repo: repo, dir: home}).Push(ctx, head); !errors.Is(err, ui.ErrBadInput) {
-				t.Errorf("push with the head %q: %v, want ErrBadInput", head, err)
-			}
-		}
-	})
-}
-
-func TestUIDrop(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	ctx := context.Background()
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	remember(t, dev, "unwanted", "Read when you test an unwanted fact.")
-	reviseT(t, dev, memoryText("unwanted", "Read when you test an unwanted fact.", "Still unwanted."), "unwanted", "A test.")
-	remember(t, dev, "wanted", "Read before you deploy on Fridays.")
-	b := uiBackend{repo: repo, dir: home}
-	r, err := b.Drop(ctx, sha(t, repo, "remember: dev/memories/unwanted.md"), "Not a fact.")
-	if err != nil || r.Error != "" {
-		t.Fatalf("drop = %+v, %v", r, err)
-	}
-	if got := strings.TrimSpace(gitT(t, repo, "log", "--format=%s")); got != "remember: dev/memories/wanted.md\ninit: create the memory repo" {
-		t.Errorf("history = %q", got)
-	}
-	e := last(t, repo)
-	if e.Command != "drop" || len(e.Dropped) != 2 || e.Reason != "Not a fact." {
-		t.Errorf("event = %+v, want the drop of two commits with the reason", e)
-	}
-	if r, err := b.Drop(ctx, strings.Repeat("0", 40), ""); err != nil || r.Error == "" {
-		t.Errorf("a drop of no commit = %+v, %v, want the refusal in the result", r, err)
-	}
-	for _, commit := range []string{"", "--help", "-h", "HEAD"} {
-		if _, err := b.Drop(ctx, commit, "A reason."); !errors.Is(err, ui.ErrBadInput) {
-			t.Errorf("a drop of %q: %v, want ErrBadInput", commit, err)
-		}
-	}
-}
-
-func TestUIDropReasonLikeAFlag(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	for _, reason := range []string{"--help", "-h"} {
-		t.Run(reason, func(t *testing.T) {
-			home, repo, _ := newMemory(t)
-			dev := mkdirT(t, filepath.Join(home, "dev"))
-			remember(t, dev, "unwanted", "Read when you test an unwanted fact.")
-			r, err := uiBackend{repo: repo, dir: home}.Drop(context.Background(), sha(t, repo, "remember: dev/memories/unwanted.md"), reason)
-			if err != nil || r.Error != "" {
-				t.Fatalf("drop = %+v, %v", r, err)
-			}
-			if got := strings.TrimSpace(gitT(t, repo, "log", "--format=%s")); got != "init: create the memory repo" {
-				t.Errorf("history = %q, want the memory dropped", got)
-			}
-			if e := last(t, repo); e.Command != "drop" || e.Reason != reason {
-				t.Errorf("event = %+v, want the drop with the reason %q", e, reason)
-			}
-		})
+	if _, err := os.Stat(filepath.Join(dir, serveStopped)); err != nil {
+		t.Errorf("ui with another host removed the mark serve.stopped: %v", err)
 	}
 }

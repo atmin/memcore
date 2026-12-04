@@ -1,6 +1,6 @@
 # Vendored files of the wiki
 
-`vendor/` holds two files of other projects for the page of the wiki. They are copies of the files of the same name in `internal/ui/static/vendor`, which the window of the git store uses until the cutover. `//go:embed` puts them into the executable, and the server serves them from its own origin, under `/-/static/vendor/`. memcore never fetches them at run time. So the page:
+`vendor/` holds two files of other projects for the page of the wiki. `//go:embed` puts them into the executable, and the server serves them from its own origin, under `/-/static/vendor/`. memcore never fetches them at run time. So the page:
 - needs no CDN;
 - works offline;
 - loads only scripts that its Content Security Policy allows, `script-src 'self'`.

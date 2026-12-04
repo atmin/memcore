@@ -1,7 +1,9 @@
+// Package ui holds the icon of memcore, and opens a link in the default browser.
 package ui
 
 import (
 	"bytes"
+	"embed"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -10,6 +12,11 @@ import (
 	"regexp"
 	"strconv"
 )
+
+// static holds icon.svg, the icon of memcore, which the site copies too.
+//
+//go:embed static/icon.svg
+var static embed.FS
 
 // gridSize is the side of the pixel grid of the icon, in pixels.
 const gridSize = 16

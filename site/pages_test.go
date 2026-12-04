@@ -3,6 +3,7 @@ package site
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -39,5 +40,28 @@ func TestPagesStagesScripts(t *testing.T) {
 	}
 	if n < 2 {
 		t.Errorf("site/ holds %d scripts, want install and uninstall", n)
+	}
+}
+
+// TestIndexPage checks that the page describes the store and its commands: memory in a local SQLite store,
+// synced through a bucket, set up with memcore init, and an uninstall that stops the resident memcore.
+func TestIndexPage(t *testing.T) {
+	b, err := os.ReadFile("index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(b)
+	for _, want := range []string{
+		"SQLite",
+		"bucket",
+		"<pre>memcore init</pre>",
+		"<pre>memcore init --undo &amp;&amp; memcore ui --stop &amp;&amp; memcore ui --uninstall &amp;&amp; brew uninstall atmin/tap/memcore</pre>",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("index.html holds no %q", want)
+		}
+	}
+	if w := regexp.MustCompile(`(?i)\bgit\b|memory repo|remote|window`).FindString(page); w != "" {
+		t.Errorf("index.html names %q", w)
 	}
 }

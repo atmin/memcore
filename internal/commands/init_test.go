@@ -1,631 +1,456 @@
 package commands
 
 import (
-	"encoding/json"
+	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/atmin/memcore/internal/store"
+	"github.com/atmin/memcore/internal/bucket"
+	"github.com/atmin/memcore/internal/sealed"
 )
 
-func TestInit(t *testing.T) {
-	t.Run("MEMCORE_REPO", func(t *testing.T) {
-		t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-		home := newHome(t)
-		remote := bareRemote(t)
-		repo := filepath.Join(t.TempDir(), "scratch", "memory")
-		t.Setenv("MEMCORE_REPO", repo)
-		if out, err := run(t, home, "", "init", remote); err != nil {
-			t.Fatalf("init: %v\n%s", err, out)
-		}
-		remember(t, mkdirT(t, filepath.Join(home, "dev")), "small-commits", "Read before you commit: one change per commit.")
-		if _, err := os.Stat(filepath.Join(repo, "dev", "memories", "small-commits.md")); err != nil {
-			t.Errorf("the memory is not in MEMCORE_REPO: %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(home, "memory")); err == nil {
-			t.Error("~/memory exists, want it absent")
-		}
-		out, err := run(t, home, "", "orient")
-		if err != nil || !strings.Contains(out, "in "+repo+".") {
-			t.Errorf("orient: %v, output %q, want it to name %s", err, out, repo)
-		}
-	})
-
-	t.Run("relative MEMCORE_REPO", func(t *testing.T) {
-		home := newHome(t)
-		t.Setenv("MEMCORE_REPO", "memory")
-		if _, err := run(t, home, "", "init", bareRemote(t)); err == nil || !strings.Contains(err.Error(), "absolute") {
-			t.Errorf("error = %v, want a refusal of a relative path", err)
-		}
-	})
-
-	t.Run("empty remote", func(t *testing.T) {
-		_, repo, remote := newMemory(t)
-		if got := strings.TrimSpace(gitT(t, repo, "log", "--format=%s")); got != "init: create the memory repo" {
-			t.Errorf("history = %q", got)
-		}
-		if got := strings.TrimSpace(gitT(t, repo, "remote", "get-url", "origin")); got != remote {
-			t.Errorf("origin = %q, want %q", got, remote)
-		}
-		if got := strings.TrimSpace(gitT(t, repo, "branch", "--show-current")); got != "main" {
-			t.Errorf("branch = %q, want main", got)
-		}
-		voice := readT(t, filepath.Join(repo, "skills", "voice", "SKILL.md"))
-		if !strings.Contains(voice, "name: voice") {
-			t.Errorf("voice skill = %q", voice)
-		}
-		index := readT(t, filepath.Join(repo, "README.md"))
-		if !strings.HasPrefix(index, "# ~\n\n## Skills\n\n- [voice](skills/voice/SKILL.md): ") {
-			t.Errorf("root index = %q", index)
-		}
-		if got := strings.TrimSpace(gitT(t, repo, "status", "--porcelain")); got != "" {
-			t.Errorf("status = %q, want clean", got)
-		}
-		if _, err := os.Stat(filepath.Join(repo, ".git", "memcore")); err != nil {
-			t.Errorf("local state: %v", err)
-		}
-	})
-
-	t.Run("second run", func(t *testing.T) {
-		home, repo, remote := newMemory(t)
-		head := gitT(t, repo, "rev-parse", "HEAD")
-		out, err := run(t, home, "", "init", remote)
-		if err != nil {
-			t.Fatalf("second init: %v\n%s", err, out)
-		}
-		if got := gitT(t, repo, "rev-parse", "HEAD"); got != head {
-			t.Errorf("HEAD moved from %s to %s", head, got)
-		}
-		if got := strings.TrimSpace(gitT(t, repo, "status", "--porcelain")); got != "" {
-			t.Errorf("status = %q, want clean", got)
-		}
-		if !strings.Contains(out, "already") {
-			t.Errorf("output = %q, want one that says the repo is already set up", out)
-		}
-	})
-
-	t.Run("remote that holds a memory repo", func(t *testing.T) {
-		_, first, remote := newMemory(t)
-		gitT(t, first, "push", "-q", "origin", "main")
-
-		home := newHome(t)
-		out, err := run(t, home, "", "init", remote)
-		if err != nil {
-			t.Fatalf("init: %v\n%s", err, out)
-		}
-		repo := filepath.Join(home, "memory")
-		if got, want := gitT(t, repo, "rev-parse", "HEAD"), gitT(t, first, "rev-parse", "HEAD"); got != want {
-			t.Errorf("HEAD = %s, want the pushed %s", got, want)
-		}
-		if _, err := os.Stat(filepath.Join(repo, ".git", "memcore")); err != nil {
-			t.Errorf("local state: %v", err)
-		}
-		if out, err := run(t, home, "", "init", remote); err != nil || !strings.Contains(out, "already") {
-			t.Errorf("init after the clone: %v\n%s", err, out)
-		}
-	})
-
-	t.Run("remote whose HEAD names master", func(t *testing.T) {
-		_, first, remote := newMemory(t)
-		gitT(t, first, "push", "-q", "origin", "main")
-		gitT(t, remote, "symbolic-ref", "HEAD", "refs/heads/master")
-
-		home := newHome(t)
-		if out, err := run(t, home, "", "init", remote); err != nil {
-			t.Fatalf("init: %v\n%s", err, out)
-		}
-		repo := filepath.Join(home, "memory")
-		if got := strings.TrimSpace(gitT(t, repo, "branch", "--show-current")); got != "main" {
-			t.Errorf("branch = %q, want main", got)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "README.md")); err != nil {
-			t.Errorf("root index: %v", err)
-		}
-	})
-
-	t.Run("failed clone", func(t *testing.T) {
-		remote := bareRemote(t)
-		other := t.TempDir()
-		gitT(t, other, "init", "-q", "-b", "master")
-		gitT(t, other, "commit", "-q", "--allow-empty", "-m", "first")
-		gitT(t, other, "push", "-q", remote, "master")
-
-		home := newHome(t)
-		if out, err := run(t, home, "", "init", remote); err == nil {
-			t.Fatalf("init of a remote without main: no error\n%s", out)
-		}
-		entries, err := os.ReadDir(home)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(entries) != 0 {
-			t.Errorf("home holds %v after a failed init, want nothing", entries)
-		}
-	})
-
-	t.Run("concurrent runs", func(t *testing.T) {
-		home := newHome(t)
-		remote := bareRemote(t)
-		errs := make(chan error, 2)
-		for range 2 {
-			go func() {
-				var out strings.Builder
-				errs <- runInit(Env{Dir: home, Out: &out, Err: &out}, []string{remote})
-			}()
-		}
-		for range 2 {
-			if err := <-errs; err != nil {
-				t.Errorf("init: %v", err)
-			}
-		}
-		repo := filepath.Join(home, "memory")
-		if got := strings.TrimSpace(gitT(t, repo, "log", "--format=%s")); got != "init: create the memory repo" {
-			t.Errorf("history = %q, want one commit", got)
-		}
-	})
-
-	t.Run("a commit by hand after init", func(t *testing.T) {
-		home, repo, remote := newMemory(t)
-		writeT(t, repo, "plans/first.md", "---\nname: first\ndescription: \"Read when you plan.\"\n---\n")
-		gitT(t, repo, "add", "-A")
-		gitT(t, repo, "commit", "-q", "-m", "test: a plan by hand, so the root index is behind")
-		head := gitT(t, repo, "rev-parse", "HEAD")
-		out, err := run(t, home, "", "init", remote)
-		if err != nil || !strings.Contains(out, "already") {
-			t.Fatalf("init after a commit by hand: %v, output %q, want one that says the repo is already set up", err, out)
-		}
-		if got := gitT(t, repo, "rev-parse", "HEAD"); got != head {
-			t.Errorf("HEAD moved from %s to %s", head, got)
-		}
-	})
-
-	t.Run("foreign git repo", func(t *testing.T) {
-		home := newHome(t)
-		repo := mkdirT(t, filepath.Join(home, "memory"))
-		gitT(t, repo, "init", "-q", "-b", "main")
-		writeT(t, repo, "README.md", "# ~\n")
-		gitT(t, repo, "add", "-A")
-		gitT(t, repo, "commit", "-q", "-m", "Describe my notes")
-		out, err := run(t, home, "", "init", bareRemote(t))
-		if err == nil || !strings.Contains(err.Error(), "not a memory repo") {
-			t.Fatalf("error = %v, want a refusal\n%s", err, out)
-		}
-		if got := strings.TrimSpace(gitT(t, repo, "log", "--format=%s")); got != "Describe my notes" {
-			t.Errorf("history = %q, want it untouched", got)
-		}
-	})
-
-	t.Run("foreign directory", func(t *testing.T) {
-		home := newHome(t)
-		writeT(t, home, "memory/README.md", "# My notes\n")
-		out, err := run(t, home, "", "init", bareRemote(t))
-		if err == nil || !strings.Contains(err.Error(), "not a memory repo") {
-			t.Fatalf("error = %v, want a refusal\n%s", err, out)
-		}
-		if got := readT(t, filepath.Join(home, "memory", "README.md")); got != "# My notes\n" {
-			t.Errorf("README.md = %q, want it untouched", got)
-		}
-		if _, err := os.Stat(filepath.Join(home, "memory", ".git")); err == nil {
-			t.Error("init created .git in a foreign directory")
-		}
-	})
+// newFolderPath returns the path of a folder that does not exist yet, for a bucket.
+func newFolderPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "bucket")
 }
 
-// fakeMemcore puts an executable named memcore first on PATH, and returns its path.
-func fakeMemcore(t *testing.T) string {
+// runStoreInit runs init with args on the store in dir, and returns what it printed and its error. A memcore is on
+// PATH, and the person answers yes, for a home with a folder of Claude Code.
+func runStoreInit(t *testing.T, dir string, args ...string) (string, error) {
 	t.Helper()
-	bin := t.TempDir()
-	writeT(t, bin, "memcore", "#!/bin/sh\n")
-	if err := os.Chmod(filepath.Join(bin, "memcore"), 0o755); err != nil {
+	t.Setenv("MEMCORE_HOME", dir)
+	fakeMemcore(t)
+	return runWith(t, yes(t.TempDir()), append([]string{"init"}, args...)...)
+}
+
+// initT runs init with args on the store in dir, fails the test on an error, and returns what it printed.
+func initT(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := runStoreInit(t, dir, args...)
+	if err != nil {
+		t.Fatalf("init %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+// storeEntries returns the names in the folder of the store dir, sorted, or none when the folder is missing. It
+// leaves out the use log of the store, which each command appends to.
+func storeEntries(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return filepath.Join(bin, "memcore")
+	var out []string
+	for _, e := range entries {
+		if e.Name() != storeLogFile {
+			out = append(out, e.Name())
+		}
+	}
+	return out
 }
 
-// claudeHome makes a home with a Claude Code folder: settings, and one project with one memory.
-func claudeHome(t *testing.T) (home, settings string) {
+// bucketKeys returns every key of the bucket folder dir.
+func bucketKeys(t *testing.T, dir string) []string {
 	t.Helper()
-	home = newHome(t)
-	settings = filepath.Join(home, ".claude", "settings.json")
-	writeT(t, filepath.Dir(settings), "settings.json", "{\n  \"theme\": \"dark\"\n}\n")
-	shop := mkdirT(t, filepath.Join(home, "dev", "shop"))
-	autoMemory(t, filepath.Join(home, ".claude"), shop, "fact.md", flat("shop-fact", "Read when you test the shop.", "user", "A fact."))
-	return home, settings
+	b, err := bucket.NewFolder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return listKeys(t, b, "")
 }
 
-func TestInitClaude(t *testing.T) {
-	t.Run("a home without Claude Code", func(t *testing.T) {
-		home := newHome(t)
-		out, err := run(t, home, "", "init", bareRemote(t))
-		if err != nil || !strings.Contains(out, "No Claude Code folder") {
-			t.Errorf("init: %v\n%s", err, out)
-		}
-	})
+// wantNothingWritten checks that the store dir holds at most sync.lock, besides the names of before, and that
+// the bucket folder holds the keys of keys.
+func wantNothingWritten(t *testing.T, dir string, before []string, folder string, keys []string) {
+	t.Helper()
+	got := slices.DeleteFunc(storeEntries(t, dir), func(name string) bool { return name == "sync.lock" || slices.Contains(before, name) })
+	if len(got) != 0 {
+		t.Errorf("the refusal wrote %v into the store", got)
+	}
+	if folder == "" {
+		return
+	}
+	if got := bucketKeys(t, folder); !reflect.DeepEqual(got, keys) {
+		t.Errorf("the bucket holds %v after the refusal, want %v", got, keys)
+	}
+}
 
-	t.Run("--dry-run without MEMCORE_REPO", func(t *testing.T) {
-		home, _ := claudeHome(t)
-		if _, err := run(t, home, "", "init", "--dry-run", bareRemote(t)); err == nil || !strings.Contains(err.Error(), "MEMCORE_REPO") {
-			t.Errorf("error = %v, want a refusal that names MEMCORE_REPO", err)
-		}
-	})
+// rootKeyOf reads the root key of the store dir.
+func rootKeyOf(t *testing.T, dir string) sealed.RootKey {
+	t.Helper()
+	k, err := sealed.ReadRootKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
 
-	t.Run("--dry-run changes no setting and prints the diff", func(t *testing.T) {
-		home, settings := claudeHome(t)
-		exe := fakeMemcore(t)
-		repo := filepath.Join(t.TempDir(), "memory")
-		t.Setenv("MEMCORE_REPO", repo)
-		before := readT(t, settings)
-		out, err := runWith(t, Env{Dir: home, Confirm: func(string) (bool, error) { t.Error("--dry-run asked"); return false, nil }}, "init", "--dry-run", bareRemote(t))
-		if err != nil {
-			t.Fatalf("init --dry-run: %v\n%s", err, out)
-		}
-		if got := readT(t, settings); got != before {
-			t.Errorf("settings =\n%s\nwant them byte for byte", got)
-		}
-		if !strings.Contains(out, "+") || !strings.Contains(out, "'"+exe+"' hook session-start") {
-			t.Errorf("output =\n%s\nwant the diff of the settings", out)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "shop", "memories", "shop-fact.md")); err != nil {
-			t.Errorf("the dry run did not import into MEMCORE_REPO: %v", err)
-		}
-	})
-
-	t.Run("memcore missing from PATH stops before the settings", func(t *testing.T) {
-		home, settings := claudeHome(t)
-		git, err := exec.LookPath("git")
+// dataKeysOf opens each key object of the bucket folder with root, and fails the test when one does not open.
+func dataKeysOf(t *testing.T, folder string, root sealed.RootKey) []sealed.DataKey {
+	t.Helper()
+	b, err := bucket.NewFolder(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []sealed.DataKey
+	for _, key := range listKeys(t, b, "keys/") {
+		data, err := b.Get(context.Background(), key)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("PATH", filepath.Dir(git))
-		before := readT(t, settings)
-		if _, err := runWith(t, Env{Dir: home, Confirm: answer(true, new(string))}, "init", bareRemote(t)); err == nil || !strings.Contains(err.Error(), "memcore is not on PATH, so init adds no hook: put it on PATH, then run init again") {
-			t.Errorf("error = %v, want the one that says to put memcore on PATH", err)
-		}
-		if got := readT(t, settings); got != before {
-			t.Error("init changed the settings without memcore on PATH")
-		}
-	})
-
-	t.Run("an agent may only rehearse", func(t *testing.T) {
-		home, _ := claudeHome(t)
-		fakeMemcore(t)
-		t.Setenv("CLAUDECODE", "1")
-		if _, err := run(t, home, "", "init", bareRemote(t)); err == nil || !strings.Contains(err.Error(), "CLAUDECODE") {
-			t.Errorf("init by an agent: error = %v, want a refusal", err)
-		}
-		if _, err := os.Stat(filepath.Join(home, "memory")); err == nil {
-			t.Error("the refused init made the memory repo")
-		}
-		if _, err := run(t, home, "", "init", "--undo"); err == nil || !strings.Contains(err.Error(), "CLAUDECODE") {
-			t.Errorf("init --undo by an agent: error = %v, want a refusal", err)
-		}
-		t.Setenv("MEMCORE_REPO", filepath.Join(t.TempDir(), "memory"))
-		if out, err := run(t, home, "", "init", "--dry-run", bareRemote(t)); err != nil {
-			t.Errorf("init --dry-run by an agent: %v\n%s", err, out)
-		}
-	})
-
-	t.Run("--undo without a memory repo", func(t *testing.T) {
-		home, settings := claudeHome(t)
-		before := readT(t, settings)
-		out, err := run(t, home, "", "init", "--undo")
-		if err != nil || !strings.Contains(out, "~/memory does not exist, so init changed no settings to undo.") {
-			t.Errorf("init --undo: %v\n%s", err, out)
-		}
-		if readT(t, settings) != before {
-			t.Error("init --undo changed the settings")
-		}
-	})
-
-	t.Run("--undo without a memory repo, with a hook of memcore", func(t *testing.T) {
-		home, settings := claudeHome(t)
-		hooks := "{\n  \"hooks\": {\n    \"SessionStart\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"'/opt/memcore' hook session-start\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
-		writeT(t, filepath.Dir(settings), "settings.json", hooks)
-		_, err := run(t, home, "", "init", "--undo")
-		if err == nil || !strings.Contains(err.Error(), "~/.claude/settings.json still runs memcore in the hooks of SessionStart: remove them by hand") {
-			t.Errorf("init --undo: %v, want the hook named", err)
-		}
-		if readT(t, settings) != hooks {
-			t.Error("init --undo changed the settings")
-		}
-	})
-
-	t.Run("--undo answered no", func(t *testing.T) {
-		home, settings := claudeHome(t)
-		fakeMemcore(t)
-		if out, err := runWith(t, Env{Dir: home, Confirm: answer(true, new(string))}, "init", bareRemote(t)); err != nil {
-			t.Fatalf("init: %v\n%s", err, out)
-		}
-		before := readT(t, settings)
-		out, err := runWith(t, Env{Dir: home, Confirm: answer(false, new(string))}, "init", "--undo")
-		if err == nil || !strings.Contains(err.Error(), "you answered no, so ~/.claude/settings.json keeps what init added") {
-			t.Errorf("init --undo answered no: %v\n%s", err, out)
-		}
-		if !strings.Contains(out, "stays as it was") || readT(t, settings) != before {
-			t.Errorf("init --undo answered no changed the settings:\n%s", out)
-		}
-	})
-
-	t.Run("--undo leaves a changed hook", func(t *testing.T) {
-		home, settings := claudeHome(t)
-		exe := fakeMemcore(t)
-		if out, err := runWith(t, Env{Dir: home, Confirm: answer(true, new(string))}, "init", bareRemote(t)); err != nil {
-			t.Fatalf("init: %v\n%s", err, out)
-		}
-		replaceT(t, settings, "' hook session-start\"", "' hook session-start --changed\"")
-		out, err := runWith(t, Env{Dir: home, Confirm: answer(true, new(string))}, "init", "--undo")
-		if err == nil || !strings.Contains(err.Error(), "still runs memcore in the hooks of SessionStart") {
-			t.Errorf("init --undo: %v, want the changed hook named\n%s", err, out)
-		}
-		got := readT(t, settings)
-		if !strings.Contains(got, "'"+exe+"' hook session-start --changed") || strings.Contains(got, "hook session-end") {
-			t.Errorf("settings =\n%s\nwant only the changed hook of memcore", got)
-		}
-	})
-
-	t.Run("a fresh init denies drop and recover, and not push", func(t *testing.T) {
-		home, settings := claudeHome(t)
-		fakeMemcore(t)
-		if out, err := runWith(t, Env{Dir: home, Confirm: answer(true, new(string))}, "init", bareRemote(t)); err != nil {
-			t.Fatalf("init: %v\n%s", err, out)
-		}
-		got := readT(t, settings)
-		for _, want := range []string{"Bash(memcore drop *)", "Bash(memcore recover *)"} {
-			if !strings.Contains(got, want) {
-				t.Errorf("settings =\n%s\nwant %q", got, want)
-			}
-		}
-		if strings.Contains(got, "memcore push") {
-			t.Errorf("settings =\n%s\nwant no rule for push", got)
-		}
-	})
-
-	t.Run("init ends with the report of inbox", func(t *testing.T) {
-		home, settings := claudeHome(t)
-		fakeMemcore(t)
-		out, err := runWith(t, Env{Dir: home, Confirm: answer(true, new(string))}, "init", bareRemote(t))
+		k, err := sealed.OpenKey(root, data)
 		if err != nil {
-			t.Fatalf("init: %v\n%s", err, out)
+			t.Fatalf("the key object %s does not open with the root key: %v", key, err)
 		}
-		if !strings.Contains(out, "The review queue holds") || !strings.Contains(out, "init: import the auto-memory of ~/dev/shop") {
-			t.Errorf("output =\n%s\nwant the report of inbox", out)
-		}
-		if got := readT(t, settings); !strings.Contains(got, `"autoMemoryEnabled": false`) {
-			t.Errorf("settings =\n%s\nwant auto-memory off after a complete import", got)
-		}
-	})
-
-	t.Run("--dry-run links no script of the remote", func(t *testing.T) {
-		home, repo, remote := newMemory(t)
-		dev := mkdirT(t, filepath.Join(home, "dev"))
-		if out, err := run(t, dev, "", "draft", "script", "hello", "--description", "Run when you greet."); err != nil {
-			t.Fatalf("draft: %v\n%s", err, out)
-		}
-		gitT(t, repo, "push", "-q", "origin", "main")
-		writeT(t, filepath.Join(home, ".claude"), "settings.json", "{}\n")
-		fakeMemcore(t)
-		t.Setenv("MEMCORE_REPO", filepath.Join(t.TempDir(), "memory"))
-		if out, err := run(t, home, "", "init", "--dry-run", remote); err != nil {
-			t.Fatalf("init --dry-run: %v\n%s", err, out)
-		}
-		if _, err := os.Lstat(filepath.Join(home, ".local", "bin", "hello")); err == nil {
-			t.Error("the dry run linked a script")
-		}
-	})
-}
-
-func TestOnboard(t *testing.T) {
-	home := newHome(t)
-	remote := bareRemote(t)
-	repo := filepath.Join(home, "memory")
-	claude := filepath.Join(home, ".claude")
-	settings := filepath.Join(claude, "settings.json")
-	exe := fakeMemcore(t)
-	yours := `{
-  "theme": "dark",
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "echo hello"
-          }
-        ]
-      }
-    ]
-  }
-}
-`
-	writeT(t, claude, "settings.json", yours)
-	shop := mkdirT(t, filepath.Join(home, "dev", "shop"))
-	web := mkdirT(t, filepath.Join(home, "dev", "web"))
-	autoMemory(t, claude, shop, "deploy_day.md", nested("deploy_day", "Read before you deploy the shop.", "project", "s1", "Fridays. See [[ci_rules]]."))
-	shopCI := autoMemory(t, claude, shop, "ci_rules.md", flat("ci-rules", "Read before you change CI.", "feedback", "Keep CI green."))
-	autoMemory(t, claude, web, "deploy.md", flat("deploy-day", "Read before you deploy the web.", "project", "Mondays."))
-	autoMemory(t, claude, web, "leaky.md", flat("leaky", "Read when you test.", "user", "token ghp_"+strings.Repeat("a1B2", 9)))
-	autoMemory(t, claude, filepath.Join(home, "gone"), "a.md", flat("gone-fact", "Read when you test.", "user", "Gone."))
-	writeT(t, filepath.Join(claude, "projects", projectFolder(shop)), "s1.jsonl", said("s1", shop, "Use small commits."))
-	writeT(t, filepath.Join(claude, "projects", projectFolder(shop)), "s1/subagents/agent-a1.jsonl",
-		`{"type":"user","timestamp":"t","isSidechain":true,"sessionId":"s1","agentId":"a1","cwd":"`+shop+`","message":{"role":"user","content":"Find it."}}`+"\n")
-
-	// initRun runs init with an answer for each kind of question, and returns the output and the questions.
-	initRun := func(t *testing.T, exclusions, change bool) (string, []string) {
-		t.Helper()
-		var asked []string
-		confirm := func(q string) (bool, error) {
-			asked = append(asked, q)
-			if strings.Contains(q, "Leave them out") {
-				return exclusions, nil
-			}
-			return change, nil
-		}
-		out, err := runWith(t, Env{Dir: home, Confirm: confirm}, "init", remote)
-		if err != nil {
-			t.Fatalf("init: %v\n%s", err, out)
-		}
-		return out, asked
+		out = append(out, k)
 	}
-	settingsOf := func(t *testing.T) map[string]any {
-		t.Helper()
-		var v map[string]any
-		if err := json.Unmarshal([]byte(readT(t, settings)), &v); err != nil {
-			t.Fatal(err)
+	return out
+}
+
+func TestInitCreatesTheKeysAndTheFiles(t *testing.T) {
+	dir := storeEnv(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	folder := newFolderPath(t)
+	initT(t, dir, folder)
+	root := rootKeyOf(t, dir)
+	if root.Floor != 1 {
+		t.Errorf("the root key has the floor %d, want 1", root.Floor)
+	}
+	keys := dataKeysOf(t, folder, root)
+	if len(keys) != 1 || keys[0].Number != 1 {
+		t.Errorf("the bucket holds the data keys %v, want one of the number 1", keys)
+	}
+	for _, name := range []string{"root.key", "bucket.json"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Errorf("%s has the mode %v, %v; want 0600", name, info.Mode().Perm(), err)
 		}
-		return v
+	}
+	if c, err := readBucketFile(dir); err != nil || c != (bucketConfig{Folder: folder}) {
+		t.Errorf("the file of the bucket holds %+v, %v; want the folder %s", c, err, folder)
+	}
+	if got := bucketKeys(t, folder); len(got) != 2 || !strings.HasPrefix(got[1], "live/") {
+		t.Errorf("the bucket holds %v, want the key object and one row object", got)
+	}
+}
+
+func TestInitPrintsTheRootKeyOnce(t *testing.T) {
+	dir := storeEnv(t)
+	out := initT(t, dir, newFolderPath(t))
+	text := rootKeyOf(t, dir).Text()
+	if n := strings.Count(out, text); n != 1 {
+		t.Errorf("init printed the root key %d times, want once:\n%s", n, out)
+	}
+	if !strings.Contains(out, "memcore join") {
+		t.Errorf("init does not say that join takes the root key:\n%s", out)
+	}
+}
+
+func TestInitRefusesABucketWithAnObject(t *testing.T) {
+	dir := storeEnv(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	before := storeEntries(t, dir)
+	folder, b := syncFolder(t)
+	if err := b.Put(context.Background(), "live/other", []byte("other")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runStoreInit(t, dir, folder)
+	if err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Errorf("init of a bucket with an object returned %v, want a refusal that says to empty it\n%s", err, out)
+	}
+	wantNothingWritten(t, dir, before, folder, []string{"live/other"})
+}
+
+// keepingBucket is a bucket that keeps versions.
+type keepingBucket struct{ bucket.Bucket }
+
+func (keepingBucket) KeepsVersions(context.Context) (bool, error) { return true, nil }
+
+func TestInitRefusesABucketThatKeepsVersions(t *testing.T) {
+	dir := storeEnv(t)
+	folder, b := syncFolder(t)
+	withBucket(t, keepingBucket{b})
+	out, err := runStoreInit(t, dir, folder)
+	if err == nil || !strings.Contains(err.Error(), "versions") {
+		t.Errorf("init of a bucket that keeps versions returned %v, want a refusal\n%s", err, out)
+	}
+	wantNothingWritten(t, dir, nil, folder, nil)
+}
+
+func TestInitRefusesAFolderThatOverlapsTheStore(t *testing.T) {
+	dir := storeEnv(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	before := storeEntries(t, dir)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	for name, folder := range map[string]string{
+		"equal":           dir,
+		"inside":          filepath.Join(dir, "bucket"),
+		"around":          filepath.Dir(dir),
+		"through a link":  link,
+		"inside the link": filepath.Join(link, "bucket"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := runStoreInit(t, dir, folder)
+			if err == nil || !strings.Contains(err.Error(), "store") {
+				t.Errorf("init of the folder %s returned %v, want a refusal\n%s", folder, err, out)
+			}
+			wantNothingWritten(t, dir, before, "", nil)
+		})
+	}
+}
+
+func TestInitRefillsAnEmptyBucket(t *testing.T) {
+	storeEnv(t)
+	old, _ := syncFolder(t, syncKey(1, 0x21))
+	a, b := filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")
+	connectT(t, a, old)
+	connectT(t, b, old)
+	va := writeDoc(t, a, "from-a", "a\n")
+	syncT(t, a)
+	vb := writeDoc(t, b, "from-b", "b\n")
+	syncT(t, b)
+	syncT(t, a)
+
+	// The bucket is lost, and a fills a new one.
+	folder := newFolderPath(t)
+	initT(t, a, folder)
+	if got := rootKeyOf(t, a); got.Bytes() != syncRoot.Bytes() || got.Floor != syncRoot.Floor {
+		t.Errorf("the refill changed the root key")
+	}
+	keys := dataKeysOf(t, folder, syncRoot)
+	if len(keys) != 1 || keys[0].Number != 2 {
+		t.Errorf("the refill made the data keys %v, want one of the number 2", keys)
 	}
 
-	t.Run("1: a no to the exclusions keeps auto-memory on", func(t *testing.T) {
-		out, asked := initRun(t, false, true)
-		if len(asked) != 2 {
-			t.Errorf("asked %q, want the exclusions, then the settings", asked)
-		}
-		got := readT(t, settings)
-		for _, want := range []string{"echo hello", "'" + exe + "' hook session-start", "'" + exe + "' hook prompt", "'" + exe + "' hook session-end", "'" + exe + "' hook tool", "Edit(~/memory/**)", "Bash(memcore drop *)"} {
-			if !strings.Contains(got, want) {
-				t.Errorf("settings =\n%s\nwant %q", got, want)
-			}
-		}
-		if n := strings.Count(got, "'"+exe+"' hook "); n != 5 {
-			t.Errorf("settings =\n%s\nwant five hooks of memcore, not %d", got, n)
-		}
-		if _, ok := settingsOf(t)["autoMemoryEnabled"]; ok {
-			t.Error("autoMemoryEnabled is set while files stay out")
-		}
-		for _, want := range []string{"+++ ~/.claude/settings.json, after the change", `+            "command": "'` + exe + `' hook session-start"`, `+      "Bash(memcore drop *)"`, `+      "Edit(~/memory/**)"`} {
-			if !strings.Contains(out, want) {
-				t.Errorf("output =\n%s\nwant the diff line %q", out, want)
-			}
-		}
-		if !strings.Contains(out, "Auto-memory stays on") || !strings.Contains(out, "leaky.md") || !strings.Contains(out, "names no directory") {
-			t.Errorf("output =\n%s\nwant the report of the files left out", out)
-		}
-		for _, f := range []string{"dev/shop/memories/deploy-day.md", "dev/shop/memories/ci-rules.md", "dev/web/memories/deploy-day-web.md"} {
-			if _, err := os.Stat(filepath.Join(repo, f)); err != nil {
-				t.Errorf("%s: %v", f, err)
-			}
-		}
-		if got := readT(t, filepath.Join(repo, "dev/shop/memories/deploy-day.md")); !strings.Contains(got, "[[ci-rules]]") || !strings.Contains(got, "claude:s1") {
-			t.Errorf("deploy-day =\n%s", got)
-		}
-		log := gitT(t, repo, "log", "--format=%s")
-		if !strings.Contains(log, "init: import the auto-memory of ~/dev/shop\n") || !strings.Contains(log, "init: import the auto-memory of ~/dev/web\n") {
-			t.Errorf("log =\n%s\nwant one import per project", log)
-		}
-		files := gitT(t, repo, "ls-tree", "-r", "--name-only", "transcripts")
-		if !strings.Contains(files, "s1.jsonl") || !strings.Contains(files, "subagents/agent-a1.jsonl") {
-			t.Errorf("transcripts =\n%s", files)
-		}
-	})
-
-	t.Run("2: a changed source keeps auto-memory on", func(t *testing.T) {
-		writeT(t, filepath.Dir(shopCI), "ci_rules.md", flat("ci-rules", "Read before you change CI.", "feedback", "Keep CI fast and green."))
-		out, _ := initRun(t, false, true)
-		if _, ok := settingsOf(t)["autoMemoryEnabled"]; ok {
-			t.Error("autoMemoryEnabled is set while a source changed")
-		}
-		if !strings.Contains(out, "ci_rules.md: it changed since its import") {
-			t.Errorf("output =\n%s\nwant the changed file", out)
-		}
-	})
-
-	t.Run("3: a yes to both turns auto-memory off", func(t *testing.T) {
-		out, asked := initRun(t, true, true)
-		if len(asked) != 2 {
-			t.Errorf("asked %q, want two questions", asked)
-		}
-		if settingsOf(t)["autoMemoryEnabled"] != false {
-			t.Errorf("settings =\n%s\nwant auto-memory off", readT(t, settings))
-		}
-		if strings.Contains(out, "Auto-memory stays on") {
-			t.Errorf("output =\n%s\nwant no blocker", out)
-		}
-		if !strings.Contains(out, `+  "autoMemoryEnabled": false`) {
-			t.Errorf("output =\n%s\nwant the diff of the setting", out)
-		}
-	})
-
-	t.Run("4: a fourth run finds nothing new", func(t *testing.T) {
-		head := gitT(t, repo, "rev-parse", "HEAD")
-		transcripts := gitT(t, repo, "rev-parse", "transcripts")
-		before := readT(t, settings)
-		_, asked := initRun(t, true, true)
-		if len(asked) != 0 {
-			t.Errorf("asked %q, want nothing", asked)
-		}
-		if gitT(t, repo, "rev-parse", "HEAD") != head || gitT(t, repo, "rev-parse", "transcripts") != transcripts || readT(t, settings) != before {
-			t.Error("the fourth run changed something")
-		}
-	})
-
-	t.Run("5: --undo keeps your settings", func(t *testing.T) {
-		replaceT(t, settings, `"theme": "dark",`, `"theme": "dark",`+"\n  \"model\": \"opus\",")
-		out, err := runWith(t, Env{Dir: home, Confirm: answer(true, new(string))}, "init", "--undo")
-		if err != nil {
-			t.Fatalf("init --undo: %v\n%s", err, out)
-		}
-		got := readT(t, settings)
-		if !strings.Contains(got, `"model": "opus"`) || !strings.Contains(got, "echo hello") {
-			t.Errorf("settings =\n%s\nwant your setting and your hook", got)
-		}
-		for _, want := range []string{`-            "command": "'` + exe + `' hook session-end"`, `-            "command": "'` + exe + `' hook tool"`, `-        "matcher": "Bash|Read|Grep",`, `-      "Bash(memcore recover *)"`, `-  "autoMemoryEnabled": false`} {
-			if !strings.Contains(out, want) {
-				t.Errorf("output =\n%s\nwant the diff line %q", out, want)
-			}
-		}
-		if strings.Contains(got, "memcore") || strings.Contains(got, "autoMemoryEnabled") {
-			t.Errorf("settings =\n%s\nwant nothing of init", got)
-		}
-	})
+	// A store that holds the old root key fetches every row.
+	c := filepath.Join(t.TempDir(), "c")
+	connectT(t, c, folder)
+	syncT(t, c)
+	want := []string{va.ID, vb.ID}
+	slices.Sort(want)
+	if got := headIDs(t, c); !reflect.DeepEqual(got, want) {
+		t.Errorf("a store with the old root key holds %v after the refill, want %v", got, want)
+	}
 }
 
-func TestInitIgnores(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestInitRefillPrintsNoKey(t *testing.T) {
+	dir := storeEnv(t)
+	old, _ := syncFolder(t, syncKey(1, 0x21))
+	connectT(t, dir, old)
+	writeDoc(t, dir, "fact", "fact\n")
+	syncT(t, dir)
+	out := initT(t, dir, newFolderPath(t))
+	keyText := strings.Split(syncRoot.Text(), "-")[4]
+	if strings.Contains(out, keyText) {
+		t.Errorf("the refill printed the root key:\n%s", out)
+	}
+}
 
-	t.Run("empty remote", func(t *testing.T) {
-		_, repo, _ := newMemory(t)
-		if got := gitT(t, repo, "show", "--name-only", "--format=", "HEAD"); !strings.Contains(got, ".gitignore\n") {
-			t.Errorf("the first commit holds\n%s\nwant .gitignore", got)
+func TestInitWaitsForNoLock(t *testing.T) {
+	dir := storeEnv(t)
+	unlock, ok, err := lockStoreFile(dir, "sync.lock")
+	if err != nil || !ok {
+		t.Fatalf("lock the store: %v, %v", ok, err)
+	}
+	defer unlock()
+	folder, _ := syncFolder(t)
+	out, err := runStoreInit(t, dir, folder)
+	if err == nil {
+		t.Errorf("init while another holds the lock returned no error\n%s", out)
+	}
+	wantNothingWritten(t, dir, nil, folder, nil)
+}
+
+func TestInitStopsAtASecondKeyObject(t *testing.T) {
+	dir := storeEnv(t)
+	writeDoc(t, dir, "fact", "fact\n")
+	folder, b := syncFolder(t)
+	var ours, foreign string
+	withBucket(t, &hookedBucket{Bucket: b, put: func(key string) error {
+		if strings.HasPrefix(key, "keys/") && foreign == "" {
+			// Another init puts a key object of another root key at the same moment.
+			ours = key
+			foreign = putKeyObject(t, b, sealed.RootKeyOf(1, bytes32(0x77)), syncKey(1, 0x31))
 		}
-		for _, tt := range []struct {
-			path    string
-			ignored bool
-		}{
-			{".DS_Store", true},
-			{"dev/.DS_Store", true},
-			{"notes/a.md~", true},
-			{".idea/x", true},
-			{"notes/a.md", false},
-		} {
-			_, err := store.Git(repo, "check-ignore", "-q", "--", tt.path)
-			if got := err == nil; got != tt.ignored {
-				t.Errorf("git ignores %s: %v, want %v", tt.path, got, tt.ignored)
+		return nil
+	}})
+	out, err := runStoreInit(t, dir, folder)
+	if err == nil || !strings.Contains(err.Error(), strings.TrimPrefix(ours, "keys/")) || !strings.Contains(err.Error(), strings.TrimPrefix(foreign, "keys/")) {
+		t.Errorf("init with a foreign key object returned %v, want an error that names %s and %s\n%s", err, ours, foreign, out)
+	}
+	if got := listKeys(t, b, "live/"); len(got) != 0 {
+		t.Errorf("init put the row objects %v", got)
+	}
+	for _, name := range []string{"root.key", "bucket.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("init wrote %s: %v", name, err)
+		}
+	}
+}
+
+func TestInitFillsTheBucket(t *testing.T) {
+	repo := plainTree(t)
+	dir := storeEnv(t)
+	importT(t, repo)
+	folder := newFolderPath(t)
+	initT(t, dir, folder)
+	want := exportT(t)
+
+	// A second store with the root key and the bucket exports the same tree.
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := sealed.WriteRootKey(other, rootKeyOf(t, dir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBucketFile(other, bucketConfig{Folder: folder}); err != nil {
+		t.Fatal(err)
+	}
+	syncT(t, other)
+	t.Setenv("MEMCORE_HOME", other)
+	got := exportT(t)
+	wantFiles, gotFiles := exportedFiles(t, want), exportedFiles(t, got)
+	if len(wantFiles) == 0 || !reflect.DeepEqual(gotFiles, wantFiles) {
+		t.Fatalf("the second store exports %v, want %v", gotFiles, wantFiles)
+	}
+	for rel := range wantFiles {
+		if a, b := readT(t, filepath.Join(want, rel)), readT(t, filepath.Join(got, rel)); a != b {
+			t.Errorf("the file %s differs between the two stores", rel)
+		}
+	}
+}
+
+func TestInitParsesTheBucketArgument(t *testing.T) {
+	keys := map[string]string{"AWS_ACCESS_KEY_ID": "test-access", "AWS_SECRET_ACCESS_KEY": "invented-secret"}
+	getenv := func(name string) string { return keys[name] }
+	tests := []struct {
+		args []string
+		want bucketConfig
+		err  string // a part of the error, or empty
+	}{
+		{[]string{"/shared/bucket"}, bucketConfig{Folder: "/shared/bucket"}, ""},
+		{[]string{"/shared/bucket/"}, bucketConfig{Folder: "/shared/bucket"}, ""},
+		{[]string{"https://store.example.com/invented-bucket", "--region", "test-1"},
+			bucketConfig{Endpoint: "https://store.example.com", Region: "test-1", Bucket: "invented-bucket", AccessKey: "test-access", SecretKey: "invented-secret"}, ""},
+		{[]string{"--region", "test-1", "--path-style", "http://127.0.0.1:9000/invented-bucket/memory/main"},
+			bucketConfig{Endpoint: "http://127.0.0.1:9000", Region: "test-1", Bucket: "invented-bucket", Prefix: "memory/main/", AccessKey: "test-access", SecretKey: "invented-secret", PathStyle: true}, ""},
+		{[]string{"https://store.example.com/invented-bucket/memory/", "--region", "test-1"},
+			bucketConfig{Endpoint: "https://store.example.com", Region: "test-1", Bucket: "invented-bucket", Prefix: "memory/", AccessKey: "test-access", SecretKey: "invented-secret"}, ""},
+		{[]string{"https://store.example.com/invented-bucket"}, bucketConfig{}, "--region"},
+		{[]string{"https://store.example.com", "--region", "test-1"}, bucketConfig{}, "bucket"},
+		{[]string{"https://user@store.example.com/invented-bucket", "--region", "test-1"}, bucketConfig{}, "endpoint"},
+		{[]string{"https://store.example.com/invented-bucket?x=1", "--region", "test-1"}, bucketConfig{}, "endpoint"},
+		{[]string{"relative/bucket"}, bucketConfig{}, "absolute"},
+		{[]string{"/shared/bucket", "--region", "test-1"}, bucketConfig{}, "folder"},
+		{[]string{"/shared/bucket", "--path-style"}, bucketConfig{}, "folder"},
+		{[]string{}, bucketConfig{}, "usage"},
+		{[]string{"/a", "/b"}, bucketConfig{}, "usage"},
+		{[]string{"/shared/bucket", "--force"}, bucketConfig{}, "usage"},
+		{[]string{"https://store.example.com/invented-bucket", "--region"}, bucketConfig{}, "usage"},
+	}
+	for _, tt := range tests {
+		got, err := parseBucketArgs("init", tt.args, getenv)
+		if tt.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.err) {
+				t.Errorf("parseBucketArgs(%q) returned %+v, %v; want an error with %q", tt.args, got, err, tt.err)
 			}
+			continue
 		}
-		clean(t, repo)
-	})
+		if err != nil || got != tt.want {
+			t.Errorf("parseBucketArgs(%q) returned %+v, %v; want %+v", tt.args, got, err, tt.want)
+		}
+	}
 
-	t.Run("remote that holds no .gitignore", func(t *testing.T) {
-		_, first, remote := newMemory(t)
-		gitT(t, first, "rm", "-q", ".gitignore")
-		gitT(t, first, "commit", "-q", "-m", "test: a memory repo with no .gitignore")
-		gitT(t, first, "push", "-q", "origin", "main")
+	// An S3 bucket needs both keys of the bucket.
+	for _, missing := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
+		getenv := func(name string) string {
+			if name == missing {
+				return ""
+			}
+			return keys[name]
+		}
+		if _, err := parseBucketArgs("init", []string{"https://store.example.com/invented-bucket", "--region", "test-1"}, getenv); err == nil || !strings.Contains(err.Error(), missing) {
+			t.Errorf("parseBucketArgs without %s returned %v, want an error that names it", missing, err)
+		}
+	}
+}
 
-		home := newHome(t)
-		if out, err := run(t, home, "", "init", remote); err != nil {
-			t.Fatalf("init: %v\n%s", err, out)
-		}
-		repo := filepath.Join(home, "memory")
-		if _, err := os.Lstat(filepath.Join(repo, ".gitignore")); err == nil {
-			t.Error("init added a .gitignore to a clone")
-		}
-		if got, want := gitT(t, repo, "rev-parse", "HEAD"), gitT(t, first, "rev-parse", "HEAD"); got != want {
-			t.Errorf("HEAD = %s, want the pushed %s", got, want)
-		}
-		clean(t, repo)
-	})
+func TestInitRefusesALinkToAMissingFolderInTheStore(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "store") // the store folder does not exist yet
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(filepath.Join(dir, "bucket"), link); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runStoreInit(t, dir, link)
+	if err == nil {
+		t.Errorf("init of a link into the missing store returned no error\n%s", out)
+	}
+	if got := storeEntries(t, dir); len(got) != 0 {
+		t.Errorf("the refusal wrote %v into the store", got)
+	}
+}
+
+func TestInitRefusesTheLastKeyNumber(t *testing.T) {
+	dir := storeEnv(t)
+	old, _ := syncFolder(t, syncKey(1, 0x21))
+	connectT(t, dir, old)
+	s := openStoreT(t, dir)
+	if err := s.SawKeyNumber(1<<32 - 1); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	folder := newFolderPath(t)
+	out, err := runStoreInit(t, dir, folder)
+	if err == nil || !strings.Contains(err.Error(), "number") {
+		t.Errorf("init after the last key number returned %v, want a refusal\n%s", err, out)
+	}
+	if got := bucketKeys(t, folder); len(got) != 0 {
+		t.Errorf("the refusal put %v", got)
+	}
+	if c, err := readBucketFile(dir); err != nil || c != (bucketConfig{Folder: old}) {
+		t.Errorf("the refusal changed the file of the bucket to %+v, %v", c, err)
+	}
+}
+
+// stalledLists is a bucket whose every list waits until its context ends.
+type stalledLists struct{ bucket.Bucket }
+
+func (s stalledLists) List(ctx context.Context, prefix string) ([]bucket.Object, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestInitEndsAStalledRequest(t *testing.T) {
+	dir := storeEnv(t)
+	folder := newFolderPath(t)
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := bucket.NewFolder(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := requestTimeout
+	requestTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { requestTimeout = old })
+	withBucket(t, stalledLists{b})
+	if out, err := runStoreInit(t, dir, folder); err == nil {
+		t.Fatalf("init with a stalled request returned no error\n%s", out)
+	}
+	unlock, ok, err := lockStoreFile(dir, "sync.lock")
+	if err != nil || !ok {
+		t.Fatalf("the lock after the stalled init: %v, %v; want it free", ok, err)
+	}
+	unlock()
 }

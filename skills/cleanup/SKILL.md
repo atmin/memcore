@@ -7,13 +7,13 @@ description: Use when a level of memory is hard to read, or orient prints it ove
 
 A level is legible when a reader with no context understands it from its index. An agent picks a document from the same index lines that a person reads. So an index that confuses a person also misleads an agent. Cleanup makes one level legible, in a session with the person.
 
-Make every change through a memcore command, so it lands in the review queue. Never edit a file of the memory repo by hand, and never push.
+Make every change through a memcore command, so it lands in the store. Never edit a file of the store by hand, and never accept. `memcore review` lists what waits, and only the person runs `memcore accept`.
 
 ## Survey
 
-Read the level first, and change nothing. Two directories take part:
+Read the level first, and change nothing. Two names take part:
 - the directory of the level, such as `~/work/shop`, where every `memcore` command runs;
-- the memory repo, where the level is a path, such as `work/shop`.
+- the path of the level in the store, such as `work/shop`.
 
 Collect these numbers:
 1. The two numbers of `orient`:
@@ -22,7 +22,7 @@ Collect these numbers:
 
    The bytes count the whole print: the fixed head, the level and each level above it.
 2. The faults, and the descriptions that name no moment to read: `memcore verify <level>`.
-3. The size of each document: `(cd <memory repo> && find <level>/memories <level>/notes -name '*.md' ! -name README.md | xargs wc -c)`.
+3. The size of each document: `memcore show <path> | wc -c`, once for each document of the level.
 4. The reads of each document, which follow moves: `memcore stats <level>`.
 5. The body of each document whose name and description leave its topic unclear: `memcore show <path>`.
 
@@ -39,7 +39,7 @@ Give the person the numbers of the survey in a few lines. Then look for the faul
 ### Names
 
 - A name states the topic, in lower case with hyphens. The `type` key holds the type, so the name never repeats it.
-- A name stays unique in the memory repo, because a `[[name]]` link depends on it. So keep enough of the topic in a name to read it outside its folder.
+- A name stays unique in the store, because a `[[name]]` link depends on it. So keep enough of the topic in a name to read it outside its folder.
 
 ### Descriptions
 
@@ -71,7 +71,7 @@ A refused `remember` writes nothing. So check with `memcore show` that the lesso
 ### Stale documents and state
 
 - A dead reference shows up in `verify`. Check the reference against the project, then fix or forget the document.
-- `verify` warns on a plain-text name of a memory that moved or went. A name from an import that never was a memory escapes it. So search the bodies for such names too, such as a `project-` prefix from an import of auto-memory.
+- `verify` gives no warning on a plain-text name of a memory that moved or went. So search the bodies of the documents for old names, such as a former name of a moved memory or a `project-` prefix from an import of auto-memory.
 - Ticket, incident or project state goes into a note or a plan, never into a memory.
 - Age alone never makes a document stale. When the evidence is unclear, ask the person.
 

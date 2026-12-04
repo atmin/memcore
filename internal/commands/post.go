@@ -42,7 +42,16 @@ func checkNote(rel string) error {
 	return nil
 }
 
-// runPost appends a post that it reads from standard input to a note, and commits it.
+// postLock is the lock of post in the folder of the store. Two posts on one machine never read the same head.
+const postLock = "post.lock"
+
+// postLockWait is how long post waits for the lock of another post. Tests lower it.
+var postLockWait = 10 * time.Second
+
+// runPost appends a post that it reads from standard input to a note of the SQLite store, and
+// stores it as one new version whose parent is the head.
+// It holds the lock post.lock from before it opens the work tree to after the write. It refuses a store in
+// conflict, and a note whose body is purged. It runs no git.
 func runPost(env Env, args []string) error {
 	const usage = "usage: memcore post <note> --as <participant> [--to <participant>] [--re <number>] < text"
 	flags := flag.NewFlagSet("post", flag.ContinueOnError)
@@ -66,31 +75,42 @@ func runPost(env Env, args []string) error {
 	if err := checkParticipants(append([]string{*as}, to...)...); err != nil {
 		return err
 	}
-	repo, err := openRepo()
-	if err != nil {
-		return err
-	}
 	input, err := io.ReadAll(env.In)
 	if err != nil {
 		return fmt.Errorf("read standard input: %w", err)
 	}
 	text := strings.TrimSpace(string(input))
+	env.event().input(text) // no line of the use log holds the text of a post
 	if text == "" {
 		return inputErrf("the text of the post is empty: pipe the text to standard input")
 	}
 	if found := store.Posts(text); len(found) > 0 {
 		return inputErrf("line %d of the text is a post heading: memcore writes the heading of each post", found[0].Line+1)
 	}
-	unlock, err := lockWrite(repo)
+	dir, err := storeDir()
 	if err != nil {
 		return err
+	}
+	unlock, err := waitStoreFile(dir, postLock, postLockWait)
+	if err != nil {
+		return fmt.Errorf("another post writes to the store, so post wrote nothing: %w", err)
 	}
 	defer unlock()
-	t, err := store.OpenTree(repo)
+	s, err := openStore()
 	if err != nil {
 		return err
 	}
-	rel, err := resolve(t, pos[0])
+	defer s.Close()
+	doc, err := docIDArg(s, pos[0], "post")
+	if err != nil {
+		return err
+	}
+	w, err := openWorkTree(s, doc)
+	if err != nil {
+		return err
+	}
+	defer w.close()
+	rel, doc, err := reviseTarget(w, pos[0], doc)
 	if err != nil {
 		return err
 	}
@@ -98,14 +118,24 @@ func runPost(env Env, args []string) error {
 		return err
 	}
 	env.event().Paths = []string{rel}
-	full := filepath.Join(repo, filepath.FromSlash(rel))
-	info, err := os.Stat(full)
+	cs, err := s.Conflicts()
+	if err != nil {
+		return err
+	}
+	if len(cs) > 0 {
+		return fmt.Errorf("%w\nmemcore revise ends a conflict of heads, and then post writes", conflictsError(cs, "post"))
+	}
+	// The tree holds an empty file for a purged body, whose posts would start at 1 again.
+	if w.purged[rel] {
+		return inputErrf("the body of %s is purged, so post wrote nothing: memcore revise %s --reason <text> gives it a new body", rel, rel)
+	}
+	info, err := os.Stat(filepath.Join(w.dir, filepath.FromSlash(rel)))
 	if err != nil {
 		return fmt.Errorf("read %s: %w", rel, err)
 	}
-	old, err := os.ReadFile(full)
+	old, err := w.read(rel)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", rel, err)
+		return err
 	}
 
 	number := 1
@@ -129,7 +159,7 @@ func runPost(env Env, args []string) error {
 		}
 		return inputErrf("the post holds a likely secret, so post wrote nothing: remove the secret, then post again")
 	}
-	report, err := guards.VerifyContent(repo, rel, content)
+	report, err := guards.VerifyContent(w.dir, rel, content)
 	if err != nil {
 		return err
 	}
@@ -143,15 +173,12 @@ func runPost(env Env, args []string) error {
 		fmt.Fprintf(env.Out, "%s:%d: warning: %s\n", f.Path, f.Line, f.Message)
 	}
 
-	msg, err := commitMessage(repo, rel, "post", fmt.Sprintf("post %d by %s", number, *as))
+	c := storeChange{writes: []file{{path: rel, content: content, mode: info.Mode().Perm()}}, reason: fmt.Sprintf("post %d by %s", number, *as)}
+	made, err := applyStore(s, w, c)
 	if err != nil {
 		return err
 	}
-	made, err := apply(repo, change{writes: []file{{path: rel, content: content, mode: info.Mode().Perm()}}, message: msg})
-	if err != nil {
-		return err
-	}
-	env.event().Made = []string{made}
+	env.event().Made = versionIDs(made)
 	fmt.Fprintf(env.Out, "Posted %d to %s.\n", number, rel)
 	return nil
 }

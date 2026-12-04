@@ -1,13 +1,16 @@
 package commands
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
 
@@ -29,10 +32,11 @@ func waitT(t *testing.T, dir string, args ...string) string {
 	return out
 }
 
-// fromPost returns the text of a note from the heading of the post with a number to the end.
-func fromPost(t *testing.T, repo, rel string, number int) string {
+// storeFromPost returns the text of the note at rel of the store from the heading of the post with a number to the
+// end, as show prints it.
+func storeFromPost(t *testing.T, rel string, number int) string {
 	t.Helper()
-	text := readT(t, filepath.Join(repo, filepath.FromSlash(rel)))
+	text := showT(t, rel)
 	for _, p := range store.Posts(text) {
 		if p.Number == number {
 			return strings.Join(strings.Split(text, "\n")[p.Line:], "\n")
@@ -42,254 +46,262 @@ func fromPost(t *testing.T, repo, rel string, number int) string {
 	return ""
 }
 
-// markOf returns the content of the file in which wait keeps the last heading that it printed.
-func markOf(t *testing.T, repo, participant, rel string) string {
+// storeMark returns the content of the file in which wait keeps the last heading that it printed, in the folder of
+// the store dir.
+func storeMark(t *testing.T, dir, participant, rel string) string {
 	t.Helper()
-	return readT(t, filepath.Join(store.StateDir(repo), "waits", participant, filepath.FromSlash(rel)))
+	return readT(t, filepath.Join(dir, "waits", participant, filepath.FromSlash(rel)))
 }
 
-// lastHeading returns the heading of the last post of a note.
-func lastHeading(t *testing.T, repo, rel string) string {
-	t.Helper()
-	posts := store.Posts(readT(t, filepath.Join(repo, filepath.FromSlash(rel))))
-	if len(posts) == 0 {
-		t.Fatalf("%s holds no post", rel)
-	}
-	return posts[len(posts)-1].Heading()
-}
-
-// noPost is the line of wait when the limit ends.
-func noPost(participant string, limit int) string {
-	return "No post for " + participant + " in " + strconv.Itoa(limit) + " seconds. Run the command again to keep waiting.\n"
-}
-
-func TestWaitPending(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitPrintsAnUnreadPost(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	postT(t, home, "Is the API stable?", note, "--as", "fable", "--to", "astra")
-	postT(t, home, "A remark for nobody.", note, "--as", "fable")
-	start := time.Now()
+	home, dir, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?", "--to", "astra")
 	out := waitT(t, home, note, "--as", "astra")
-	if time.Since(start) > 5*time.Second {
-		t.Errorf("wait took %s with a post that waited already", time.Since(start))
+	if want := storeFromPost(t, note, 1); out != want {
+		t.Errorf("wait prints\n%q\nwant\n%q", out, want)
 	}
-	if want := fromPost(t, repo, note, 1); out != want {
-		t.Errorf("wait printed\n%s\nwant\n%s", out, want)
-	}
-	if got, want := markOf(t, repo, "astra", note), lastHeading(t, repo, note)+"\n"; got != want {
-		t.Errorf("mark = %q, want %q", got, want)
-	}
-	if info, err := os.Stat(filepath.Join(store.StateDir(repo), "waits", "astra", filepath.FromSlash(note))); err != nil {
-		t.Error(err)
-	} else if info.Mode().Perm() != 0o600 {
-		t.Errorf("the mode of the mark file = %v, want 0600", info.Mode().Perm())
-	}
-	clean(t, repo)
-}
-
-func TestWaitAfterOwnPost(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	postT(t, home, "Is the API stable?", note, "--as", "fable", "--to", "astra")
-	postT(t, home, "Yes.", note, "--as", "astra", "--to", "fable", "--re", "1")
-	postT(t, home, "Since when?", note, "--as", "fable", "--to", "astra", "--re", "2")
-	if out, want := waitT(t, home, note, "--as", "astra"), fromPost(t, repo, note, 3); out != want {
-		t.Errorf("wait printed\n%s\nwant\n%s", out, want)
+	if mark := storeMark(t, dir, "astra", note); !strings.HasPrefix(mark, "## 1 - fable - ") {
+		t.Errorf("the mark is %q, want the heading of post 1", mark)
 	}
 }
 
-func TestWaitInterleaved(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitBlocksUntilAPost(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	postT(t, home, "Is the API stable?", note, "--as", "astra", "--to", "fable")
-	postT(t, home, "Which version?", note, "--as", "fable", "--to", "astra", "--re", "1")
-	if out, want := waitT(t, home, note, "--as", "astra"), fromPost(t, repo, note, 2); out != want {
-		t.Errorf("the first wait printed\n%s\nwant\n%s", out, want)
-	}
-	// While astra writes its answer, fable posts again.
-	postT(t, home, "Or any version?", note, "--as", "fable", "--to", "astra")
-	postT(t, home, "Version 2.", note, "--as", "astra", "--to", "fable", "--re", "2")
-	if out, want := waitT(t, home, note, "--as", "astra", "--limit", "1"), fromPost(t, repo, note, 3); out != want {
-		t.Errorf("the second wait printed\n%s\nwant\n%s", out, want)
-	}
-}
-
-func TestWaitBlocks(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	done := make(chan struct{})
+	home, _, note := postStore(t)
+	done := make(chan error, 1)
 	go func() {
-		defer close(done)
 		time.Sleep(20 * waitPoll)
-		if out, err := run(t, home, "Are you there?", "post", note, "--as", "fable", "--to", "astra"); err != nil {
-			t.Errorf("post: %v\n%s", err, out)
-		}
+		_, err := run(t, home, "Is the API stable?", "post", note, "--as", "fable", "--to", "astra")
+		done <- err
 	}()
 	out := waitT(t, home, note, "--as", "astra", "--limit", "30")
-	<-done
-	if want := fromPost(t, repo, note, 1); out != want {
-		t.Errorf("wait printed\n%s\nwant\n%s", out, want)
+	if err := <-done; err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	if want := storeFromPost(t, note, 1); out != want {
+		t.Errorf("wait prints\n%q\nwant the post that came while it waited\n%q", out, want)
 	}
 }
 
-func TestWaitLimit(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitEndsAtItsLimit(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	tip := gitT(t, repo, "rev-parse", "refs/heads/main")
+	home, _, note := postStore(t)
 	start := time.Now()
-	if out := waitT(t, home, note, "--as", "astra", "--limit", "1"); out != noPost("astra", 1) {
-		t.Errorf("wait printed %q, want %q", out, noPost("astra", 1))
+	out := waitT(t, home, note, "--as", "astra", "--limit", "1")
+	if out != "No post for astra in 1 seconds. Run the command again to keep waiting.\n" {
+		t.Errorf("wait prints %q, want the line of its limit", out)
 	}
-	if took := time.Since(start); took < time.Second {
-		t.Errorf("wait returned after %s, before its limit", took)
-	}
-	if got := gitT(t, repo, "rev-parse", "refs/heads/main"); got != tip {
-		t.Errorf("wait moved main from %s to %s", tip, got)
-	}
-	if got := gitT(t, repo, "status", "--porcelain"); got != "" {
-		t.Errorf("status = %q, want clean", got)
-	}
-	if _, err := os.Stat(filepath.Join(store.StateDir(repo), "waits", "astra", filepath.FromSlash(note))); err == nil {
-		t.Error("a wait that printed no post wrote its mark")
+	if d := time.Since(start); d < time.Second {
+		t.Errorf("wait returned after %v, before its limit", d)
 	}
 }
 
-func TestWaitNotAddressed(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitSkipsAPostThatDoesNotAddressIt(t *testing.T) {
 	shortPoll(t)
-	home, _, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	postT(t, home, "To nobody.", note, "--as", "fable")
-	postT(t, home, "To the person.", note, "--as", "fable", "--to", "atmin")
-	postT(t, home, "To myself.", note, "--as", "astra", "--to", "astra")
-	if out := waitT(t, home, note, "--as", "astra", "--limit", "1"); out != noPost("astra", 1) {
-		t.Errorf("wait printed %q, want %q", out, noPost("astra", 1))
+	home, _, note := postStore(t)
+	storePostT(t, home, note, "fable", "A note to orbit.", "--to", "orbit")
+	storePostT(t, home, note, "fable", "A note to nobody.")
+	if out := waitT(t, home, note, "--as", "astra", "--limit", "1"); !strings.HasPrefix(out, "No post for astra") {
+		t.Errorf("wait prints %q, want no post", out)
+	}
+	storePostT(t, home, note, "fable", "Now astra.", "--to", "astra")
+	// Every post since the last post of astra is unread, so wait prints all three.
+	if out, want := waitT(t, home, note, "--as", "astra"), storeFromPost(t, note, 1); out != want {
+		t.Errorf("wait prints\n%q\nwant\n%q", out, want)
 	}
 }
 
-func TestWaitReadsCommitted(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitAfterItsOwnPost(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	full := filepath.Join(repo, filepath.FromSlash(note))
-	writeT(t, repo, note, readT(t, full)+"\n## 1 - fable - 2026-11-28 09:00 - to astra\n\nNot committed.\n")
-	if out := waitT(t, home, note, "--as", "astra", "--limit", "1"); out != noPost("astra", 1) {
-		t.Errorf("wait printed %q, want %q", out, noPost("astra", 1))
+	home, _, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?", "--to", "astra")
+	storePostT(t, home, note, "astra", "Yes.", "--to", "fable")
+	// The post of fable comes before the last post of astra, so it is read.
+	if out := waitT(t, home, note, "--as", "astra", "--limit", "1"); !strings.HasPrefix(out, "No post for astra") {
+		t.Errorf("wait after its own post prints %q, want no post", out)
+	}
+	if out, want := waitT(t, home, note, "--as", "fable"), storeFromPost(t, note, 2); out != want {
+		t.Errorf("wait of fable prints\n%q\nwant\n%q", out, want)
 	}
 }
 
-func TestWaitDroppedMark(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitKeepsOneMarkForEachNote(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	postT(t, home, "Soon dropped.", note, "--as", "fable", "--to", "astra")
+	home, dir, note := postStore(t)
+	if out, err := run(t, home, "", "draft", "note", "other", "--description", "Read when you talk about another API."); err != nil {
+		t.Fatalf("draft note: %v\n%s", err, out)
+	}
+	storePostT(t, home, note, "fable", "First.", "--to", "astra")
+	storePostT(t, home, "notes/other.md", "fable", "Other.", "--to", "astra", "--to", "orbit")
 	waitT(t, home, note, "--as", "astra")
-	gitT(t, repo, "reset", "-q", "--hard", "HEAD~1")
-	postT(t, home, "The new first post.", note, "--as", "atmin", "--to", "astra")
-	if out, want := waitT(t, home, note, "--as", "astra", "--limit", "1"), fromPost(t, repo, note, 1); out != want {
-		t.Errorf("wait printed\n%s\nwant\n%s", out, want)
+	waitT(t, home, "notes/other.md", "--as", "astra")
+	if a, b := storeMark(t, dir, "astra", note), storeMark(t, dir, "astra", "notes/other.md"); !strings.HasSuffix(a, " - to astra\n") || !strings.HasSuffix(b, " - to astra, orbit\n") {
+		t.Errorf("the marks are %q and %q, want one heading for each note", a, b)
+	}
+	// A second wait on the first note finds no unread post.
+	if out := waitT(t, home, note, "--as", "astra", "--limit", "1"); !strings.HasPrefix(out, "No post for astra") {
+		t.Errorf("a second wait prints %q, want no post", out)
 	}
 }
 
-func TestWaitDuringFold(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitKeepsItsMarkInTheStoreFolder(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	postT(t, home, "On main.", note, "--as", "fable", "--to", "astra")
-	want := fromPost(t, repo, note, 1)
-	// A rebase leaves HEAD detached, and moves main only at its end.
-	gitT(t, repo, "checkout", "-q", "--detach", "HEAD~1")
-	if out := waitT(t, home, note, "--as", "astra", "--limit", "1"); out != want {
-		t.Errorf("wait printed\n%s\nwant\n%s", out, want)
+	home := newHome(t)
+	dir := storeEnv(t)
+	if out, err := run(t, home, "", "draft", "note", "talk", "--description", "Read when you talk about the API."); err != nil {
+		t.Fatalf("draft note: %v\n%s", err, out)
 	}
-	writeT(t, repo, note, readT(t, filepath.Join(repo, filepath.FromSlash(note)))+"\n## 2 - fable - 2026-11-28 09:00 - to astra\n\nOnly on the detached HEAD.\n")
-	gitT(t, repo, "commit", "-q", "-am", "test: a commit of a running fold")
-	if out := waitT(t, home, note, "--as", "astra", "--limit", "1"); out != noPost("astra", 1) {
-		t.Errorf("wait printed %q, want %q", out, noPost("astra", 1))
+	storePostT(t, home, "notes/talk.md", "fable", "Is the API stable?", "--to", "astra")
+	waitT(t, home, "notes/talk.md", "--as", "astra")
+	p := filepath.Join(dir, "waits", "astra", "notes", "talk.md")
+	info, err := os.Stat(p)
+	if err != nil {
+		t.Fatalf("the store folder holds no mark: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("the mark has the mode %o, want 600", info.Mode().Perm())
 	}
 }
 
-func TestWaitDetachedBeforeNote(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitWritesNoVersion(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	postT(t, home, "On main.", note, "--as", "fable", "--to", "astra")
-	// A fold starts at the accepted history, where the unpushed note does not exist yet.
-	gitT(t, repo, "checkout", "-q", "--detach", "HEAD~2")
-	if _, err := os.Stat(filepath.Join(repo, filepath.FromSlash(note))); err == nil {
-		t.Fatalf("the working tree holds %s at the commit before its draft", note)
-	}
-	if out, want := waitT(t, home, note, "--as", "astra", "--limit", "1"), gitT(t, repo, "show", "refs/heads/main:"+note); !strings.HasSuffix(want, out) || !strings.HasPrefix(out, "## 1 - fable - ") {
-		t.Errorf("wait printed\n%s\nwant post 1 of\n%s", out, want)
+	home, dir, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?", "--to", "astra")
+	before := versionCount(t, dir)
+	waitT(t, home, note, "--as", "astra")
+	waitT(t, home, note, "--as", "astra", "--limit", "1")
+	if n := versionCount(t, dir); n != before {
+		t.Errorf("wait wrote %d versions", n-before)
 	}
 }
 
-func TestWaitTwoNotes(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitRefusesANoteInConflict(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	one, two := draftNote(t, home, "one"), draftNote(t, dev, "two")
-	postT(t, home, "In one.", one, "--as", "fable", "--to", "astra")
-	postT(t, home, "In two.", two, "--as", "atmin", "--to", "astra")
-	waitT(t, home, one, "--as", "astra")
-	waitT(t, home, two, "--as", "astra")
-	for _, rel := range []string{one, two} {
-		if got, want := markOf(t, repo, "astra", rel), lastHeading(t, repo, rel)+"\n"; got != want {
-			t.Errorf("the mark of %s = %q, want %q", rel, got, want)
+	home, dir, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?", "--to", "astra")
+	s := openStoreT(t, dir)
+	v := headT(t, s, "", "note", "talk")
+	b, err := s.Body(v.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeVersionT(t, s, nextChange(v, string(b)+"\nOne.\n"))
+	writeVersionT(t, s, nextChange(v, string(b)+"\nTwo.\n"))
+	s.Close()
+	out, err := run(t, home, "", "wait", note, "--as", "astra", "--limit", "1")
+	if err == nil || !strings.Contains(err.Error(), "notes/talk.md is in conflict") || !strings.Contains(err.Error(), "2 heads") || !strings.Contains(err.Error(), "memcore revise") {
+		t.Errorf("wait on a note in conflict returns %v, want the error of the conflict\n%s", err, out)
+	}
+}
+
+func TestStoreWaitOfANoteInAConflictOfPaths(t *testing.T) {
+	shortPoll(t)
+	home, dir, note := postStore(t)
+	s := openStoreT(t, dir)
+	writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "note", Name: "talk", Body: []byte("---\ndescription: Read when you talk.\n---\n\n# Talk\n")})
+	s.Close()
+	out, err := run(t, home, "", "wait", note, "--as", "astra", "--limit", "1")
+	if err == nil || !strings.Contains(err.Error(), "a conflict of paths") || strings.Contains(err.Error(), "memcore revise") {
+		t.Errorf("wait on a note in a conflict of paths returns %v, want the error of the conflict without revise\n%s", err, out)
+	}
+}
+
+func TestStoreWaitOfAPurgedNote(t *testing.T) {
+	shortPoll(t)
+	home, dir, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?", "--to", "astra")
+	s := openStoreT(t, dir)
+	if err := s.Purge(headT(t, s, "", "note", "talk").Body, time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	out, err := run(t, home, "", "wait", note, "--as", "astra", "--limit", "1")
+	if err == nil || !strings.Contains(err.Error(), "the body of notes/talk.md is purged") {
+		t.Errorf("wait on a purged note returns %v, want an error that says so\n%s", err, out)
+	}
+}
+
+func TestStoreWaitOfAMissingNote(t *testing.T) {
+	shortPoll(t)
+	home, dir, _ := postStore(t)
+	for _, c := range []struct{ arg, want string }{
+		{"notes/none.md", "no document at notes/none.md in the store"},
+		{"memories/fact.md", "memories/fact.md is no note"},
+		{"../x.md", "is not a path in the store"},
+	} {
+		out, err := run(t, home, "", "wait", c.arg, "--as", "astra", "--limit", "1")
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("wait %s returns %v, want an error with %q\n%s", c.arg, err, c.want, out)
 		}
 	}
+	if _, err := os.Stat(filepath.Join(dir, "waits")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused wait wrote a mark, or the check failed: %v", err)
+	}
 }
 
-func TestWaitUsage(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+func TestStoreWaitRunsNoGit(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	note := draftNote(t, dev, "talk")
-	if out, err := run(t, dev, "", "draft", "plan", "a-plan", "--description", "Read when you test a plan."); err != nil {
-		t.Fatalf("draft plan: %v\n%s", err, out)
+	home, _, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?", "--to", "astra")
+	marker := markerGit(t)
+	tmp := emptyTmp(t)
+	waitT(t, home, note, "--as", "astra")
+	waitT(t, home, note, "--as", "astra", "--limit", "1")
+	if _, err := run(t, home, "", "wait", "notes/none.md", "--as", "astra"); err == nil {
+		t.Error("wait on a missing note: no error")
 	}
-	for _, tt := range []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"no --as", []string{note}, "usage: memcore wait"},
-		{"no note", []string{"--as", "astra"}, "usage: memcore wait"},
-		{"two notes", []string{note, note, "--as", "astra"}, "usage: memcore wait"},
-		{"an upper case --as", []string{note, "--as", "Astra"}, "Astra"},
-		{"a --limit of 0", []string{note, "--as", "astra", "--limit", "0"}, "--limit"},
-		{"a --limit over 3600", []string{note, "--as", "astra", "--limit", "3601"}, "--limit"},
-		{"a --limit that is no number", []string{note, "--as", "astra", "--limit", "x"}, "--limit"},
-		{"a plan", []string{"dev/plans/a-plan.md", "--as", "astra"}, "memcore draft note"},
-		{"a missing note", []string{"dev/notes/absent.md", "--as", "astra"}, "no document"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			out, err := run(t, dev, "", append([]string{"wait"}, tt.args...)...)
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Errorf("error = %v, want one that holds %q\n%s", err, tt.want, out)
-			}
-			if err != nil && !strings.HasSuffix(err.Error(), "memcore help wait shows the input") {
-				t.Errorf("error = %v, want an input error", err)
-			}
-		})
+	wantNoGit(t, marker, tmp)
+}
+
+func TestStoreWaitLogsItsNote(t *testing.T) {
+	shortPoll(t)
+	home, dir, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?", "--to", "astra")
+	waitT(t, home, note, "--as", "astra")
+	if e := lastStoreEvent(t, dir); e.Command != "wait" || !reflect.DeepEqual(e.Paths, []string{note}) || e.Made != nil {
+		t.Errorf("event = %+v, want the path %s and no version", e, note)
 	}
-	if _, err := os.Stat(filepath.Join(store.StateDir(repo), "waits")); err == nil {
-		t.Error("a refused wait wrote a mark")
+}
+
+func TestStoreHelpListsWait(t *testing.T) {
+	home := newHome(t)
+	storeEnv(t)
+	out, err := run(t, home, "", "help")
+	if err != nil {
+		t.Fatalf("help: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "  memcore wait <note> --as <participant> [--limit <seconds>] Blocks until a post of a note addresses the participant, then prints each unread post.\n") {
+		t.Errorf("help does not list wait:\n%s", out)
+	}
+	wantStoreCommands(t, out, storeHelpNames)
+	if len(storeHelpNames) != 24 {
+		t.Errorf("help lists %d commands, want 24", len(storeHelpNames))
+	}
+	orient, err := run(t, home, "", "orient")
+	if err != nil {
+		t.Fatalf("orient: %v\n%s", err, orient)
+	}
+	if strings.Contains(orient, "memcore wait") {
+		t.Errorf("orient lists wait:\n%s", orient)
+	}
+}
+
+func TestStoreHelpOfWaitNamesNoCommit(t *testing.T) {
+	home := newHome(t)
+	storeEnv(t)
+	for _, args := range [][]string{{"help", "wait"}, {"wait", "--help"}} {
+		out, err := run(t, home, "", args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		if !strings.HasPrefix(out, "memcore wait <note> --as <participant> [--limit <seconds>]") || !strings.Contains(out, "head of the note in the store") {
+			t.Errorf("%v prints\n%s\nwant the long help of wait for the store", args, out)
+		}
+		for _, word := range []string{"commit", "main"} {
+			if strings.Contains(strings.ToLower(out), word) {
+				t.Errorf("%v names %q:\n%s", args, word, out)
+			}
+		}
 	}
 }

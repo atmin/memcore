@@ -1,272 +1,317 @@
 package commands
 
 import (
-	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/atmin/memcore/internal/guards"
+	"github.com/atmin/memcore/internal/sqlstore"
 )
 
-func TestMove(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	note := func(name, body string) string {
-		return "---\nname: " + name + "\ndescription: \"Read when you test " + name + ".\"\n---\n\n" + body
+// moveCase is a parity case of move of arg to the target to.
+func moveCase(name, arg, to, want string) storeCase {
+	return storeCase{name: name, args: []string{"move", arg, to, "--reason", "A test."}, want: want}
+}
+
+func TestMoveKeepsTheDocument(t *testing.T) {
+	home := newHome(t)
+	s := openStoreT(t, storeEnv(t))
+	v1 := noteT(t, s, "n", noteText("n", "One."))
+	v2 := writeVersionT(t, s, nextChange(v1, noteText("n", "Two.")))
+
+	out, err := run(t, home, "", "move", "notes/n.md", "m", "--reason", "A new name.")
+
+	if err != nil || out != "Moved notes/n.md to notes/m.md.\n" {
+		t.Fatalf("move: %v\n%s", err, out)
 	}
-	pushedByHand(t, home, repo, map[string]string{
-		"dev/memories/old-fact.md":           memoryText("old-fact", "Read when you test the old fact.", "See [[old-fact]] itself."),
-		"dev/memories/linking-fact.md":       memoryText("linking-fact", "Read before you follow a link.", "See [[old-fact]]."),
-		"dev/memories/same.md":               memoryText("same", "Read before you test a shared name.", "A fact."),
-		"dev/memories/uses-same.md":          memoryText("uses-same", "Read before you use a shared name.", "See [[same]] and [the note](../notes/same.md)."),
-		"dev/memories/t/README.md":           topicReadme("t", "Read when you test a topic."),
-		"dev/memories/t/in-topic.md":         memoryText("in-topic", "Read before you go into a topic.", "See [the old fact](../old-fact.md)."),
-		"dev/notes/same.md":                  note("same", "A note.\n"),
-		"dev/notes/linking.md":               note("linking", "See [the old fact](../memories/old-fact.md).\n"),
-		"dev/plans/p.md":                     note("p", "A plan.\n"),
-		"dev/skills/s/SKILL.md":              note("s", "See [the old fact](../../memories/old-fact.md).\n"),
-		"dev/bin/run-x":                      "#!/bin/sh\n# Run when you test.\n",
-		"dev/glossary.md":                    "# Glossary\n\n- **fact**: a thing that holds. Not: forbidden-fact.\n",
-		"dev/notes/flow.md":                  "---\nname: flow\ndescription: 'Read when you test a flow list.'\ntags: [a, b]\n---\n\nSee [a gone page](../plans/gone.md).\n",
-		"dev/memories/empty/README.md":       topicReadme("empty", "Read when you build [the plan](../../plans/p.md)."),
-		"dev/memories/dead-fact.md":          memoryText("dead-fact", "Read before you follow a dead link.", "See [a gone page](../plans/gone.md)."),
-		"dev/memories/rel-fact.md":           memoryText("rel-fact", "Read before you follow a relative link.", "See [the note](../notes/linking.md)."),
-		"dev/memories/solo/README.md":        topicReadme("solo", "Read when you test a lone topic."),
-		"dev/memories/solo/solo-fact.md":     memoryText("solo-fact", "Read before you stand alone.", "A fact."),
-		"dev/memories/t2/README.md":          topicReadme("t2", "Read when you test a second topic."),
-		"dev/memories/linked/README.md":      topicReadme("linked", "Read when you test a linked topic."),
-		"dev/memories/linked/linked-fact.md": memoryText("linked-fact", "Read before you link a topic.", "A fact."),
-		"dev/notes/to-topic.md":              note("to-topic", "See [the topic](../memories/linked/README.md).\n"),
-		"dev/app/memories/app-fact.md":       memoryText("app-fact", "Read when you build the app.", "A fact."),
-		"dev/memories/empty-link.md":         memoryText("empty-link", "Read before you link an empty topic.", "See [the empty topic](empty/README.md)."),
-		"dev/app/memories/up-fact.md":        "---\nname: up-fact\ndescription: \"Read before you move a fact up.\"\ntype: reference\nsessions:\n  - claude:up-session\n---\n\nSee [the app fact](app-fact.md).\n",
-		"dev/memories/links-up.md":           memoryText("links-up", "Read before you follow a fact up.", "See [[up-fact]] and [it](../app/memories/up-fact.md)."),
-		"dev/lone/memories/lone-fact.md":     memoryText("lone-fact", "Read when you test a lone level.", "A fact."),
-		"dev/memories/down-fact.md":          memoryText("down-fact", "Read when you test a move down.", "A fact."),
-		"dev/memories/root-fact.md":          memoryText("root-fact", "Read when you test a move to the root.", "A fact."),
-		"dev/two/memories/two-fact.md":       memoryText("two-fact", "Read when you test an emptied kind folder.", "A fact."),
-		"dev/two/notes/two-note.md":          note("two-note", "See [the memories](../memories/).\n"),
-	})
+	h := headT(t, s, "", "note", "m")
+	if h.Doc != v1.Doc || !reflect.DeepEqual(h.Parents, []string{v2.ID}) || h.Reason != "A new name." {
+		t.Errorf("the head is %+v, want the document %s after %s", h, v1.Doc, v2.ID)
+	}
+	history, err := run(t, home, "", "history", "notes/m.md")
+	if err != nil {
+		t.Fatalf("history: %v\n%s", err, history)
+	}
+	for _, v := range []sqlstore.Version{v1, v2, h} {
+		if !strings.Contains(history, v.ID[:12]) {
+			t.Errorf("history lists no version %s:\n%s", v.ID, history)
+		}
+	}
+	if _, err := s.Head("", "note", "n"); err == nil {
+		t.Errorf("notes/n.md still has a live head")
+	}
+}
 
-	t.Run("a memory, and every link to it", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "old-fact", "new-fact", "--reason", "Clearer."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		if got := message(t, repo); got != "move: dev/memories/old-fact.md to dev/memories/new-fact.md\n\nClearer.\n\n" {
-			t.Errorf("message = %q", got)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "memories", "old-fact.md")); err == nil {
-			t.Error("the old path is still there")
-		}
-		for p, want := range map[string]string{
-			"dev/memories/new-fact.md":     "name: new-fact\n",
-			"dev/memories/linking-fact.md": "See [[new-fact]].",
-			"dev/memories/t/in-topic.md":   "[the old fact](../new-fact.md)",
-			"dev/notes/linking.md":         "[the old fact](../memories/new-fact.md)",
-			"dev/skills/s/SKILL.md":        "[the old fact](../../memories/new-fact.md)",
-			"dev/README.md":                "- [new-fact](memories/new-fact.md): Read when you test the old fact.",
-		} {
-			if got := readT(t, filepath.Join(repo, filepath.FromSlash(p))); !strings.Contains(got, want) {
-				t.Errorf("%s =\n%s\nwant it to hold %q", p, got, want)
-			}
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "memories", "new-fact.md")); !strings.Contains(got, "See [[new-fact]] itself.") {
-			t.Errorf("the moved memory =\n%s\nwant its own [[name]] renamed", got)
-		}
-		clean(t, repo)
-	})
+func TestMoveIsOneTransaction(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	v := noteT(t, s, "n", noteText("n", "One."))
+	noteT(t, s, "linker", noteText("linker", "See [n](n.md)."))
+	failInsertOf(t, dir, "linker")
+	n := versionCount(t, dir)
 
-	t.Run("a note keeps the [[name]] of a memory with its name", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "dev/notes/same.md", "other-note", "--reason", "Clearer."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		got := readT(t, filepath.Join(repo, "dev", "memories", "uses-same.md"))
-		if !strings.Contains(got, "See [[same]] and [the note](../notes/other-note.md).") {
-			t.Errorf("uses-same =\n%s\nwant [[same]] kept and the link moved", got)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "notes", "other-note.md")); !strings.Contains(got, "name: other-note\n") {
-			t.Errorf("the moved note =\n%s\nwant its new name", got)
-		}
-		clean(t, repo)
-	})
+	out, err := run(t, home, "", "move", "notes/n.md", "m", "--reason", "A new name.")
 
-	t.Run("a note with an old fault and a frontmatter that is not canonical", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "dev/notes/flow.md", "flow-two", "--reason", "Clearer."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		want := "---\nname: flow-two\ndescription: 'Read when you test a flow list.'\ntags: [a, b]\n---\n\nSee [a gone page](../plans/gone.md).\n"
-		if got := readT(t, filepath.Join(repo, "dev", "notes", "flow-two.md")); got != want {
-			t.Errorf("the moved note = %q, want only its name changed", got)
-		}
-		clean(t, repo)
-	})
+	if err == nil || !strings.Contains(err.Error(), "refused by the test") {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the store holds %d versions, want %d", got, n)
+	}
+	if h := headT(t, s, "", "note", "n"); h.ID != v.ID {
+		t.Errorf("notes/n.md has the head %s, want the unchanged %s", h.ID, v.ID)
+	}
+}
 
-	t.Run("a plan", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "dev/plans/p.md", "q", "--reason", "Clearer."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "plans", "q.md")); !strings.Contains(got, "name: q\n") {
-			t.Errorf("the moved plan =\n%s\nwant its new name", got)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "memories", "empty", "README.md")); err != nil {
-			t.Errorf("a move pruned the empty topic folder whose link it rewrote: %v", err)
-		}
-		clean(t, repo)
-	})
+func TestMoveRewritesTheLinks(t *testing.T) {
+	home := newHome(t)
+	s := openStoreT(t, storeEnv(t))
+	noteT(t, s, "n", noteText("n", "One."))
+	linker := noteT(t, s, "linker", noteText("linker", "See [n](n.md)."))
 
-	t.Run("into a topic folder, with the links inside it", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "rel-fact", "dev/memories/t/", "--reason", "It belongs to t."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		if got := head(t, repo); got != "move: dev/memories/rel-fact.md to dev/memories/t/rel-fact.md" {
-			t.Errorf("subject = %q", got)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "memories", "t", "rel-fact.md")); !strings.Contains(got, "See [the note](../../notes/linking.md).") {
-			t.Errorf("the moved memory =\n%s\nwant its link from the new folder", got)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "memories", "t", "README.md")); !strings.Contains(got, "- [rel-fact](rel-fact.md):") {
-			t.Errorf("topic index =\n%s\nwant rel-fact", got)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "README.md")); strings.Contains(got, "rel-fact") {
-			t.Errorf("dev/README.md =\n%s\nwant no rel-fact", got)
-		}
-		clean(t, repo)
-	})
+	out, err := run(t, home, "", "move", "notes/n.md", "m", "--reason", "A new name.")
 
-	t.Run("an old dead link moves with its document", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "dead-fact", "dev/memories/t2/", "--reason", "It belongs to t2."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "memories", "t2", "dead-fact.md")); !strings.Contains(got, "[a gone page](../../plans/gone.md)") {
-			t.Errorf("the moved memory =\n%s\nwant its dead link from the new folder", got)
-		}
-		clean(t, repo)
-	})
+	if err != nil {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	h := headT(t, s, "", "note", "linker")
+	if h.Doc != linker.Doc || !reflect.DeepEqual(h.Parents, []string{linker.ID}) || h.Reason != "A new name." {
+		t.Errorf("the linker has the head %+v", h)
+	}
+	if got := showT(t, "notes/linker.md"); !strings.Contains(got, "[n](m.md)") {
+		t.Errorf("show of the linker prints\n%s", got)
+	}
+}
 
-	t.Run("out of a topic folder, which goes", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "solo-fact", "dev/memories/", "--reason", "No topic needed."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "memories", "solo")); err == nil {
-			t.Error("the empty topic folder is still there")
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "README.md")); strings.Contains(got, "solo/") || !strings.Contains(got, "- [solo-fact](memories/solo-fact.md):") {
-			t.Errorf("dev/README.md =\n%s\nwant solo-fact and no topic", got)
-		}
-		clean(t, repo)
-	})
+func TestMoveByDocumentIDEndsAConflictOfPaths(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	a, b := pathConflictT(t, s)
+	// The tree of a plain command holds the head with the smaller id, so the move names the other document.
+	held, other := a, b
+	if b.ID < a.ID {
+		held, other = b, a
+	}
+	n := versionCount(t, dir)
+	if out, err := run(t, home, "", "move", "notes/n.md", "k", "--reason", "A test."); err == nil {
+		t.Errorf("move of a path in conflict: %v\n%s", err, out)
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Fatalf("the store holds %d versions, want %d", got, n)
+	}
 
-	t.Run("between topic folders, with a new name", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "in-topic", "dev/memories/t2/topic-fact.md", "--reason", "It belongs to t2."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		got := readT(t, filepath.Join(repo, "dev", "memories", "t2", "topic-fact.md"))
-		if !strings.Contains(got, "name: topic-fact\n") || !strings.Contains(got, "[the old fact](../new-fact.md)") {
-			t.Errorf("the moved memory =\n%s\nwant its new name and its link", got)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "memories", "t", "README.md")); strings.Contains(got, "in-topic") {
-			t.Errorf("topic index of t =\n%s\nwant no in-topic", got)
-		}
-		clean(t, repo)
-	})
+	out, err := run(t, home, "", "move", "doc:"+other.Doc, "k", "--reason", "Apart.")
 
-	t.Run("to the parent level, with its sessions and the links to it", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "up-fact", "dev/memories/", "--reason", "It holds for all of dev."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		if got := head(t, repo); got != "move: dev/app/memories/up-fact.md to dev/memories/up-fact.md" {
-			t.Errorf("subject = %q", got)
-		}
-		for p, want := range map[string]string{
-			"dev/memories/up-fact.md":  "sessions:\n  - claude:up-session\n",
-			"dev/memories/links-up.md": "See [[up-fact]] and [it](up-fact.md).",
-			"dev/README.md":            "- [up-fact](memories/up-fact.md):",
-		} {
-			if got := readT(t, filepath.Join(repo, filepath.FromSlash(p))); !strings.Contains(got, want) {
-				t.Errorf("%s =\n%s\nwant it to hold %q", p, got, want)
-			}
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "memories", "up-fact.md")); !strings.Contains(got, "[the app fact](../app/memories/app-fact.md)") {
-			t.Errorf("the moved memory =\n%s\nwant its link from the new level", got)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "app", "README.md")); strings.Contains(got, "up-fact") || !strings.Contains(got, "app-fact") {
-			t.Errorf("dev/app/README.md =\n%s\nwant app-fact and no up-fact", got)
-		}
-		clean(t, repo)
-	})
+	if err != nil || out != "Moved notes/n.md to notes/k.md.\n" {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	if cs, err := s.Conflicts(); err != nil || len(cs) != 0 {
+		t.Errorf("the conflicts are %v, %v; want none", cs, err)
+	}
+	moved := headT(t, s, "", "note", "k")
+	if moved.Doc != other.Doc || !reflect.DeepEqual(moved.Parents, []string{other.ID}) || moved.Body != other.Body {
+		t.Errorf("notes/k.md has the head %+v, want the document %s with its own body", moved, other.Doc)
+	}
+	if h := headT(t, s, "", "note", "n"); h.ID != held.ID {
+		t.Errorf("notes/n.md has the head %s, want the unchanged %s", h.ID, held.ID)
+	}
+}
 
-	t.Run("the last document of a child level, which goes", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "lone-fact", "dev/memories/", "--reason", "It holds for all of dev."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		if _, err := os.Stat(filepath.Join(repo, "dev", "lone")); err == nil {
-			t.Error("the empty level is still there")
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "README.md")); strings.Contains(got, "lone/") || !strings.Contains(got, "- [lone-fact](memories/lone-fact.md):") {
-			t.Errorf("dev/README.md =\n%s\nwant lone-fact and no level lone", got)
-		}
-		clean(t, repo)
-	})
+func TestMoveRefusesToRewriteADocumentInConflict(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	// The document d has heads at two paths, and the note c, in conflict of heads, links to one of them.
+	d := noteT(t, s, "x", noteText("x", "One."))
+	writeVersionT(t, s, nextChange(d, noteText("x", "A.")))
+	apart := nextChange(d, noteText("y", "B."))
+	apart.Name = "y"
+	writeVersionT(t, s, apart)
+	c := noteT(t, s, "c", noteText("c", "See [x](x.md) and [y](y.md)."))
+	writeVersionT(t, s, nextChange(c, noteText("c", "See [x](x.md) and [y](y.md). One.")))
+	writeVersionT(t, s, nextChange(c, noteText("c", "See [x](x.md) and [y](y.md). Two.")))
+	n := versionCount(t, dir)
 
-	t.Run("another level", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "down-fact", "dev/app/memories/", "--reason", "It holds only for the app."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		if got := readT(t, filepath.Join(repo, "dev", "app", "README.md")); !strings.Contains(got, "- [down-fact](memories/down-fact.md):") {
-			t.Errorf("dev/app/README.md =\n%s\nwant down-fact", got)
-		}
-		clean(t, repo)
-	})
+	out, err := run(t, home, "", "move", "doc:"+d.Doc, "z", "--reason", "A test.")
 
-	t.Run("the root level", func(t *testing.T) {
-		if out, err := run(t, dev, "", "move", "root-fact", "memories/", "--reason", "It holds everywhere."); err != nil {
-			t.Fatalf("move: %v\n%s", err, out)
-		}
-		if got := readT(t, filepath.Join(repo, "README.md")); !strings.Contains(got, "- [root-fact](memories/root-fact.md):") {
-			t.Errorf("README.md =\n%s\nwant root-fact", got)
-		}
-		clean(t, repo)
-	})
+	if err == nil || !strings.Contains(err.Error(), "notes/c.md, whose document "+c.Doc+" is in conflict, so move wrote nothing") {
+		t.Errorf("move: %v\n%s", err, out)
+	}
+	if got := versionCount(t, dir); got != n {
+		t.Errorf("the store holds %d versions, want %d", got, n)
+	}
+}
 
-	for _, tt := range []struct {
-		name string
-		args []string
-		want string
+func TestMoveOfTheLastDocumentOfATopic(t *testing.T) {
+	home := newHome(t)
+	s := openStoreT(t, storeEnv(t))
+	topic, _ := topicT(t, s)
+
+	out, err := run(t, home, "", "move", "notes/incidents/outage.md", "notes/", "--reason", "Out.")
+
+	if err != nil || out != "Moved notes/incidents/outage.md to notes/outage.md.\n" {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	hs := headsOfDoc(t, s, topic.Doc)
+	if len(hs) != 1 || !hs[0].Forgotten || !reflect.DeepEqual(hs[0].Parents, []string{topic.ID}) {
+		t.Errorf("the topic index has the heads %+v, want one forget", hs)
+	}
+}
+
+func TestMoveOfARenameInsideATopic(t *testing.T) {
+	home := newHome(t)
+	s := openStoreT(t, storeEnv(t))
+	topic, _ := topicT(t, s)
+
+	out, err := run(t, home, "", "move", "notes/incidents/outage.md", "downtime", "--reason", "A new name.")
+
+	if err != nil || out != "Moved notes/incidents/outage.md to notes/incidents/downtime.md.\n" {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	if h := headT(t, s, "", "topic", "notes/incidents"); h.ID != topic.ID {
+		t.Errorf("the topic index has the head %+v, want it unchanged", h)
+	}
+	if got := showT(t, "notes/incidents/README.md"); !strings.Contains(got, "[downtime](downtime.md)") {
+		t.Errorf("show of the topic index prints\n%s", got)
+	}
+}
+
+func TestMoveRunsNoGit(t *testing.T) {
+	home := newHome(t)
+	app := mkdirT(t, filepath.Join(home, "dev", "app"))
+	mkdirT(t, filepath.Join(app, ".git"))
+	dir := storeEnv(t)
+	importT(t, writeTree(t, eachKind))
+	s := openStoreT(t, dir)
+	noteT(t, s, "n", noteText("n", "One."))
+	noteT(t, s, "linker", noteText("linker", "See [n](n.md)."))
+	tmp := emptyTmp(t)
+	marker := markerGit(t)
+
+	for _, c := range []struct {
+		from, to string
+		ok       bool
 	}{
-		{"a missing topic folder", []string{"new-fact", "dev/memories/none/"}, "memcore draft topic memories/none"},
-		{"a missing topic folder at another level", []string{"new-fact", "dev/app/memories/none/"}, "memcore draft topic memories/none"},
-		{"another kind", []string{"new-fact", "dev/notes/"}, "kind"},
-		{"another kind at another level", []string{"new-fact", "dev/app/notes/"}, "kind"},
-		{"an emptied kind folder that a link names", []string{"two-fact", "dev/memories/"}, "fault"},
-		{"a path without / or .md", []string{"new-fact", "dev/memories/t"}, "neither / nor .md"},
-		{"a prune that leaves a dead link", []string{"linked-fact", "dev/memories/"}, "fault"},
-		{"a skill", []string{"dev/skills/s/SKILL.md", "x"}, "a memory, a note or a plan"},
-		{"a script", []string{"dev/bin/run-x", "x"}, "a memory, a note or a plan"},
-		{"a topic index", []string{"dev/memories/t/README.md", "x"}, "a memory, a note or a plan"},
-		{"a level index", []string{"dev/README.md", "x"}, "a memory, a note or a plan"},
-		{"a taken name", []string{"new-fact", "linking-fact"}, "taken"},
-		{"a taken note path", []string{"dev/notes/linking.md", "other-note"}, "exists"},
-		{"the same name", []string{"new-fact", "new-fact"}, "same"},
-		{"a bad name", []string{"new-fact", "Bad_Name"}, "lower case"},
-		{"a new fault", []string{"new-fact", "forbidden-fact"}, "fault"},
-		{"a missing document", []string{"no-such-fact", "x"}, "no document"},
+		{"notes/n.md", "m", true},
+		{"greet", "dev/app/memories/", true},
+		{"notes/none.md", "x", false},
 	} {
-		t.Run(tt.name+" refuses", func(t *testing.T) {
-			before := gitT(t, repo, "rev-parse", "HEAD")
-			out, err := run(t, dev, "", append([]string{"move"}, append(tt.args, "--reason", "A test.")...)...)
-			if err == nil || !strings.Contains(err.Error()+out, tt.want) {
-				t.Errorf("error = %v, output %q, want one that holds %q", err, out, tt.want)
+		out, err := run(t, app, "", "move", c.from, c.to, "--reason", "A test.")
+		if (err == nil) != c.ok {
+			t.Errorf("move %s: %v\n%s", c.from, err, out)
+		}
+	}
+	wantNoGit(t, marker, tmp)
+}
+
+// twoPathsT writes a note whose two heads lie at the names a and b, after a first version at a.
+func twoPathsT(t *testing.T, s *sqlstore.Store, a, b string) sqlstore.Version {
+	t.Helper()
+	v := noteT(t, s, a, noteText("n", "One."))
+	writeVersionT(t, s, nextChange(v, noteText("n", "A.")))
+	apart := nextChange(v, noteText("n", "B."))
+	apart.Name = b
+	writeVersionT(t, s, apart)
+	return v
+}
+
+func TestMoveByDocumentIDRelinksEveryPath(t *testing.T) {
+	home := newHome(t)
+	s := openStoreT(t, storeEnv(t))
+	v := twoPathsT(t, s, "x", "y")
+	noteT(t, s, "linker", noteText("linker", "See [x](x.md) and [y](y.md)."))
+
+	out, err := run(t, home, "", "move", "doc:"+v.Doc, "z", "--reason", "One path.")
+
+	if err != nil || out != "Moved notes/x.md to notes/z.md.\n" && out != "Moved notes/y.md to notes/z.md.\n" {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	if got := showT(t, "notes/linker.md"); !strings.Contains(got, "See [x](z.md) and [y](z.md).") {
+		t.Errorf("show of the linker prints\n%s", got)
+	}
+	report, err := guards.Verify(workTreeT(t, s, "").dir, "notes")
+	if err != nil || len(report.Faults) != 0 {
+		t.Errorf("verify finds %v, %v; want no fault", report.Faults, err)
+	}
+}
+
+func TestMoveByDocumentIDForgetsEveryEmptiedTopic(t *testing.T) {
+	home := newHome(t)
+	s := openStoreT(t, storeEnv(t))
+	var topics []sqlstore.Version
+	for _, name := range []string{"first", "second"} {
+		topics = append(topics, writeVersionT(t, s, sqlstore.Change{Kind: "topic", Name: "notes/" + name,
+			Body: []byte("---\nname: " + name + "\ndescription: Read when you test " + name + ".\n---\n")}))
+	}
+	v := twoPathsT(t, s, "first/n", "second/n")
+
+	out, err := run(t, home, "", "move", "doc:"+v.Doc, "notes/", "--reason", "Out.")
+
+	if err != nil || out != "Moved notes/first/n.md to notes/n.md.\n" && out != "Moved notes/second/n.md to notes/n.md.\n" {
+		t.Fatalf("move: %v\n%s", err, out)
+	}
+	for _, topic := range topics {
+		if hs := headsOfDoc(t, s, topic.Doc); len(hs) != 1 || !hs[0].Forgotten {
+			t.Errorf("the topic index %s has the heads %+v, want one forget", topic.Name, hs)
+		}
+	}
+	if hs := headsOfDoc(t, s, v.Doc); len(hs) != 1 || hs[0].Name != "n" {
+		t.Errorf("the note has the heads %+v, want one at notes/n.md", hs)
+	}
+}
+
+func TestMoveCases(t *testing.T) {
+	base := caseBase(t)
+	app := func(home string) string { return filepath.Join(home, "dev", "app") }
+	reference := func(t *testing.T, home, repo string) {
+		t.Helper()
+		in := memoryText("chargebacks", "Read when a customer disputes a charge.", "See [[refunds]] first.")
+		if out, err := run(t, app(home), in, "remember", "--topic", "payments"); err != nil {
+			t.Fatalf("remember: %v\n%s", err, out)
+		}
+	}
+	links := func(t *testing.T, home, repo string) {
+		t.Helper()
+		dev := filepath.Join(home, "dev")
+		for _, c := range []struct{ name, text string }{
+			{"linker", "See [the search](slow-search.md)."},
+			{"slow-search", "An index helps. See [the linker](linker.md) and [the plan](../app/plans/checkout.md)."},
+		} {
+			if c.name == "linker" {
+				if out, err := run(t, dev, "", "draft", "note", "linker", "--description", "Read when you test a link."); err != nil {
+					t.Fatalf("draft note: %v\n%s", err, out)
+				}
 			}
-			if got := gitT(t, repo, "rev-parse", "HEAD"); got != before {
-				t.Error("the refused move made a commit")
+			description := map[string]string{"linker": "Read when you test a link.", "slow-search": "Read when search is slow."}[c.name]
+			text := "---\nname: " + c.name + "\ndescription: " + description + "\n---\n\n" + c.text + "\n"
+			if out, err := run(t, dev, text, "revise", "dev/notes/"+c.name+".md", "--reason", "Links."); err != nil {
+				t.Fatalf("revise: %v\n%s", err, out)
 			}
-			clean(t, repo)
+		}
+	}
+	for _, c := range []storeCase{
+		moveCase("a new name", "tests-before-code", "tests-early", "Moved dev/app/memories/tests-before-code.md to dev/app/memories/tests-early.md."),
+		moveCase("into a topic folder", "refunds", "dev/app/memories/payments/cards/", "Moved dev/app/memories/payments/refunds.md to dev/app/memories/payments/cards/refunds.md."),
+		moveCase("to another level", "small-commits", "memories/", "Moved dev/memories/small-commits.md to memories/small-commits.md."),
+		moveCase("the last document of a topic", "card-limits", "dev/app/memories/", "Moved dev/app/memories/payments/cards/card-limits.md to dev/app/memories/card-limits.md."),
+		moveCase("a note into a topic", "dev/notes/slow-search.md", "dev/app/notes/incidents/", "Moved dev/notes/slow-search.md to dev/app/notes/incidents/slow-search.md."),
+		moveCase("a plan", "dev/app/plans/checkout.md", "cart", "Moved dev/app/plans/checkout.md to dev/app/plans/cart.md."),
+		moveCase("a taken name", "tests-before-code", "person", "the name person is taken by memories/person.md"),
+		moveCase("a target that exists", "dev/notes/slow-search.md", "dev/app/notes/incidents/outage.md", "a file exists at dev/app/notes/incidents/outage.md"),
+		moveCase("a skill", "dev/app/skills/deploy/SKILL.md", "ship", "is no memory, note or plan"),
+		moveCase("the same path", "person", "person", "are the same path"),
+		moveCase("a missing topic", "person", "memories/none/", "no topic folder memories/none"),
+		{name: "a memory with a reference to it", setup: reference, args: []string{"move", "refunds", "refund-policy", "--reason", "A test."},
+			want: "Moved dev/app/memories/payments/refunds.md to dev/app/memories/payments/refund-policy.md."},
+		{name: "a note with links to it and from it", setup: links, args: []string{"move", "dev/notes/slow-search.md", "notes/", "--reason", "A test."},
+			want: "Moved dev/notes/slow-search.md to notes/slow-search.md."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			runCase(t, base, c)
 		})
 	}
-
-	t.Run("no reason refuses", func(t *testing.T) {
-		if _, err := run(t, dev, "", "move", "new-fact", "x"); err == nil || !strings.Contains(err.Error(), "--reason") {
-			t.Errorf("error = %v, want the usage", err)
-		}
-	})
 }

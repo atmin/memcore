@@ -1,15 +1,22 @@
 # Architecture
 
-memcore is one Go executable. It runs the installed git, so it ships no git of its own.
+memcore is one Go executable, built with `CGO_ENABLED=0`. It holds SQLite inside, so it needs no other program. It runs no git.
 
 ## Parts
 
-1. **Commands.** The `memcore` command line. Its output, such as the output of `orient`, is plain text that an agent reads.
-2. **Store.** The memory repo, its indexes and the transcripts branch. memcore changes the store only through the installed git.
-3. **Readers.** Two adapters, one for the JSONL of Claude Code and one for the JSONL of Codex. They convert each format into one trimmed conversation format. A snapshot reads a compressed session of Codex with the module `github.com/klauspost/compress`, in pure Go. The readers also read the auto-memory of Claude Code, and find the directory behind each of its project folders.
-4. **Guards.** Redaction, `verify`, the write lock, the confirmation behind `push`, and the check of the files that an agent pushes.
-5. **Thinking.** The work that needs judgment: a reflect pass extracts your corrections from a transcript, and judges each one. memcore ships no model. It runs your agent headless for this work, with no tools, no settings and no transcript. Only one file knows the agent, Claude Code, so another agent is one more file. The commands give thinking the text, and thinking imports nothing of them.
-6. **UI.** The server and the page of `memcore ui`. It imports nothing of the commands: they give it the data, and run its actions. The page embeds six vendored files, pinned by SHA-256: marked, DOMPurify, pele, Preact, the hooks of Preact and htm. Preact renders Review, Browse and the finder, with no build step. The window is a native window of glaze, which reaches AppKit and WebKitGTK through purego, with no cgo. Its loop runs on the main thread, which `main` locks, and the server runs beside it. The page talks to the server over HTTP only.
+Each part is one package of `internal/`, and `cmd/memcore` holds the entry point.
+
+1. **Commands** (`commands`). The `memcore` command line. Its output, such as the output of `orient`, is plain text that an agent reads. The hidden commands `sync`, `serve` and `hook` live here too.
+2. **Store** (`sqlstore`, `store`). `sqlstore` holds the documents as immutable versions in one SQLite file, `memory.db`, with the rows of every machine. `store` holds the rules of the layout: levels, kinds, the frontmatter of a memory, the lines of an index and the posts of a note. See [Store](store.md) and [Layout](layout.md).
+3. **Archive** (`archive`). The transcripts of the agents, trimmed and redacted, in the SQLite file `archive.db`. It holds an FTS5 index of their text, and the state of their sync. See [Transcripts](transcripts.md).
+4. **Sync** (`bucket`, `sealed`, `mailbox`). `bucket` makes the five requests on an S3 bucket or a local folder. `sealed` holds the keys and the sealed objects. `mailbox` delivers, fetches and compacts the rows, and delivers and fetches the transcripts. See [Sync](sync.md).
+5. **Readers** (`readers`). Adapters for the files of agents. They read the JSONL of Claude Code and the JSONL of Codex, and convert each into one trimmed conversation format. They read a compressed session of Codex with the module `github.com/klauspost/compress`, in pure Go. They also read the auto-memory of Claude Code.
+6. **Guards** (`guards`). Redaction, the checks of `verify`, the filter for a likely secret, and the confirmation at your terminal that refuses an agent.
+7. **Thinking** (`thinking`). The work that needs judgment: a reflect pass extracts your corrections from a transcript, and judges each one. memcore ships no model. It runs your agent headless for this work, with no tools, no settings and no transcript. Only one file knows the agent, Claude Code, so another agent is one more file. The commands give thinking the text, and thinking imports nothing of them.
+8. **Wiki** (`wiki`). The HTTP server that shows the store in a browser, and its page. The server only reads. It imports nothing of the commands, which give it the data. The page embeds two vendored files, marked and DOMPurify, pinned by SHA-256. See [Wiki](wiki.md).
+9. **UI** (`ui`). The icon of memcore, and the opener that sends a link of the wiki to the default browser.
+
+The module depends on two libraries: `modernc.org/sqlite`, a SQLite in pure Go, and `github.com/klauspost/compress`. The standard library does the rest, including the requests to the bucket and the encryption of an object.
 
 Redaction stays local, with patterns and entropy.
 
@@ -18,46 +25,52 @@ Thinking has three costs:
 - Redacted text leaves your machine, for the provider of your agent.
 - With several agents, one provider can see the sessions of another.
 
-## Git
+## Writes
 
-memcore runs the installed git. It needs rebase with autosquash, git plumbing, and your credential helpers and SSH keys. So a git library is not enough. Everyone who runs coding agents already has git.
+A write command reads the heads of the store once, and writes them with the indexes into a temporary tree. It applies the change to that tree, and runs the checks of [Interface](interface.md) there. Then it stores the new versions in one SQLite transaction. A check that fails stores nothing, and the tree goes away. So the stored state that a write checks never holds a fault that the checks name. Two writes at the same time each check their own tree, so together they can still leave a dead link.
 
 ## Concurrency
 
-Several sessions and worktrees can call memcore at the same time. Reads take no lock. A reflect pass writes only its records, so it takes no write lock, and one lock of its own keeps a second pass out. Each write takes one short lock on the memory repo. `inbox` and `push` fetch at once, and rebase the review queue onto the fetched tip under the write lock. The queue of the window fetches the same way, so it takes the write lock too.
+Several sessions and worktrees can call memcore at the same time. A read takes no lock beyond the locking of SQLite. Each lock below is a file in the folder of the store. A process that finds a lock held skips its work or waits a short time, as noted.
+- `sync.lock` holds the bucket work of one sync, and `init` and `join` take it too. A second sync ends at once.
+- `archive.lock` holds one archive pass. The transcript work of a sync holds it together with `sync.lock`.
+- `post.lock` holds a `post` from before it reads the note to after it writes. So two posts on one machine never read the same head.
+- `files.lock` holds the update of the folder `files`. A second writer waits.
+- `init.lock` holds `init` and `join`, so two of them never seed one voice skill.
+- `reflect.lock` holds a running reflect pass, and keeps a second pass out. A pass writes only its own records, so it takes no other lock.
+- `serve.lock` holds the one resident memcore of the store.
+
+A command of the store starts `sync` in a detached process when it ends, and so does a hook other than `hook tool`. It starts none when a sync started or ended less than 30 seconds ago. It starts none for a store with no bucket and no transcripts on the machine. `sync` holds `sync.lock` through a fetch and a delivery, so a command never waits for the network. With a bucket, the purge of a body holds `sync.lock` through a fetch, the local purge, a second fetch and a delivery.
+
+A command that succeeds also starts the resident memcore, the process that serves the wiki. It waits while the mark `serve.stopped` exists, and until 30 seconds after the last start.
 
 ## Local state
 
-- Local state lives under `.git/memcore/`, and memcore never commits it. It holds:
-  - the write lock;
-  - the use log, `log.jsonl`, with one line per call of memcore and no standard input;
-  - the checkout of the accepted history, a worktree of the remote-tracking branch;
-  - the marker of a remote that lost accepted commits;
-  - the state of snapshots, `snapshot.json`, with the time of the last one, and the private index of the transcripts branch;
-  - the record of the import of auto-memory, `import.json`, with the outcome of each file;
-  - the record of what `init` added to the settings of Claude Code, `init.json`, and a copy of each original file;
-  - the log of background work, `background.log`;
-  - the newest date of each chain of the review queue, `changed.json`, for the automatic push;
-  - the record of an automatic push whose commits may still be in the queue, `autopush.pending`;
-  - the lock of a running automatic push, `autopush.pushing`, and the mark of its last start, `autopush.started`;
-  - the records of the reflect passes, `reflect.jsonl`, with one line for each judged file of the transcripts branch, and the lock of a running pass, `reflect.lock`;
-  - the answers of the corrections, `answers.jsonl`, with one line for each answer;
-  - the state of the server of the window, `ui.json`, with its port and its token at mode `0600`, and its lock, `ui.lock`;
-  - the heading of the last post that `wait` printed, one file for each participant and note, as `waits/<participant>/<path of the note>` at mode `0600`.
-- The tool hooks of Claude Code run after every call of `Bash`, `Read` and `Grep`. So a tool call that reads no document logs no line, and starts no git process.
-- memcore keeps each commit that the use log names under `refs/memcore/seen/`. So no fold and no garbage collection loses a version that a session saw. A reflect pass reads the memories at these commits. memcore never pushes these refs.
+The folder of the store is `~/.memcore`. `MEMCORE_HOME` names another folder. memcore never writes the folder through git. It holds:
+- the store, `memory.db`, and the archive, `archive.db`;
+- the use log, `log.jsonl`, with one line per call of memcore and no standard input. No sync sends it;
+- the records of the reflect passes, `reflect.jsonl`, and the answers of the corrections, `answers.jsonl`. No sync sends them either;
+- the folder `files`, with each accepted skill and script as a file. `~/.local/bin` links each accepted executable script into it;
+- the connection to the bucket, `bucket.json`, and the root key, `root.key`;
+- the marks and the log of the sync: `sync.started`, `sync.ended` and `sync.log`;
+- the record of the import of auto-memory, `automemory.json`;
+- the record of what `init` added to the settings of Claude Code, `init.json`, with a copy of each original file;
+- the heading of the last post that `wait` printed, one file for each participant and note, as `waits/<participant>/<path of the note>`;
+- the files of the resident memcore: `port`, `serve.started`, `serve.stopped` and `serve.error`;
+- the locks above.
+
+The tool hooks of Claude Code run after every call of `Bash`, `Read` and `Grep`. So a tool call that reads no file of the folder `files` logs no line.
 
 ## Release
 
 - A push to `main` and each pull request run the full checks on GitHub Actions, in the workflow `test`. It only reads the repo.
-- A push of a `v*` tag runs the full checks on GitHub Actions. Then it builds memcore for darwin and linux, each on arm64 and amd64, with `CGO_ENABLED=0`.
-- The workflow makes a GitHub Release of the tag with six executables and `SHA256SUMS`. macOS gets one build for each processor, `memcore-darwin-<processor>`.
-- Linux gets two builds for each processor: the glibc build, `memcore-linux-<processor>-glibc`, and the static build, `memcore-linux-<processor>-static`, built with `-tags nonative`. The install script picks the glibc build only where the glibc loader exists.
-- The glibc build holds the native window, which loads WebKitGTK through the glibc loader. The static build has no native window, so it opens the browser window, and it runs on any Linux. A tag with a `-` makes a prerelease. The install script skips it, unless `MEMCORE_RELEASE_URL` names the download folder of that tag.
+- A push of a `v*` tag runs the full checks on GitHub Actions. Then it builds memcore with `CGO_ENABLED=0` for each target: macOS and Linux, each on arm64 and amd64.
+- Each target gets one static executable, `memcore-<os>-<arch>`. It runs on any system of its kind, with no library and no native window. The wiki opens in the default browser.
+- The workflow makes a GitHub Release of the tag with four executables and `SHA256SUMS`. A tag with a `-` makes a prerelease. The install script skips it, unless `MEMCORE_RELEASE_URL` names the download folder of that tag.
 - The build sets the version to the tag, with `-ldflags -X`. So `memcore version` names the release.
-- A separate job, `publish-homebrew`, runs after the release job, and only for a stable tag. It publishes the Homebrew formula of the release to the tap `atmin/homebrew-tap`, which Homebrew names `atmin/tap`.
-- The job downloads `SHA256SUMS` from the published release, and renders `Formula/memcore.rb` from it. The formula pins the source URL and the SHA-256 of each download. It covers two operating systems, each on arm64 and amd64. macOS uses `memcore-darwin-<processor>`, and Linux uses `memcore-linux-<processor>-glibc`. It skips the static builds.
-- The secret `HOMEBREW_TAP_TOKEN` in `atmin/memcore` holds a fine-grained token with Contents read and write on `atmin/homebrew-tap` alone. Only the tap checkout and its push use it. The job needs no other write access, and its built-in token only reads. To rotate the token, create a new one with the same scope before the old one expires, then replace the secret. The branch rules of the tap must let the token's identity push to the default branch.
+- A separate job, `publish-homebrew`, runs after the release job, and only for a stable tag. It publishes the Homebrew formula of the release to the tap of memcore.
+- The job downloads `SHA256SUMS` from the published release, and renders `Formula/memcore.rb` from it. The formula pins the source URL and the SHA-256 of each download. It covers two operating systems, each on arm64 and amd64.
+- The secret `HOMEBREW_TAP_TOKEN` holds a fine-grained token with Contents read and write on the tap alone. Only the tap checkout and its push use it. The job needs no other write access, and its built-in token only reads. To rotate the token, create a new one with the same scope before the old one expires, then replace the secret. The branch rules of the tap must let the token's identity push to the default branch.
 - The job pushes a commit of `Formula/memcore.rb` only. It skips a tag that is older than the latest release of GitHub, and it keeps a newer tap. It retries a lost push race three times.
 - When checkout or push fails, check the token's expiry, its permissions and the branch rules of the tap. Then rerun only the failed job. When GitHub reports an older release as the latest, the job fails after a short wait. Correct the latest release on GitHub first, then rerun the failed job.
-- The site `memco.re` is the folder `site/` with the icon of the window. A push to `main` that changes it deploys it to GitHub Pages. The site serves the install script at `/install`, and the uninstall script at `/uninstall`.
+- The site `memco.re` is the folder `site/` with the icon of memcore. A push to `main` that changes it deploys it to GitHub Pages. The site serves the install script at `/install`, and the uninstall script at `/uninstall`.

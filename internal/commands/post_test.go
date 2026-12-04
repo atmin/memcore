@@ -1,202 +1,324 @@
 package commands
 
 import (
-	"math"
-	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/atmin/memcore/internal/store"
+	"github.com/atmin/memcore/internal/sqlstore"
 )
 
-// draftNote starts a note at the level of dir with draft note, and returns its path in the memory repo.
-func draftNote(t *testing.T, dir, name string) string {
+// postStore sets up a new home and a new store with the note talk, and returns the home, the folder of the store
+// and the path of the note.
+func postStore(t *testing.T) (home, dir, note string) {
 	t.Helper()
-	if out, err := run(t, dir, "", "draft", "note", name, "--description", "Read when you test a discussion."); err != nil {
+	home = newHome(t)
+	dir = storeEnv(t)
+	if out, err := run(t, home, "", "draft", "note", "talk", "--description", "Read when you talk about the API."); err != nil {
 		t.Fatalf("draft note: %v\n%s", err, out)
 	}
-	return strings.TrimPrefix(head(t, filepath.Join(os.Getenv("HOME"), "memory")), "draft: ")
+	return home, dir, "notes/talk.md"
 }
 
-// postT posts text to a note, and fails the test on an error.
-func postT(t *testing.T, dir, text string, args ...string) string {
+// storePostT posts text to a note as a participant, with more arguments, and fails the test on an error.
+func storePostT(t *testing.T, dir, note, as, text string, more ...string) string {
 	t.Helper()
-	out, err := run(t, dir, text, append([]string{"post"}, args...)...)
+	out, err := run(t, dir, text, append([]string{"post", note, "--as", as}, more...)...)
 	if err != nil {
-		t.Fatalf("post %s: %v\n%s", strings.Join(args, " "), err, out)
+		t.Fatalf("post: %v\n%s", err, out)
 	}
 	return out
 }
 
-// postsOf returns the posts of a note, without the times and the lines.
-func postsOf(t *testing.T, repo, rel string) []store.Post {
+// noteHeads returns the heads of the note talk of the store in dir.
+func noteHeads(t *testing.T, dir string) []sqlstore.Version {
 	t.Helper()
-	var got []store.Post
-	for _, p := range store.Posts(readT(t, filepath.Join(repo, filepath.FromSlash(rel)))) {
-		p.Time, p.Line = "", 0
-		got = append(got, p)
+	s := openStoreT(t, dir)
+	h := headT(t, s, "", "note", "talk")
+	heads, err := docHeads(s, h.Doc)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return got
+	return heads
 }
 
-func TestPost(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	note := draftNote(t, dev, "api-review")
-	full := filepath.Join(repo, filepath.FromSlash(note))
-	before := readT(t, full)
+// postTime matches the time in the heading of a post.
+var postTime = regexp.MustCompile(`\d{4}-\d{2}-\d{2} \d{2}:\d{2}`)
 
-	t.Run("the first post", func(t *testing.T) {
-		out := postT(t, dev, "  Is the API stable?\n\n", note, "--as", "fable")
-		if out != "Posted 1 to "+note+".\n" {
-			t.Errorf("output = %q", out)
-		}
-		got := readT(t, full)
-		posts := store.Posts(got)
-		if len(posts) != 1 || posts[0].Number != 1 || posts[0].Author != "fable" || posts[0].To != nil || posts[0].Re != 0 {
-			t.Fatalf("posts = %#v", posts)
-		}
-		want := strings.TrimRight(before, "\n") + "\n\n" + posts[0].Heading() + "\n\nIs the API stable?\n"
-		if got != want {
-			t.Errorf("note =\n%s\nwant\n%s", got, want)
-		}
-		if subject := head(t, repo); subject != "fixup! draft: "+note {
-			t.Errorf("subject = %q", subject)
-		}
-		if body := message(t, repo); !strings.Contains(body, "\n\npost: "+note+"\n\npost 1 by fable\n") {
-			t.Errorf("message = %q", body)
-		}
-		clean(t, repo)
-	})
-
-	t.Run("a second post, to two participants", func(t *testing.T) {
-		postT(t, dev, "Yes, since 2.0.", note, "--as", "astra", "--to", "fable", "--to", "atmin", "--re", "1")
-		want := []store.Post{
-			{Number: 1, Author: "fable"},
-			{Number: 2, Author: "astra", To: []string{"fable", "atmin"}, Re: 1},
-		}
-		if got := postsOf(t, repo, note); !reflect.DeepEqual(got, want) {
-			t.Errorf("posts = %#v, want %#v", got, want)
-		}
-		if !strings.HasSuffix(readT(t, full), " - to fable, atmin - re 1\n\nYes, since 2.0.\n") {
-			t.Errorf("note =\n%s", readT(t, full))
-		}
-		clean(t, repo)
-	})
-
-	t.Run("the highest number plus one", func(t *testing.T) {
-		gaps := draftNote(t, dev, "gaps")
-		commitByHand(t, repo, map[string]string{gaps: readT(t, filepath.Join(repo, gaps)) +
-			"\n## 5 - atmin - 2026-11-28 09:00\n\nFive.\n\n## 1 - atmin - 2026-11-28 09:01\n\nOne.\n"})
-		if out := postT(t, dev, "Six.", gaps, "--as", "fable", "--re", "5"); out != "Posted 6 to "+gaps+".\n" {
-			t.Errorf("output = %q", out)
-		}
-		clean(t, repo)
-	})
-
-	t.Run("the highest number that memcore can count refuses", func(t *testing.T) {
-		full := draftNote(t, dev, "full")
-		commitByHand(t, repo, map[string]string{full: readT(t, filepath.Join(repo, full)) +
-			"\n## " + strconv.Itoa(math.MaxInt) + " - atmin - 2026-11-28 09:00\n\nThe last.\n"})
-		commit := gitT(t, repo, "rev-parse", "HEAD")
-		if _, err := run(t, dev, "One more.", "post", full, "--as", "fable"); err == nil || !strings.Contains(err.Error(), "new note") {
-			t.Errorf("error = %v, want a refusal that names a new note", err)
-		}
-		if gitT(t, repo, "rev-parse", "HEAD") != commit {
-			t.Error("the refused post made a commit")
-		}
-		clean(t, repo)
-	})
-
-	plan := "dev/plans/a-plan.md"
-	if out, err := run(t, dev, "", "draft", "plan", "a-plan", "--description", "Read when you test a plan."); err != nil {
-		t.Fatalf("draft plan: %v\n%s", err, out)
+func TestStorePostWritesOneVersionAfterTheHead(t *testing.T) {
+	home, dir, note := postStore(t)
+	before := noteHeads(t, dir)
+	if out := storePostT(t, home, note, "fable", "Is the API stable?"); out != "Posted 1 to notes/talk.md.\n" {
+		t.Errorf("post prints %q", out)
 	}
-	if out, err := run(t, dev, "", "draft", "topic", "notes/talks", "--description", "Read when you test a topic."); err != nil {
-		t.Fatalf("draft topic: %v\n%s", err, out)
+	after := noteHeads(t, dir)
+	if len(after) != 1 || !reflect.DeepEqual(after[0].Parents, []string{before[0].ID}) {
+		t.Fatalf("the heads after the post are %+v, want one version whose parent is %s", after, before[0].ID)
 	}
-	commitByHand(t, repo, map[string]string{"dev/notes/raw.txt": "## 1 - fable - 2026-11-28 09:00\n"})
-	remember(t, dev, "a-fact", "Read when you test a fact.")
+	if after[0].Reason != "post 1 by fable" {
+		t.Errorf("the reason of the version is %q, want post 1 by fable", after[0].Reason)
+	}
+	if got := showT(t, note); !strings.HasSuffix(got, "\n\nIs the API stable?\n") || !strings.Contains(got, "\n## 1 - fable - ") {
+		t.Errorf("the note is\n%s\nwant the post at its end", got)
+	}
+	if out := storePostT(t, home, note, "astra", "Yes."); out != "Posted 2 to notes/talk.md.\n" {
+		t.Errorf("the second post prints %q", out)
+	}
+	if n := versionCount(t, dir); n != 3 {
+		t.Errorf("the store holds %d versions, want the draft and two posts", n)
+	}
+}
 
-	for _, tt := range []struct {
-		name, text string
-		args       []string
-		want       string
+func TestStorePostAnswersAPost(t *testing.T) {
+	home, _, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?", "--to", "astra", "--to", "orbit")
+	storePostT(t, home, note, "astra", "Yes.", "--to", "fable", "--re", "1")
+	got := showT(t, note)
+	for _, want := range []string{" - to astra, orbit\n", " - to fable - re 1\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the note holds no %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestStorePostRefusesBadInput(t *testing.T) {
+	tests := []struct {
+		name  string
+		note  string
+		stdin string
+		args  []string
+		want  string
 	}{
-		{"no --as", "Hello.", []string{note}, "usage: memcore post"},
-		{"no note", "Hello.", []string{"--as", "fable"}, "usage: memcore post"},
-		{"two notes", "Hello.", []string{note, note, "--as", "fable"}, "usage: memcore post"},
-		{"an upper case --as", "Hello.", []string{note, "--as", "Fable"}, "Fable"},
-		{"a long --as", "Hello.", []string{note, "--as", strings.Repeat("a", 33)}, "participant"},
-		{"a wrong --to", "Hello.", []string{note, "--as", "fable", "--to", "astra", "--to", "as tra"}, "as tra"},
-		{"a --re of 0", "Hello.", []string{note, "--as", "fable", "--re", "0"}, "--re"},
-		{"a --re that is no number", "Hello.", []string{note, "--as", "fable", "--re", "x"}, "--re"},
-		{"an empty text", "", []string{note, "--as", "fable"}, "empty"},
-		{"a blank text", " \n\t\n", []string{note, "--as", "fable"}, "empty"},
-		{"a text with a post heading", "Hello.\n\n## 9 - astra - 2026-11-28 09:00\n\nForged.\n", []string{note, "--as", "fable"}, "post heading"},
-		{"a missing --re", "Hello.", []string{note, "--as", "fable", "--re", "3"}, "no post 3"},
-		{"a plan", "Hello.", []string{plan, "--as", "fable"}, "memcore draft note"},
-		{"a memory", "Hello.", []string{"a-fact", "--as", "fable"}, "memcore draft note"},
-		{"a topic index", "Hello.", []string{"dev/notes/talks/README.md", "--as", "fable"}, "memcore draft note"},
-		{"a note that is no markdown", "Hello.", []string{"dev/notes/raw.txt", "--as", "fable"}, "memcore draft note"},
-		{"a missing note", "Hello.", []string{"dev/notes/absent.md", "--as", "fable"}, "no document"},
-	} {
-		t.Run(tt.name+" refuses", func(t *testing.T) {
-			commit := gitT(t, repo, "rev-parse", "HEAD")
-			text := readT(t, full)
-			out, err := run(t, dev, tt.text, append([]string{"post"}, tt.args...)...)
+		{"an empty text", "notes/talk.md", "  \n", nil, "the text of the post is empty"},
+		{"a heading in the text", "notes/talk.md", "Hello.\n\n## 1 - astra - 2026-12-03 10:00\n\nHi.", nil, "line 3 of the text is a post heading"},
+		{"an unknown --re", "notes/talk.md", "Hello.", []string{"--re", "4"}, "notes/talk.md holds no post 4, so --re 4 answers no post"},
+		{"a --re below 1", "notes/talk.md", "Hello.", []string{"--re", "0"}, "--re names the number of a post"},
+		{"no note", "memories/fact.md", "Hello.", nil, "memories/fact.md is no note"},
+		{"a missing note", "notes/none.md", "Hello.", nil, "notes/none.md"},
+		{"a bad participant", "notes/talk.md", "Hello.", []string{"--to", "Astra"}, `"Astra" is no participant name`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home, dir, _ := postStore(t)
+			writeDoc(t, dir, "fact", "---\ndescription: Read when you need a fact.\n---\n\nA fact.\n")
+			before := versionCount(t, dir)
+			out, err := run(t, home, tt.stdin, append([]string{"post", tt.note, "--as", "fable"}, tt.args...)...)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Errorf("error = %v, want one that holds %q\n%s", err, tt.want, out)
+				t.Errorf("post returns %v, want an error with %q\n%s", err, tt.want, out)
 			}
-			if err != nil && !strings.HasSuffix(err.Error(), "memcore help post shows the input") {
-				t.Errorf("error = %v, want an input error", err)
+			if n := versionCount(t, dir); n != before {
+				t.Errorf("a refused post wrote %d versions", n-before)
 			}
-			if got := gitT(t, repo, "rev-parse", "HEAD"); got != commit {
-				t.Error("the refused post made a commit")
-			}
-			if readT(t, full) != text {
-				t.Error("the refused post changed the note")
-			}
-			clean(t, repo)
 		})
 	}
 }
 
-func TestPostSecret(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "leaky")
-	commit := gitT(t, repo, "rev-parse", "HEAD")
-	text := readT(t, filepath.Join(repo, note))
-	out, err := run(t, home, "Use ghp_"+strings.Repeat("a1B2", 9)+".", "post", note, "--as", "fable")
-	if err == nil || !strings.Contains(err.Error(), "secret") {
-		t.Errorf("error = %v, want a refusal of the secret\n%s", err, out)
+func TestStorePostRefusesASecret(t *testing.T) {
+	home, dir, note := postStore(t)
+	before := versionCount(t, dir)
+	out, err := run(t, home, "The key is "+"AKIA"+"IOSFODNN7EXAMPLE.", "post", note, "--as", "fable")
+	if err == nil || !strings.Contains(err.Error(), "likely secret") {
+		t.Errorf("post of a secret returns %v, want a refusal\n%s", err, out)
 	}
-	if gitT(t, repo, "rev-parse", "HEAD") != commit || readT(t, filepath.Join(repo, note)) != text {
-		t.Error("a post with a likely secret wrote the note")
+	if n := versionCount(t, dir); n != before {
+		t.Errorf("a refused post wrote %d versions", n-before)
 	}
-	clean(t, repo)
 }
 
-func TestPostFixup(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	note := draftNote(t, home, "talk")
-	postT(t, home, "One.", note, "--as", "fable")
-	if got := head(t, repo); got != "fixup! draft: "+note {
-		t.Errorf("subject after an unpushed draft = %q", got)
+func TestStorePostRefusesAFault(t *testing.T) {
+	home, dir, note := postStore(t)
+	before := versionCount(t, dir)
+	out, err := run(t, home, "See [the plan](../plans/none.md).", "post", note, "--as", "fable")
+	if err == nil || !strings.Contains(err.Error(), "1 faults, so post wrote nothing") || !strings.Contains(out, "fault:") {
+		t.Errorf("post of a dead link returns %v, want a refusal\n%s", err, out)
 	}
-	gitT(t, repo, "push", "-q", "origin", "main")
-	postT(t, home, "Two.", note, "--as", "astra", "--to", "fable")
-	if got := message(t, repo); got != "post: "+note+"\n\npost 2 by astra\n\n" {
-		t.Errorf("message after a pushed draft = %q", got)
+	if n := versionCount(t, dir); n != before {
+		t.Errorf("a refused post wrote %d versions", n-before)
 	}
-	postT(t, home, "Three.", note, "--as", "fable", "--re", "2")
-	if got := head(t, repo); got != "fixup! post: "+note {
-		t.Errorf("subject after an unpushed post = %q", got)
+}
+
+func TestStorePostRefusesANoteInConflict(t *testing.T) {
+	home, dir, note := postStore(t)
+	s := openStoreT(t, dir)
+	v1 := headT(t, s, "", "note", "talk")
+	b, err := s.Body(v1.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeVersionT(t, s, nextChange(v1, string(b)+"\nOne.\n"))
+	writeVersionT(t, s, nextChange(v1, string(b)+"\nTwo.\n"))
+	s.Close()
+	before := versionCount(t, dir)
+	out, err := run(t, home, "Hello.", "post", note, "--as", "fable")
+	if err == nil || !strings.Contains(err.Error(), "so post writes nothing") || !strings.Contains(err.Error(), "memcore revise") {
+		t.Errorf("post to a note in conflict returns %v, want a refusal that names revise\n%s", err, out)
+	}
+	if n := versionCount(t, dir); n != before {
+		t.Errorf("a refused post wrote %d versions", n-before)
+	}
+}
+
+func TestStorePostRefusesAPurgedNote(t *testing.T) {
+	home, dir, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?")
+	s := openStoreT(t, dir)
+	h := headT(t, s, "", "note", "talk")
+	if err := s.Purge(h.Body, time.Now().UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	before := versionCount(t, dir)
+	out, err := run(t, home, "Hello.", "post", note, "--as", "fable")
+	if err == nil || !strings.Contains(err.Error(), "the body of notes/talk.md is purged") {
+		t.Errorf("post to a purged note returns %v, want a refusal\n%s", err, out)
+	}
+	if n := versionCount(t, dir); n != before {
+		t.Errorf("a refused post wrote %d versions", n-before)
+	}
+}
+
+func TestStorePostRunsNoGit(t *testing.T) {
+	home, dir, note := postStore(t)
+	marker := markerGit(t)
+	tmp := emptyTmp(t)
+	storePostT(t, home, note, "fable", "Is the API stable?")
+	if _, err := run(t, home, "", "post", note, "--as", "fable"); err == nil {
+		t.Error("post of an empty text: no error")
+	}
+	if _, err := run(t, home, "See [the plan](../plans/none.md).", "post", note, "--as", "fable"); err == nil {
+		t.Error("post of a dead link: no error")
+	}
+	wantNoGit(t, marker, tmp)
+	if n := versionCount(t, dir); n != 2 {
+		t.Errorf("the store holds %d versions, want the draft and one post", n)
+	}
+}
+
+func TestStorePostKeepsItsTextOutOfTheLog(t *testing.T) {
+	home, dir, note := postStore(t)
+	storePostT(t, home, note, "fable", "text-token-2291 is fine.")
+	// A refused post quotes no part of its text in the log either.
+	if _, err := run(t, home, "text-token-2291\n\n## 1 - astra - 2026-12-03 10:00", "post", note, "--as", "fable"); err == nil {
+		t.Fatal("post of a heading: no error")
+	}
+	if _, err := run(t, home, "text-token-2291 [x](../plans/none.md)", "post", note, "--as", "fable"); err == nil {
+		t.Fatal("post of a dead link: no error")
+	}
+	if log := readT(t, filepath.Join(dir, storeLogFile)); strings.Contains(log, "text-token-2291") {
+		t.Errorf("the use log of the store holds the text of a post:\n%s", log)
+	}
+}
+
+func TestTwoStorePostsAtOnceGiveNoConflict(t *testing.T) {
+	home, dir, note := postStore(t)
+	var once sync.Once
+	var wg sync.WaitGroup
+	var second string
+	var secondErr error
+	old := workTreeOpened
+	workTreeOpened = func() {
+		once.Do(func() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				second, secondErr = run(t, home, "Second.", "post", note, "--as", "astra")
+			}()
+			time.Sleep(200 * time.Millisecond) // the second post reaches the lock while the first holds its tree
+		})
+	}
+	t.Cleanup(func() { workTreeOpened = old })
+	first := storePostT(t, home, note, "fable", "First.")
+	wg.Wait()
+	if secondErr != nil {
+		t.Fatalf("the second post: %v\n%s", secondErr, second)
+	}
+	if first != "Posted 1 to notes/talk.md.\n" || second != "Posted 2 to notes/talk.md.\n" {
+		t.Errorf("the posts print %q and %q, want the numbers 1 and 2", first, second)
+	}
+	if heads := noteHeads(t, dir); len(heads) != 1 {
+		t.Errorf("the note has %d heads after two posts at once, want 1", len(heads))
+	}
+	got := showT(t, note)
+	if !strings.Contains(got, "\n## 1 - fable - ") || !strings.Contains(got, "\n## 2 - astra - ") {
+		t.Errorf("the note is\n%s\nwant both posts", got)
+	}
+}
+
+func TestStorePostFailsAfterItsWaitForTheLock(t *testing.T) {
+	home, dir, note := postStore(t)
+	old := postLockWait
+	postLockWait = 50 * time.Millisecond
+	t.Cleanup(func() { postLockWait = old })
+	unlock, ok, err := lockStoreFile(dir, postLock)
+	if err != nil || !ok {
+		t.Fatalf("take the lock: %v, %v", ok, err)
+	}
+	defer unlock()
+	before := versionCount(t, dir)
+	out, err := run(t, home, "Hello.", "post", note, "--as", "fable")
+	if err == nil || !strings.Contains(err.Error(), "another post writes to the store, so post wrote nothing") {
+		t.Errorf("post while another holds the lock returns %v, want a refusal that names the other post\n%s", err, out)
+	}
+	if n := versionCount(t, dir); n != before {
+		t.Errorf("a refused post wrote %d versions", n-before)
+	}
+}
+
+func TestStorePostLogsItsVersion(t *testing.T) {
+	home, dir, note := postStore(t)
+	storePostT(t, home, note, "fable", "Is the API stable?")
+	e := lastStoreEvent(t, dir)
+	heads := noteHeads(t, dir)
+	if e.Command != "post" || !reflect.DeepEqual(e.Paths, []string{note}) || !reflect.DeepEqual(e.Made, []string{heads[0].ID}) {
+		t.Errorf("event = %+v, want the path %s and the version %s", e, note, heads[0].ID)
+	}
+}
+
+func TestStoreOrientLeavesOutPost(t *testing.T) {
+	home := newHome(t)
+	storeEnv(t)
+	out, err := run(t, home, "", "orient")
+	if err != nil {
+		t.Fatalf("orient: %v\n%s", err, out)
+	}
+	header, _, _ := strings.Cut(out, "Follow the voice skill")
+	wantStoreCommands(t, header, storeCommandNames)
+	if strings.Contains(out, "memcore post") {
+		t.Errorf("orient lists post:\n%s", out)
+	}
+}
+
+func TestStoreHelpListsPost(t *testing.T) {
+	home := newHome(t)
+	storeEnv(t)
+	out, err := run(t, home, "", "help")
+	if err != nil {
+		t.Fatalf("help: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "  memcore post <note> --as <participant> [--to <participant>] [--re <number>] Appends a post that it reads from standard input to a note, and stores it.\n") {
+		t.Errorf("help does not list post:\n%s", out)
+	}
+}
+
+func TestStoreHelpOfPostNamesNoPush(t *testing.T) {
+	home := newHome(t)
+	storeEnv(t)
+	for _, args := range [][]string{{"help", "post"}, {"post", "--help"}} {
+		out, err := run(t, home, "", args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		if !strings.HasPrefix(out, "memcore post <note> --as <participant>") || !strings.Contains(out, "and stores it") {
+			t.Errorf("%v prints\n%s\nwant the long help of post for the store", args, out)
+		}
+		for _, word := range []string{"push", "fold", "commit"} {
+			if strings.Contains(strings.ToLower(out), word) {
+				t.Errorf("%v names %q:\n%s", args, word, out)
+			}
+		}
 	}
 }
