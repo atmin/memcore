@@ -2,6 +2,7 @@ package sqlstore
 
 import (
 	"errors"
+	"math"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -297,5 +298,147 @@ func TestVersionsByPrefix(t *testing.T) {
 	}
 	if got, err := s.VersionsByPrefix(other + "00000"); err != nil || len(got) != 0 {
 		t.Errorf("VersionsByPrefix of an unknown prefix returned %v, %v; want none", got, err)
+	}
+}
+
+// timed returns a version of doc that follows parents, at a level and a name, with a write time.
+func timed(doc string, parents []string, level, name, body string, at int64) Version {
+	f := Fields{Doc: doc, Parents: parents, Level: level, Kind: "memory", Name: name, Body: BodyHash([]byte(body))}
+	if body == "" {
+		f.Forgotten, f.Body = true, ""
+	}
+	v := Version{Fields: f, Machine: "elsewhere", Time: at}
+	v.ID = VersionID(f)
+	return v
+}
+
+// headsAsOf returns the ids of the heads of levels at the time at, and fails the test on an error.
+func headsAsOf(t *testing.T, s *Store, levels []string, at int64) []string {
+	t.Helper()
+	hs, err := s.HeadsAsOf(levels, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids(hs)
+}
+
+func TestHeadsAsOfATime(t *testing.T) {
+	s := newStore(t)
+	c := chain() // three versions, written at the times 1, 2 and 3
+	insertAll(t, s, c...)
+	for _, tc := range []struct {
+		at   int64
+		want []string
+	}{
+		{1, []string{c[0].ID}},
+		{2, []string{c[1].ID}},
+		{3, []string{c[2].ID}},
+		{10, []string{c[2].ID}},
+	} {
+		if got := headsAsOf(t, s, []string{""}, tc.at); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("the heads at %d are %v, want %v", tc.at, got, tc.want)
+		}
+	}
+}
+
+func TestHeadsAsOfBeforeTheFirstVersion(t *testing.T) {
+	s := newStore(t)
+	insertAll(t, s, chain()...)
+	if got := headsAsOf(t, s, []string{""}, 0); len(got) != 0 {
+		t.Errorf("the heads before the first version are %v, want none", got)
+	}
+}
+
+func TestHeadsAsOfReturnsAForget(t *testing.T) {
+	s := newStore(t)
+	v1 := timed(refDoc, nil, "", "fact", "1\n", 1)
+	gone := timed(refDoc, []string{v1.ID}, "", "fact", "", 2)
+	insertAll(t, s, v1, gone)
+	hs, err := s.HeadsAsOf([]string{""}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hs) != 1 || hs[0].ID != gone.ID || !hs[0].Forgotten {
+		t.Errorf("the heads after a forget are %+v, want only the forget %s", hs, gone.ID)
+	}
+	if got, want := headsAsOf(t, s, []string{""}, 1), []string{v1.ID}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the heads before the forget are %v, want %v", got, want)
+	}
+}
+
+func TestHeadsAsOfKeepsTheGivenLevels(t *testing.T) {
+	s := newStore(t)
+	root := timed(refDoc, nil, "", "root", "r\n", 1)
+	dev := timed("11112222333344445555666677778888", nil, "dev", "dev", "d\n", 1)
+	app := timed("99990000aaaabbbbccccddddeeeeffff", nil, "dev/app", "app", "a\n", 1)
+	other := timed("0123456789abcdef0123456789abcdef", nil, "other", "other", "o\n", 1)
+	insertAll(t, s, root, dev, app, other)
+	if got, want := headsAsOf(t, s, []string{"", "dev", "dev/app"}, 1), []string{root.ID, dev.ID, app.ID}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the heads of three levels are %v, want %v", got, want)
+	}
+	if got := headsAsOf(t, s, nil, 1); len(got) != 0 {
+		t.Errorf("the heads of no level are %v, want none", got)
+	}
+	// A move to another level leaves the old level with no head of the document.
+	moved := timed(refDoc, []string{root.ID}, "other", "root", "r\n", 2)
+	insertAll(t, s, moved)
+	if got, want := headsAsOf(t, s, []string{""}, 2), []string(nil); !reflect.DeepEqual(got, want) {
+		t.Errorf("the heads of the root after a move are %v, want none", got)
+	}
+	if got, want := headsAsOf(t, s, []string{""}, 1), []string{root.ID}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the heads of the root before the move are %v, want %v", got, want)
+	}
+}
+
+func TestHeadsAsOfReturnsBothHeadsOfAConflict(t *testing.T) {
+	s := newStore(t)
+	v1 := timed(refDoc, nil, "", "fact", "1\n", 1)
+	left := timed(refDoc, []string{v1.ID}, "", "fact", "left\n", 2)
+	right := timed(refDoc, []string{v1.ID}, "", "fact", "right\n", 3)
+	insertAll(t, s, v1, left, right)
+	want := []string{right.ID, left.ID} // the newest first
+	if got := headsAsOf(t, s, []string{""}, 3); !reflect.DeepEqual(got, want) {
+		t.Errorf("the heads of a conflict are %v, want %v", got, want)
+	}
+	if got, want := headsAsOf(t, s, []string{""}, 2), []string{left.ID}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the heads before the second branch are %v, want %v", got, want)
+	}
+}
+
+func TestHeadsAsOfCountsAVersionOfAnotherMachineFromItsWriteTime(t *testing.T) {
+	s := newStore(t)
+	local := write(t, s, first("memory", "fact", "1\n"))
+	// A version of another machine arrives now, with a write time after the local one.
+	theirs := timed(local.Doc, []string{local.ID}, "", "fact", "2\n", local.Time+5)
+	fetched(t, s, []Version{theirs}, "2\n")
+	if got, want := headsAsOf(t, s, []string{""}, local.Time+4), []string{local.ID}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the heads before the write time of the fetched version are %v, want %v", got, want)
+	}
+	if got, want := headsAsOf(t, s, []string{""}, local.Time+5), []string{theirs.ID}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the heads at the write time of the fetched version are %v, want %v", got, want)
+	}
+}
+
+func TestHeadsAsOfNowEqualsHeadsAt(t *testing.T) {
+	s := newStore(t)
+	a1 := write(t, s, first("memory", "a", "a1\n"))
+	write(t, s, next(a1, "a2\n"))
+	b1 := write(t, s, first("note", "b", "b1\n"))
+	write(t, s, next(b1, "left\n"))
+	write(t, s, next(b1, "right\n"))
+	c1 := write(t, s, Change{Doc: NewDocID(), Level: "dev", Kind: "memory", Name: "c", Body: []byte("c1\n")})
+	write(t, s, Change{Parents: []string{c1.ID}, Level: "dev", Kind: "memory", Name: "c", Forgotten: true})
+	write(t, s, Change{Doc: NewDocID(), Level: "other", Kind: "memory", Name: "d", Body: []byte("d1\n")})
+	levels := []string{"", "dev"}
+	want, err := s.HeadsAt(levels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.HeadsAsOf(levels, math.MaxInt64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the heads as of now are %+v, want the heads of HeadsAt %+v", got, want)
 	}
 }

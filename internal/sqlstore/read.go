@@ -82,6 +82,28 @@ func (s *Store) HeadsAt(levels []string) ([]Version, error) {
 	return hs, nil
 }
 
+// HeadsAsOf returns the heads of the given levels at the time at, a forget too, in the order of Heads. A version
+// counts when its write time is at or earlier. A head is a counted version that no counted version names as a
+// parent. It reads the tables version and parent, and not the table head.
+func (s *Store) HeadsAsOf(levels []string, at int64) ([]Version, error) {
+	if len(levels) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, len(levels)+2)
+	for _, l := range levels {
+		args = append(args, l)
+	}
+	args = append(args, at, at)
+	hs, err := s.versions(`version.level IN (?`+strings.Repeat(", ?", len(levels)-1)+`) AND version.time <= ?
+		AND NOT EXISTS (SELECT 1 FROM parent CROSS JOIN version AS child ON child.id = parent.child
+			WHERE parent.parent = version.id AND child.time <= ?)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read the heads of %d levels at %d: %w", len(levels), at, err)
+	}
+	slices.SortFunc(hs, comparePaths)
+	return hs, nil
+}
+
 // History returns the versions of the document doc from its heads back. Each version comes before its parents,
 // and of two versions that could come next, the newer comes first.
 func (s *Store) History(doc string) ([]Version, error) {
