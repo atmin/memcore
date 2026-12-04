@@ -8,10 +8,9 @@ import (
 	"testing"
 )
 
-// fakeWikiApp makes the application of the wiki testable on one machine, with the switch set. A fake osacompile
-// writes a bundle as the real one does, with the source as its script, and fakes of codesign and xdg-mime record
-// their arguments. The fake memcore records its arguments and the variables of the store. It returns the home, the
-// folder of the records, and the folder of the store.
+// fakeWikiApp makes the application of the wiki testable on one machine, with the switch set. The fakes of
+// fakeAppTools record their arguments in the folder of the records. The fake memcore records its arguments and the
+// variables of the store. It returns the home, the folder of the records, and the folder of the store.
 func fakeWikiApp(t *testing.T, system string) (home, calls, store string) {
 	t.Helper()
 	home, _ = fakeApp(t, system, 0)
@@ -23,23 +22,8 @@ func fakeWikiApp(t *testing.T, system string) (home, calls, store string) {
 	bin := t.TempDir()
 	exe := filepath.Join(bin, "memcore")
 	writeExec(t, exe, "#!/bin/sh\nprintf '%s\\n' \"$*\" \"${MEMCORE_STORE-unset}\" \"${MEMCORE_HOME-unset}\" \"${MEMCORE_PORT-unset}\" \"$PATH\" > \"$HOME/ran\"\n")
-	osa := filepath.Join(bin, "osacompile")
-	writeExec(t, osa, `#!/bin/sh
-printf '%s\n' "$*" >> `+shellQuote(filepath.Join(calls, "osacompile"))+`
-[ "$1" = -o ] || exit 2
-mkdir -p "$2/Contents/MacOS" "$2/Contents/Resources/Scripts" || exit 1
-printf 'applet\n' > "$2/Contents/MacOS/applet"
-printf '<plist><dict><key>CFBundleExecutable</key><string>applet</string></dict></plist>\n' > "$2/Contents/Info.plist"
-cp "$3" "$2/Contents/Resources/Scripts/main.scpt"
-`)
-	sign := filepath.Join(bin, "codesign")
-	writeExec(t, sign, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+shellQuote(filepath.Join(calls, "codesign"))+"\n")
-	mime := filepath.Join(bin, "xdg-mime")
-	writeExec(t, mime, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+shellQuote(filepath.Join(calls, "xdg-mime"))+"\n")
-	exe0, osa0, sign0, mime0 := appExecutable, osacompile, codesign, xdgMime
+	fakeAppTools(t, calls)
 	appExecutable = func() (string, error) { return exe, nil }
-	osacompile, codesign, xdgMime = osa, sign, mime
-	t.Cleanup(func() { appExecutable, osacompile, codesign, xdgMime = exe0, osa0, sign0, mime0 })
 	return home, calls, store
 }
 

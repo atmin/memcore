@@ -16,6 +16,8 @@ func fakeApp(t *testing.T, system string, lsExit int) (home, lsCalls string) {
 	t.Setenv("HOME", home)
 	t.Setenv("MEMCORE_APP_DIR", "")
 	t.Setenv("XDG_DATA_HOME", "")
+	// A runner of GitHub Actions sets XDG_CONFIG_HOME, so the test clears it and keeps the lists in its home.
+	t.Setenv("XDG_CONFIG_HOME", "")
 	bin := t.TempDir()
 	// The fake memcore records its arguments and PATH, with shell builtins only.
 	exe := filepath.Join(bin, "memcore")
@@ -27,7 +29,32 @@ func fakeApp(t *testing.T, system string, lsExit int) (home, lsCalls string) {
 	appOS, lsregister = system, ls
 	appExecutable = func() (string, error) { return exe, nil }
 	t.Cleanup(func() { appOS, lsregister, appExecutable = os0, ls0, exe0 })
+	fakeAppTools(t, t.TempDir())
 	return home, lsCalls
+}
+
+// fakeAppTools replaces osacompile, codesign and xdg-mime, so a test of the application runs the same on every
+// system. The fake osacompile writes a bundle as the real one does, with the source as its script. Each fake
+// records its arguments in a file of its name in calls.
+func fakeAppTools(t *testing.T, calls string) {
+	t.Helper()
+	bin := t.TempDir()
+	osa := filepath.Join(bin, "osacompile")
+	writeExec(t, osa, `#!/bin/sh
+printf '%s\n' "$*" >> `+shellQuote(filepath.Join(calls, "osacompile"))+`
+[ "$1" = -o ] || exit 2
+mkdir -p "$2/Contents/MacOS" "$2/Contents/Resources/Scripts" || exit 1
+printf 'applet\n' > "$2/Contents/MacOS/applet"
+printf '<plist><dict><key>CFBundleExecutable</key><string>applet</string></dict></plist>\n' > "$2/Contents/Info.plist"
+cp "$3" "$2/Contents/Resources/Scripts/main.scpt"
+`)
+	sign := filepath.Join(bin, "codesign")
+	writeExec(t, sign, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+shellQuote(filepath.Join(calls, "codesign"))+"\n")
+	mime := filepath.Join(bin, "xdg-mime")
+	writeExec(t, mime, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+shellQuote(filepath.Join(calls, "xdg-mime"))+"\n")
+	osa0, sign0, mime0 := osacompile, codesign, xdgMime
+	osacompile, codesign, xdgMime = osa, sign, mime
+	t.Cleanup(func() { osacompile, codesign, xdgMime = osa0, sign0, mime0 })
 }
 
 func writeExec(t *testing.T, path, text string) {
