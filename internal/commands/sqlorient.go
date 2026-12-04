@@ -36,6 +36,7 @@ func storeCommands() []Command {
 		{Name: "draft", Args: "<kind> [<name>]", Does: "Starts a plan, a note, a script, a helper, a skill, a topic folder, a conventions file or a glossary from its template, and stores it.", Run: runSQLDraft},
 		{Name: "post", Args: "<note> --as <participant> [--to <participant>] [--re <number>]", Does: "Appends a post that it reads from standard input to a note, and stores it.", Rare: true, Run: runSQLPost},
 		{Name: "wait", Args: "<note> --as <participant> [--limit <seconds>]", Does: "Blocks until a post of a note addresses the participant, then prints each unread post.", Rare: true, Run: runSQLWait},
+		{Name: "stats", Args: "[<path>]", Does: "Measures whether memory helps, per week, from the use log of the store.", More: "With a path, it counts the reads of each document under it.", Rare: true, Run: runSQLStats},
 		{Name: "verify", Args: "<path>", Does: "Checks a document, or every document under a path of the store, for dead references and forbidden words.", Run: runSQLVerify},
 		{Name: "review", Does: "Prints what waits for the person: each skill, script and conventions file that is not accepted, with its changed lines, and each conflict.", More: "It prints one line when nothing waits.", Run: runSQLReview},
 		{Name: "accept", Args: "<version> [<version> ...]", Does: "Accepts the versions that review lists, so orient and show print them.", More: "Only the person runs it. It takes a version id as review prints it, and accepts nothing when it refuses one.", Yours: true, Run: runSQLAccept},
@@ -68,6 +69,29 @@ The parts "to" and "re" are optional. The number is the highest number in the no
 nobody. The text holds no post heading. For example:
 
   echo "Is the API stable?" | memcore post notes/api-review.md --as fable --to astra
+`,
+	"stats": `memcore stats [<path>]
+
+It measures whether memory helps, from the use log of the store, and calls no agent.
+For each week of 7 days up to now, newest first, it prints:
+
+  capture        the memories and the other documents written, by command
+  new memories   the memories that a remember of this machine wrote: a memory revised or
+                 forgotten within 14 days after its remember is a mistake
+  use            the sessions, the reads per session, and the five most-read memories
+  context        the prints of orient per session, and the words and estimated tokens of one print
+  friction       the failed calls of memcore, grouped by error
+  marks          the count of #again, #wrong and #stale
+  misses         the verdicts of the reflect passes on the corrections of the week
+
+Then it lists the memories with no logged read in 30 days.
+
+A read counts for its document, by the id of the document, and prints under the path that
+the document has now. A forgotten document prints its last path and its id.
+
+With a path of the store, such as work/shop, it prints only the reads of each memory,
+note and plan under that path instead, most read first. It counts the whole use log. The
+path . covers the whole store.
 `,
 	"wait": `memcore wait <note> --as <participant> [--limit <seconds>]
 

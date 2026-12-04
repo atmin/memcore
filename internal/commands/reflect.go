@@ -83,7 +83,12 @@ func reflectPath(repo string) string {
 // readReflect returns the records of the reflect passes, in the order of the file. A later record of a file of the
 // transcripts branch replaces an earlier one, at the place of the later one. A missing file holds no record.
 func readReflect(repo string) ([]reflectRecord, error) {
-	f, err := os.Open(reflectPath(repo))
+	return readReflectFile(reflectPath(repo))
+}
+
+// readReflectFile returns the records of the file p as readReflect does.
+func readReflectFile(p string) ([]reflectRecord, error) {
+	f, err := os.Open(p)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -310,23 +315,7 @@ func reflectSessions(repo string, events []Event, records []reflectRecord, now t
 	if !ok {
 		return nil, nil
 	}
-	starts := map[string]map[string]Event{"claude": {}, "codex": {}} // the first logged start of each session, by agent
-	for _, e := range events {
-		var agent string
-		switch {
-		case e.Session == "":
-			continue
-		case e.Command == "hook" && e.Hook == "session-start":
-			agent = "claude"
-		case e.Agent == "codex":
-			agent = "codex"
-		default:
-			continue
-		}
-		if first, ok := starts[agent][e.Session]; !ok || eventTime(e).Before(eventTime(first)) {
-			starts[agent][e.Session] = e
-		}
-	}
+	starts := sessionStarts(events)
 	done := map[string]bool{}
 	for _, r := range records {
 		done[r.Blob] = true
@@ -381,6 +370,29 @@ func reflectSessions(repo string, events []Event, records []reflectRecord, now t
 		return units[i].File < units[j].File
 	})
 	return units, nil
+}
+
+// sessionStarts returns the first logged start of each session, by agent. The start of a session of Claude Code is
+// its first session-start hook. A session of Codex has no hook, so its start is its first event with the agent codex.
+func sessionStarts(events []Event) map[string]map[string]Event {
+	starts := map[string]map[string]Event{"claude": {}, "codex": {}}
+	for _, e := range events {
+		var agent string
+		switch {
+		case e.Session == "":
+			continue
+		case e.Command == "hook" && e.Hook == "session-start":
+			agent = "claude"
+		case e.Agent == "codex":
+			agent = "codex"
+		default:
+			continue
+		}
+		if first, ok := starts[agent][e.Session]; !ok || eventTime(e).Before(eventTime(first)) {
+			starts[agent][e.Session] = e
+		}
+	}
+	return starts
 }
 
 // header is the first line of a trimmed transcript.

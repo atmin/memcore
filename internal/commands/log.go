@@ -30,7 +30,8 @@ type Event struct {
 	Command  string         `json:"command"`
 	Hook     string         `json:"hook,omitempty"` // the argument of memcore hook: session-start, prompt, session-end or tool
 	Paths    []string       `json:"paths,omitempty"`
-	Outcome  string         `json:"outcome"` // ok or error
+	Docs     []string       `json:"docs,omitempty"` // the ids of the documents that a command of the SQLite store read or wrote
+	Outcome  string         `json:"outcome"`        // ok or error
 	Error    string         `json:"error,omitempty"`
 	Made     []string       `json:"made,omitempty"`
 	Dropped  []string       `json:"dropped,omitempty"`

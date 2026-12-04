@@ -48,9 +48,10 @@ func runSQLForget(env Env, args []string) error {
 		return err
 	}
 	var target string
-	var files []string
+	var files, docs []string
 	var ends func(sqlstore.Conflict) bool
 	if doc != "" {
+		docs = []string{doc}
 		if target, err = w.livePath(doc, "forget"); err != nil {
 			return err
 		}
@@ -70,9 +71,12 @@ func runSQLForget(env Env, args []string) error {
 			if _, err := w.livePath(d, "forget"); err != nil {
 				return err
 			}
+			if !slices.Contains(docs, d) {
+				docs = append(docs, d)
+			}
 		}
 	}
-	env.event().Paths = []string{target}
+	env.event().Paths, env.event().Docs = []string{target}, docs
 	if err := refuseConflicts(s, "forget", ends); err != nil {
 		return err
 	}

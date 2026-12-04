@@ -96,6 +96,8 @@ type week struct {
 	failed           int
 	errors           []ranked      // the largest groups of failed calls, largest first, ties by text
 	moreErrors       int           // the groups after them
+	fresh            int           // the new memories of the store: the lines of remember that wrote a memory
+	freshMistakes    int           // the new memories that a revise or a forget changed within 14 days
 	marks            [3]int        // the count of each mark, in the order of marks
 	misses           verdictCounts // the verdicts of the reflect passes on the corrections of the week
 	judged           int           // the sessions that started in the week, with a record of a reflect pass
@@ -166,13 +168,9 @@ func writeBroken(b *strings.Builder, broken int) {
 // use log, with the most reads first and ties by path. A read counts under the path that its document has now.
 // The path . covers the whole repo.
 func writeReadsUnder(env Env, repo string, events []Event, broken int, arg string) error {
-	under, where := "", "the whole memory repo"
-	if path.Clean(filepath.ToSlash(arg)) != "." {
-		p, err := cleanPath(arg)
-		if err != nil {
-			return err
-		}
-		under, where = p, p
+	under, where, err := readsArg(arg, "the whole memory repo")
+	if err != nil {
+		return err
 	}
 	now := clock().UTC()
 	lines := ordered(events)
@@ -201,6 +199,23 @@ func writeReadsUnder(env Env, repo string, events []Event, broken int, arg strin
 		}
 		docs = append(docs, ranked{reads[p], p})
 	}
+	return printReads(env, docs, broken, where)
+}
+
+// readsArg returns the path under which stats counts the reads, "" for the whole tree, and the text that names it.
+func readsArg(arg, whole string) (under, where string, err error) {
+	if path.Clean(filepath.ToSlash(arg)) == "." {
+		return "", whole, nil
+	}
+	p, err := cleanPath(arg)
+	if err != nil {
+		return "", "", err
+	}
+	return p, p, nil
+}
+
+// printReads prints the reads of the documents docs under where, with the most reads first and ties by text.
+func printReads(env Env, docs []ranked, broken int, where string) error {
 	if len(docs) == 0 {
 		return inputErrf("no memory, note or plan is under %s: memcore orient lists the documents", where)
 	}
@@ -367,9 +382,23 @@ func commitFacts(repo string, shas []string) (map[string]fact, int, error) {
 	return facts, missing, nil
 }
 
+// weekRules are the rules of the loop of the weeks that differ between the two stores.
+type weekRules struct {
+	follow   func(lines []logLine, now time.Time) func(p string, place int) string // the path that a read counts under
+	isMemory func(p string) bool                                                   // whether a read counts as a read of a memory
+}
+
+// gitRules are the rules of the weeks of the git store: a read follows the moves of its path.
+var gitRules = weekRules{follow: follower, isMemory: store.IsMemory}
+
 // measure computes the weeks 0 to 3 before now, newest first. It leaves out a week that ends before the log starts.
 // facts holds what git says about the logged commits. A commit without facts counts as missing.
 func measure(events []Event, facts map[string]fact, now time.Time) []week {
+	return measureWeeks(events, facts, now, gitRules)
+}
+
+// measureWeeks computes the weeks of measure with the rules of a store.
+func measureWeeks(events []Event, facts map[string]fact, now time.Time, rules weekRules) []week {
 	start, ok := logStart(events)
 	if !ok {
 		return nil
@@ -385,7 +414,7 @@ func measure(events []Event, facts map[string]fact, now time.Time) []week {
 	// The order of time decides the last print of orient, and what follows a push. Parallel calls append out of
 	// that order. The log keeps whole seconds, so lines of one second keep the order of the file.
 	lines := ordered(events)
-	follow := follower(lines, now)
+	follow := rules.follow(lines, now)
 	// A revise or a forget of a memory after its push makes a mistake, even in a later week.
 	changed := map[string][]logLine{}
 	in := make([][]logLine, len(weeks))
@@ -403,7 +432,7 @@ func measure(events []Event, facts map[string]fact, now time.Time) []week {
 		}
 	}
 	for k := range weeks {
-		weeks[k].add(in[k], facts, changed, follow)
+		weeks[k].add(in[k], facts, changed, follow, rules.isMemory)
 	}
 	return weeks
 }
@@ -479,8 +508,8 @@ type logLine struct {
 }
 
 // add counts the lines of a week, oldest first. changed holds the committed revise and forget lines of each
-// path. It covers the whole log up to the call.
-func (w *week) add(lines []logLine, facts map[string]fact, changed map[string][]logLine, follow func(string, int) string) {
+// path. It covers the whole log up to the call. isMemory tells whether a read counts as a read of a memory.
+func (w *week) add(lines []logLine, facts map[string]fact, changed map[string][]logLine, follow func(string, int) string, isMemory func(string) bool) {
 	lacked := map[string]bool{}
 	lookup := func(sha string) (fact, bool) {
 		f, ok := facts[sha]
@@ -550,7 +579,7 @@ func (w *week) add(lines []logLine, facts map[string]fact, changed map[string][]
 				if e.Hook == "tool" {
 					w.around++
 				}
-				if p := follow(p, l.place); store.IsMemory(p) {
+				if p := follow(p, l.place); isMemory(p) {
 					reads[p]++
 				}
 			}
@@ -663,12 +692,17 @@ func logStart(events []Event) (time.Time, bool) {
 // writeUnread writes the memories with no logged read in 30 days, or why it cannot list them yet.
 // Then it names the time of the first read around memcore, because before it only show logged reads.
 func writeUnread(b *strings.Builder, repo string, events []Event, now time.Time) error {
+	return writeUnreadWith(b, events, now, func() ([]string, error) { return unread(repo, events, now) })
+}
+
+// writeUnreadWith writes what writeUnread writes, with list in place of the list of the git store.
+func writeUnreadWith(b *strings.Builder, events []Event, now time.Time, list func() ([]string, error)) error {
 	start, _ := logStart(events)
 	if start.After(now.Add(-unreadWindow)) {
 		fmt.Fprintf(b, "\nMemories with no logged read in 30 days:\n  The use log starts on %s, so this needs 30 days of it.\n",
 			start.UTC().Format("2006-01-02"))
 	} else {
-		paths, err := unread(repo, events, now)
+		paths, err := list()
 		if err != nil {
 			return err
 		}
@@ -823,6 +857,17 @@ func normalize(e Event) string {
 
 // writeWeek writes the numbers of week k.
 func writeWeek(b *strings.Builder, w week, k int) {
+	if !writeWeekStart(b, w) {
+		return
+	}
+	writeCapture(b, w)
+	writeReview(b, w, k)
+	writeRest(b, w, nil)
+}
+
+// writeWeekStart writes the first line of a week, and reports false for a week without a call. Such a week then
+// holds only its misses, when it has some.
+func writeWeekStart(b *strings.Builder, w week) bool {
 	fmt.Fprintf(b, "\nThe 7 days to %s:\n", stamp(w.end))
 	if w.lines == 0 {
 		b.WriteString("  No call of memcore.\n")
@@ -830,11 +875,21 @@ func writeWeek(b *strings.Builder, w week, k int) {
 		if w.misses != (verdictCounts{}) {
 			writeMisses(b, w)
 		}
-		return
+		return false
 	}
+	return true
+}
+
+// writeCapture writes the line of the capture of a week.
+func writeCapture(b *strings.Builder, w week) {
 	m, o := w.memories, w.others
 	fmt.Fprintf(b, "  Capture of memories: %d remembered, %d revised, %d forgotten. Other documents: %d drafted, %d revised, %d forgotten.\n",
 		m.remembered, m.revised, m.forgotten, o.drafted, o.revised, o.forgotten)
+}
+
+// writeReview writes the lines of the review queue of week k: the commits, the accepted memories and the missing
+// commits.
+func writeReview(b *strings.Builder, w week, k int) {
 	r := w.review
 	fmt.Fprintf(b, "  Review: %s created, %s. %d pushed%s, %d dropped, %s.\n",
 		plural(r.created, "commit"), ofThem(r.createdFixups), r.pushed, byAgentText(r.byAgent), r.dropped, ofThem(r.droppedFixups))
@@ -852,9 +907,21 @@ func writeWeek(b *strings.Builder, w week, k int) {
 	default:
 		fmt.Fprintf(b, "  %d logged commits are missing from git.\n", r.missing)
 	}
+}
+
+// writeRest writes the lines of a week after the capture and the review: the use, the context, the friction, the
+// marks and the misses. label gives the text of each most-read memory; nil keeps its text.
+func writeRest(b *strings.Builder, w week, label func(string) string) {
 	fmt.Fprintf(b, "  Use: %s, %s, %.1f per session, %d of them around memcore.\n",
 		plural(w.sessions, "session"), plural(w.reads, "read"), w.perSession(), w.around)
-	writeCounts(b, w.top, 0)
+	top := w.top
+	if label != nil {
+		top = make([]ranked, len(w.top))
+		for i, r := range w.top {
+			top[i] = ranked{r.n, label(r.text)}
+		}
+	}
+	writeCounts(b, top, 0)
 	fmt.Fprintf(b, "  Context: orient printed %.1f times per session, %s each, about %s.\n",
 		w.printsPerSession(), plural(w.wordsPerPrint(), "word"), plural(tokens(w.wordsPerPrint()), "token"))
 	for _, c := range w.costs {
@@ -887,14 +954,6 @@ func writeMisses(b *strings.Builder, w week) {
 // week of its own time. A session counts in the week of its first logged start, as started, and as judged when
 // a record holds it.
 func countMisses(weeks []week, events []Event, records []reflectRecord, now time.Time) {
-	at := func(t time.Time) (int, bool) {
-		d := now.Sub(t)
-		if d < 0 {
-			return 0, false
-		}
-		k := int(d / weekLength)
-		return k, k < len(weeks)
-	}
 	starts := map[string]time.Time{}
 	for _, e := range events {
 		if e.Command != "hook" || e.Hook != "session-start" || e.Session == "" {
@@ -903,6 +962,19 @@ func countMisses(weeks []week, events []Event, records []reflectRecord, now time
 		if first, ok := starts[e.Session]; !ok || eventTime(e).Before(first) {
 			starts[e.Session] = eventTime(e)
 		}
+	}
+	countMissesFrom(weeks, starts, records, now)
+}
+
+// countMissesFrom fills the misses of each week as countMisses does, with starts, the start of each session.
+func countMissesFrom(weeks []week, starts map[string]time.Time, records []reflectRecord, now time.Time) {
+	at := func(t time.Time) (int, bool) {
+		d := now.Sub(t)
+		if d < 0 {
+			return 0, false
+		}
+		k := int(d / weekLength)
+		return k, k < len(weeks)
 	}
 	judged := map[string]bool{}
 	for _, r := range records {

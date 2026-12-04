@@ -54,7 +54,7 @@ func runSQLRevise(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	env.event().Paths = []string{rel}
+	env.event().Paths, env.event().Docs = []string{rel}, []string{doc}
 	if err := refuseConflicts(s, "revise", endsHeadsOf(doc)); err != nil {
 		return err
 	}

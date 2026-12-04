@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -528,5 +529,44 @@ func TestShowOfADocumentIsUnchanged(t *testing.T) {
 	appendTranscript(t, dir, shopKey, shopHeader, "Use small commits.")
 	if out, err := run(t, t.TempDir(), "", "history", "session:s1"); err == nil {
 		t.Errorf("history of a session succeeded\n%s", out)
+	}
+}
+
+func TestStoreShowLogsItsDocument(t *testing.T) {
+	dir := sqlEnv(t)
+	s := openSQL(t, dir)
+	v1 := writeSQL(t, s, sqlstore.Change{Kind: "memory", Name: "fact", Body: []byte("---\ndescription: Read when you need the fact.\n---\n\nOne.\n")})
+	moved := writeSQL(t, s, sqlstore.Change{Parents: []string{v1.ID}, Kind: "memory", Name: "renamed", Body: []byte("---\ndescription: Read when you need the fact.\n---\n\nOne.\n")})
+	// A second document now holds the old path.
+	other := writeSQL(t, s, sqlstore.Change{Kind: "memory", Name: "fact", Body: []byte("---\ndescription: Read when you need another fact.\n---\n\nTwo.\n")})
+	skill := writeSQL(t, s, sqlstore.Change{Kind: "skill", Name: "deploy/SKILL.md", Body: []byte("---\nname: deploy\ndescription: Use when you deploy.\n---\n\nDeploy.\n")})
+	skillPath, err := sqlstore.PathOf("", "skill", "deploy/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTranscript(t, dir, shopKey, shopHeader, "Plant the tomatoes.")
+	for _, tt := range []struct {
+		name, arg string
+		paths     []string
+		docs      []string
+	}{
+		{"a path", "memories/renamed.md", []string{"memories/renamed.md"}, []string{v1.Doc}},
+		{"doc:<id>", "doc:" + v1.Doc, []string{"memories/renamed.md"}, []string{v1.Doc}},
+		{"<path>@<version>", "memories/renamed.md@" + moved.ID[:8], []string{"memories/renamed.md"}, []string{v1.Doc}},
+		{"doc:<id>@<version>", "doc:" + v1.Doc + "@" + v1.ID[:8], []string{"memories/fact.md"}, []string{v1.Doc}},
+		{"a waiting skill", skillPath, []string{skillPath}, []string{skill.Doc}},
+		{"an index", "README.md", []string{"README.md"}, nil},
+		{"session:<id>", "session:s1", nil, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			showT(t, tt.arg)
+			e := lastStoreEvent(t, dir)
+			if !slices.Equal(e.Paths, tt.paths) || !slices.Equal(e.Docs, tt.docs) {
+				t.Errorf("show %s logs the paths %v and the documents %v, want %v and %v", tt.arg, e.Paths, e.Docs, tt.paths, tt.docs)
+			}
+		})
+	}
+	if v1.Doc == other.Doc {
+		t.Fatal("the two documents share an id")
 	}
 }

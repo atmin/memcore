@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/atmin/memcore/internal/guards"
+	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
 
@@ -131,6 +132,11 @@ func runSQLRemember(env Env, args []string) error {
 		return err
 	}
 	env.event().Paths, env.event().Made = []string{rel}, versionIDs(made)
+	for _, v := range made {
+		if p, err := sqlstore.PathOf(v.Level, v.Kind, v.Name); err == nil && p == rel && !slices.Contains(env.event().Docs, v.Doc) {
+			env.event().Docs = append(env.event().Docs, v.Doc)
+		}
+	}
 
 	for _, warning := range m.Warnings() {
 		fmt.Fprintf(env.Out, "warning: %s\n", warning)

@@ -88,6 +88,7 @@ func TestAStoreCommandLogsAnEvent(t *testing.T) {
 		{[]string{"draft", "note", "idea", "--description", "Read when you have an idea."}, "", "ok"},
 		{[]string{"post", "notes/none.md", "--as", "fable"}, "Is the idea good?", "error"},
 		{[]string{"wait", "notes/none.md", "--as", "fable", "--limit", "1"}, "", "error"},
+		{[]string{"stats"}, "", "ok"},
 		{[]string{"verify", "memories"}, "", "ok"},
 		{[]string{"review"}, "", "ok"},
 		{[]string{"accept", "abcdef123456"}, "", "error"},
@@ -646,5 +647,53 @@ func TestSearchLogsNoWord(t *testing.T) {
 	}
 	if log := readT(t, filepath.Join(dir, storeLogFile)); strings.Contains(log, "word-token-6620") {
 		t.Errorf("the use log of the store holds a word of search:\n%s", log)
+	}
+}
+
+func TestAStoreWriteLogsItsDocument(t *testing.T) {
+	for _, tt := range []struct {
+		args  []string
+		stdin string
+	}{
+		{[]string{"remember", "--new"}, memoryText("other", "Read when you need another fact.", "Another fact.")},
+		{[]string{"revise", "fact", "--reason", "a test"}, memoryText("fact", "Read when you need a fact.", "A new fact.")},
+		{[]string{"forget", "fact", "--reason", "a test"}, ""},
+	} {
+		t.Run(tt.args[0], func(t *testing.T) {
+			_, dir, work := logStore(t)
+			if out, err := run(t, work, tt.stdin, tt.args...); err != nil {
+				t.Fatalf("%s: %v\n%s", tt.args[0], err, out)
+			}
+			e := lastStoreEvent(t, dir)
+			s := openSQL(t, dir)
+			var want []string
+			for _, id := range e.Made {
+				vs, err := s.VersionsByPrefix(id)
+				if err != nil || len(vs) != 1 {
+					t.Fatalf("the version %s: %v, %v", id, vs, err)
+				}
+				want = append(want, vs[0].Doc)
+			}
+			if len(want) == 0 || !slices.Equal(e.Docs, want[:1]) {
+				t.Errorf("%s logs the documents %v, want the document %v of its version", tt.args[0], e.Docs, want)
+			}
+		})
+	}
+}
+
+func TestAnEventWithoutDocsLeavesTheFieldOut(t *testing.T) {
+	_, dir, work := logStore(t)
+	for _, args := range [][]string{{"orient"}, {"show", "README.md"}, {"search", "fact"}} {
+		if out, err := run(t, work, "", args...); err != nil {
+			t.Fatalf("%s: %v\n%s", args[0], err, out)
+		}
+	}
+	log := readT(t, filepath.Join(dir, storeLogFile))
+	if strings.Contains(log, `"docs"`) {
+		t.Errorf("an event without documents holds the key docs:\n%s", log)
+	}
+	b, err := json.Marshal(Event{Command: "orient", Outcome: "ok"})
+	if err != nil || strings.Contains(string(b), "docs") {
+		t.Errorf("an event without documents encodes as %s, %v", b, err)
 	}
 }

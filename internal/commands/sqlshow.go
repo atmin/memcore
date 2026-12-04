@@ -56,7 +56,10 @@ func runSQLShow(env Env, args []string) error {
 			return err
 		}
 		if level, kind, name, err := sqlstore.ParsePath(a.path); err == nil && sqlstore.Waits(kind) {
-			done, err := showWaitingAt(env.Out, s, a.path, level, kind, name)
+			docs, done, err := showWaitingAt(env.Out, s, a.path, level, kind, name)
+			if done {
+				env.event().Docs = docs
+			}
 			if err != nil || done {
 				return err
 			}
@@ -66,6 +69,7 @@ func runSQLShow(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	env.event().Docs = []string{doc}
 	if a.version != "" {
 		v, err := findVersion(s, doc, a.version)
 		if err != nil {
@@ -130,8 +134,9 @@ func endLine(out *bytes.Buffer) {
 }
 
 // showWaitingAt prints the documents of a kind that waits at the path p, the path of level, kind and name, by
-// showWaiting: the documents of the accepted versions at the path, and of each head at the path.
-func showWaitingAt(w io.Writer, s *sqlstore.Store, p, level, kind, name string) (bool, error) {
+// showWaiting: the documents of the accepted versions at the path, and of each head at the path. It returns the
+// ids of those documents.
+func showWaitingAt(w io.Writer, s *sqlstore.Store, p, level, kind, name string) ([]string, bool, error) {
 	shown, err := s.Shown(level, kind, name)
 	var accepted []sqlstore.Version
 	var conflict *sqlstore.ConflictError
@@ -141,7 +146,7 @@ func showWaitingAt(w io.Writer, s *sqlstore.Store, p, level, kind, name string) 
 	case errors.As(err, &conflict):
 		accepted = conflict.Heads
 	case !errors.Is(err, sqlstore.ErrNotFound):
-		return false, err
+		return nil, false, err
 	}
 	var docs []string
 	for _, v := range accepted {
@@ -151,14 +156,15 @@ func showWaitingAt(w io.Writer, s *sqlstore.Store, p, level, kind, name string) 
 	}
 	hs, err := s.HeadsAt([]string{level})
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	for _, h := range hs {
 		if h.Kind == kind && h.Name == name && !slices.Contains(docs, h.Doc) {
 			docs = append(docs, h.Doc)
 		}
 	}
-	return showWaiting(w, s, p, docs, accepted, conflict)
+	done, err := showWaiting(w, s, p, docs, accepted, conflict)
+	return docs, done, err
 }
 
 // showWaiting prints the documents docs of a kind that waits, under the label p: the accepted versions, and then
