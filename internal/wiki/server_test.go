@@ -351,3 +351,15 @@ func TestPort80(t *testing.T) {
 		t.Errorf("the host localhost on port 6362 got %d, want 403", w.Code)
 	}
 }
+
+func TestVersion(t *testing.T) {
+	s := &Server{Backend: fakeBackend{}, Port: 6362, Version: "memcore v1.2.3 (abcdef0)", Store: "0123456789abcdef"}
+	r := httptest.NewRequest("GET", "/-/version", nil)
+	r.Host = "localhost:6362"
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	want := `{"version":"memcore v1.2.3 (abcdef0)","store":"0123456789abcdef"}`
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != want {
+		t.Errorf("GET /-/version = %d %s, want 200 %s", w.Code, w.Body.String(), want)
+	}
+}

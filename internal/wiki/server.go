@@ -86,11 +86,15 @@ type Server struct {
 	Port int
 	// Version is the version of memcore that serves, which /-/version reports. A command compares it with its own.
 	Version string
+	// Store names the store that the wiki serves, which /-/version reports. A command compares it with its own, so a
+	// wiki of another store on the port never passes for its own.
+	Store string
 }
 
 // Version is the answer of /-/version.
 type Version struct {
 	Version string `json:"version"`
+	Store   string `json:"store"`
 }
 
 // Serve serves the wiki on each listener, and returns when one of them fails or closes.
@@ -219,7 +223,7 @@ func (s *Server) routes() http.Handler {
 		reply(w)(Hits{Hits: hits}, err)
 	})
 	mux.HandleFunc("GET "+Prefix+"version", func(w http.ResponseWriter, r *http.Request) {
-		reply(w)(Version{Version: s.Version}, nil)
+		reply(w)(Version{Version: s.Version, Store: s.Store}, nil)
 	})
 	mux.HandleFunc("GET "+Prefix, http.NotFound)
 	mux.HandleFunc("GET /-", http.NotFound)
