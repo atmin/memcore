@@ -453,6 +453,74 @@ func TestSearchFoldsTheCaseOfCyrillic(t *testing.T) {
 	}
 }
 
+func TestSearchReturnsASharedLineOnce(t *testing.T) {
+	first := "claude/p/s-111.jsonl"
+	second := "claude/p/s-222.jsonl"
+	line := says("plant the tomatoes")
+	other := func(change func(*Line)) []Line {
+		l := line[0]
+		change(&l)
+		return []Line{l}
+	}
+	resumed := Header{Agent: "claude", Session: "s-111", Parent: "p-9", Dir: "/work/shed", Source: "cli"}
+	cases := []struct {
+		name   string
+		second Header
+		lines  []Line
+		want   int
+	}{
+		{"an equal line of a resumed session", resumed, line, 1},
+		{"another time", mainHeader, other(func(l *Line) { l.Time = "2026-11-03T10:00:00Z" }), 2},
+		{"another speaker", mainHeader, other(func(l *Line) { l.Who = "agent" }), 2},
+		{"another session", Header{Agent: "claude", Session: "s-222", Dir: "/work/garden"}, line, 2},
+		{"another agent", Header{Agent: "codex", Session: "s-111", Dir: "/work/garden"}, line, 2},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a := newArchive(t)
+			appendOK(t, a, first, mainHeader, line, nil)
+			appendOK(t, a, second, c.second, c.lines, nil)
+			hits := search(t, a, "tomatoes")
+			if len(hits) != c.want {
+				t.Fatalf("the search finds %d lines, want %d: %+v", len(hits), c.want, hits)
+			}
+			if c.want == 1 {
+				want := Hit{Key: first, Header: mainHeader, Line: line[0]}
+				if hits[0] != want {
+					t.Errorf("the hit is %+v, want the first transcript's %+v", hits[0], want)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchLimitCountsDistinctLines(t *testing.T) {
+	a := newArchive(t)
+	var dense, weak []string
+	for i := range 15 {
+		dense = append(dense, "compost compost "+string(rune('a'+i)))
+	}
+	for i := range 10 {
+		weak = append(weak, "compost heap number "+string(rune('a'+i))+" with more words")
+	}
+	appendOK(t, a, "claude/p/s-111.jsonl", mainHeader, says(append(append([]string{}, dense...), weak...)...), nil)
+	appendOK(t, a, "claude/p/s-222.jsonl", mainHeader, says(dense...), nil)
+	got := texts(search(t, a, "compost"))
+	if len(got) != 20 {
+		t.Fatalf("the search finds %d lines, want 20: %v", len(got), got)
+	}
+	seen := map[string]bool{}
+	for i, text := range got {
+		if seen[text] {
+			t.Errorf("the search returns %q twice: %v", text, got)
+		}
+		seen[text] = true
+		if dense := strings.HasPrefix(text, "compost compost "); dense != (i < 15) {
+			t.Errorf("hit %d is %q, want the 15 dense lines first: %v", i, text, got)
+		}
+	}
+}
+
 func TestSearchOrdersTheBestFirst(t *testing.T) {
 	a := newArchive(t)
 	appendOK(t, a, "claude/p/s-111.jsonl", mainHeader, says(

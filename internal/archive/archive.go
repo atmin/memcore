@@ -451,6 +451,9 @@ func setSourceFile(tx *sql.Tx, s SourceFile) error {
 
 // Search returns the best lines, at most limit, that hold every word, best first. Each word is a string of FTS5, so
 // a word with a space is a phrase, and no word is an operator. A word with no letter and no digit matches nothing.
+// It returns each line once: two transcripts of one session share lines when an agent resumes the session in a new
+// file. Two lines are equal when their agent, session, time, speaker and text are equal. Of equal lines, it keeps
+// the first in its order: the best rank, and of equal ranks the line stored first. The limit counts distinct lines.
 func (a *Archive) Search(words []string, limit int) ([]Hit, error) {
 	query := matchQuery(words)
 	if query == "" {
@@ -458,17 +461,27 @@ func (a *Archive) Search(words []string, limit int) ([]Hit, error) {
 	}
 	rows, err := a.db.Query(`SELECT t.key, t.agent, t.session, t.parent, t.dir, t.source, l.time, l.who, l.text
 		FROM line_fts JOIN line l ON l.id = line_fts.rowid JOIN transcript t ON t.id = l.transcript
-		WHERE line_fts MATCH ? ORDER BY bm25(line_fts), l.id LIMIT ?`, query, limit)
+		WHERE line_fts MATCH ? ORDER BY bm25(line_fts), l.id`, query)
 	if err != nil {
 		return nil, fmt.Errorf("search the archive: %w", err)
 	}
 	defer rows.Close()
+	type same struct {
+		agent, session string
+		Line
+	}
+	seen := map[same]bool{}
 	var hits []Hit
-	for rows.Next() {
+	for len(hits) < limit && rows.Next() {
 		var h Hit
 		if err := rows.Scan(&h.Key, &h.Agent, &h.Session, &h.Parent, &h.Dir, &h.Source, &h.Time, &h.Who, &h.Text); err != nil {
 			return nil, fmt.Errorf("search the archive: %w", err)
 		}
+		k := same{h.Agent, h.Session, h.Line}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
 		hits = append(hits, h)
 	}
 	if err := rows.Err(); err != nil {
