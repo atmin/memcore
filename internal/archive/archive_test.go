@@ -537,3 +537,123 @@ func TestParseReadsATrimmedTranscript(t *testing.T) {
 		}
 	}
 }
+
+// lastLines returns each last line of a, and fails the test on an error.
+func lastLines(t *testing.T, a *Archive) []LastLine {
+	t.Helper()
+	ls, err := a.LastLines()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ls
+}
+
+func TestLastLinesGivesTheTimeOfTheLastLine(t *testing.T) {
+	a := newArchive(t)
+	appendOK(t, a, "claude/garden/s-111.jsonl", mainHeader, says("one", "two", "three"), nil)
+	other := Header{Agent: "codex", Session: "s-222", Dir: "/work/shed"}
+	appendOK(t, a, "codex/shed/s-222.jsonl", other, says("only"), nil)
+	got := lastLines(t, a)
+	if len(got) != 2 {
+		t.Fatalf("LastLines returned %d transcripts, want 2: %+v", len(got), got)
+	}
+	want := []struct{ key, time string }{
+		{"claude/garden/s-111.jsonl", "2026-11-02T10:02:00Z"},
+		{"codex/shed/s-222.jsonl", "2026-11-02T10:00:00Z"},
+	}
+	for i, w := range want {
+		if got[i].Key != w.key || got[i].Time != w.time {
+			t.Errorf("LastLines[%d] is %s at %q, want %s at %q", i, got[i].Key, got[i].Time, w.key, w.time)
+		}
+	}
+	if got[0].Header != mainHeader || got[0].Lines != 3 {
+		t.Errorf("LastLines[0] holds the header %+v and %d lines, want %+v and 3", got[0].Header, got[0].Lines, mainHeader)
+	}
+}
+
+func TestLastLinesAfterAnAppend(t *testing.T) {
+	a := newArchive(t)
+	lines := says("one", "two", "three")
+	appendOK(t, a, "claude/garden/s-111.jsonl", mainHeader, lines[:1], nil)
+	if got := lastLines(t, a); len(got) != 1 || got[0].Time != lines[0].Time {
+		t.Fatalf("LastLines before the append is %+v, want one transcript at %s", got, lines[0].Time)
+	}
+	appendOK(t, a, "claude/garden/s-111.jsonl", mainHeader, lines, nil)
+	if got := lastLines(t, a); len(got) != 1 || got[0].Time != lines[2].Time || got[0].Lines != 3 {
+		t.Errorf("LastLines after the append is %+v, want one transcript of 3 lines at %s", got, lines[2].Time)
+	}
+}
+
+func TestLastLinesSkipsALineWithNoTime(t *testing.T) {
+	a := newArchive(t)
+	lines := says("one", "two")
+	lines = append(lines, Line{Who: "agent", Text: "no time"})
+	appendOK(t, a, "claude/garden/s-111.jsonl", mainHeader, lines, nil)
+	untimed := Header{Agent: "claude", Session: "s-333"}
+	appendOK(t, a, "claude/garden/s-333.jsonl", untimed, []Line{{Who: "you", Text: "no time at all"}}, nil)
+	got := lastLines(t, a)
+	if len(got) != 2 || got[0].Time != lines[1].Time || got[1].Time != "" {
+		t.Errorf("LastLines is %+v, want the time %s, then no time", got, lines[1].Time)
+	}
+}
+
+func TestLastLinesOfAnEmptyArchive(t *testing.T) {
+	if got := lastLines(t, newArchive(t)); len(got) != 0 {
+		t.Errorf("LastLines of an empty archive is %+v, want none", got)
+	}
+}
+
+// whole returns the transcript with key and its lines, and fails the test on an error.
+func whole(t *testing.T, a *Archive, key string) (Transcript, []Line, bool) {
+	t.Helper()
+	tr, lines, ok, err := a.Whole(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr, lines, ok
+}
+
+func TestWholeReturnsTheHeaderAndTheLines(t *testing.T) {
+	a := newArchive(t)
+	lines := says("one", "two", "three")
+	appendOK(t, a, "claude/garden/s-111.jsonl", mainHeader, lines, nil)
+	tr, got, ok := whole(t, a, "claude/garden/s-111.jsonl")
+	if !ok {
+		t.Fatal("Whole found no transcript")
+	}
+	if tr.Key != "claude/garden/s-111.jsonl" || tr.Header != mainHeader || tr.Lines != 3 {
+		t.Errorf("Whole returned %+v, want the key, the header %+v and 3 lines", tr, mainHeader)
+	}
+	if !reflect.DeepEqual(got, lines) {
+		t.Errorf("Whole returned the lines %+v, want %+v", got, lines)
+	}
+}
+
+func TestWholeOfAMissingKey(t *testing.T) {
+	a := newArchive(t)
+	appendOK(t, a, "claude/garden/s-111.jsonl", mainHeader, says("one"), nil)
+	if tr, lines, ok := whole(t, a, "claude/garden/s-999.jsonl"); ok || tr.Key != "" || lines != nil {
+		t.Errorf("Whole of a missing key returned %+v, %+v, %v; want nothing", tr, lines, ok)
+	}
+}
+
+func TestWholeTakesNoPrefixOfASession(t *testing.T) {
+	a := newArchive(t)
+	appendOK(t, a, "claude/garden/s-111.jsonl", mainHeader, says("one"), nil)
+	for _, key := range []string{"s-1", "s-111", "claude/garden/s-11"} {
+		if _, _, ok := whole(t, a, key); ok {
+			t.Errorf("Whole(%q) found a transcript, want none", key)
+		}
+	}
+}
+
+func TestWholeOfARemovedFamily(t *testing.T) {
+	a := newArchive(t)
+	appendOK(t, a, "claude/garden/s-111.jsonl", mainHeader, says("one"), nil)
+	if _, err := a.Remove("claude/garden/s-111.jsonl", 1); err != nil {
+		t.Fatal(err)
+	}
+	if tr, lines, ok := whole(t, a, "claude/garden/s-111.jsonl"); ok || lines != nil {
+		t.Errorf("Whole of a removed family returned %+v, %+v; want nothing", tr, lines)
+	}
+}

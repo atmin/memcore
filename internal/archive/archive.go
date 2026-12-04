@@ -6,6 +6,7 @@ package archive
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -563,4 +564,59 @@ func readLines(q querier, id int64) ([]Line, error) {
 		return nil, fmt.Errorf("read the lines of a transcript: %w", err)
 	}
 	return out, nil
+}
+
+// LastLine is one transcript, with the time of its last line that has a time.
+type LastLine struct {
+	Transcript
+	Time string // "" when no line has a time
+}
+
+// LastLines returns each transcript, in the order of their store, with the time of its last line that has a time.
+func (a *Archive) LastLines() ([]LastLine, error) {
+	rows, err := a.db.Query(`SELECT t.id, t.key, t.agent, t.session, t.parent, t.dir, t.source, t.lines,
+		coalesce((SELECT l.time FROM line l WHERE l.transcript = t.id AND l.time != '' ORDER BY l.n DESC LIMIT 1), '')
+		FROM transcript t ORDER BY t.id`)
+	if err != nil {
+		return nil, fmt.Errorf("read the last lines of the transcripts: %w", err)
+	}
+	defer rows.Close()
+	var out []LastLine
+	for rows.Next() {
+		var l LastLine
+		if err := rows.Scan(&l.ID, &l.Key, &l.Agent, &l.Session, &l.Parent, &l.Dir, &l.Source, &l.Lines, &l.Time); err != nil {
+			return nil, fmt.Errorf("read the last lines of the transcripts: %w", err)
+		}
+		out = append(out, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the last lines of the transcripts: %w", err)
+	}
+	return out, nil
+}
+
+// Whole returns the transcript with exactly the key key, and its lines, and false when the archive lacks the key.
+// One read transaction reads both, so a removal or a merge never gives a header and lines of two states.
+func (a *Archive) Whole(key string) (Transcript, []Line, bool, error) {
+	tx, err := a.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Transcript{}, nil, false, fmt.Errorf("read the transcript %s: %w", key, err)
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT `+transcriptColumns+` FROM transcript WHERE key = ?`, key)
+	if err != nil {
+		return Transcript{}, nil, false, fmt.Errorf("read the transcript %s: %w", key, err)
+	}
+	ts, err := scanTranscripts(rows)
+	if err != nil {
+		return Transcript{}, nil, false, fmt.Errorf("read the transcript %s: %w", key, err)
+	}
+	if len(ts) == 0 {
+		return Transcript{}, nil, false, nil
+	}
+	lines, err := readLines(tx, ts[0].ID)
+	if err != nil {
+		return Transcript{}, nil, false, fmt.Errorf("read the transcript %s: %w", key, err)
+	}
+	return ts[0], lines, true, nil
 }
