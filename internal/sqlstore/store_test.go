@@ -722,3 +722,34 @@ func TestWriteAllRollsBackTheSessions(t *testing.T) {
 		t.Errorf("provenance holds %d rows, want none", n)
 	}
 }
+
+// TestRefusesReservedPath checks that a write refuses a path under the reserved prefix -/ of the wiki, and that a
+// forget there and a write beside it pass.
+func TestRefusesReservedPath(t *testing.T) {
+	s := newStore(t)
+	tests := []struct {
+		name  string
+		level string
+	}{
+		{"the level -", "-"},
+		{"a level below -", "-/work"},
+	}
+	for _, tt := range tests {
+		c := first("memory", "fact", "a fact\n")
+		c.Level = tt.level
+		if _, err := s.Write(c); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "-/") {
+			t.Errorf("%s: Write returned %v, want ErrRefused that names -/", tt.name, err)
+		}
+		if _, err := s.WriteAll([]Change{first("memory", "other", "other\n"), c}); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s: WriteAll returned %v, want ErrRefused", tt.name, err)
+		}
+	}
+	if n := count(t, dbOf(t, s), "version"); n != 0 {
+		t.Errorf("the store holds %d versions, want 0", n)
+	}
+	for _, level := range []string{"-a", "a/-", "work"} {
+		c := first("memory", "fact", "a fact\n")
+		c.Level = level
+		write(t, s, c)
+	}
+}

@@ -5,9 +5,13 @@
 package wiki
 
 import (
+	"bytes"
 	"context"
+	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"strconv"
@@ -26,6 +30,9 @@ const Prefix = "/-/"
 // own scripts, loads no remote image, and sends nothing out.
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
+//go:embed static
+var static embed.FS
+
 // ErrNotFound marks an error of the backend for a path that holds nothing. The server answers it with 404.
 var ErrNotFound = errors.New("not found")
 
@@ -38,8 +45,25 @@ type Backend interface {
 
 // Page is the content of one path: a document, or the list of a folder.
 type Page struct {
-	Path string `json:"path"`
-	Text string `json:"text"`
+	Path  string `json:"path"`            // the path, with no leading slash; "" for the root
+	Kind  string `json:"kind"`            // KindDocument or KindFolder
+	Title string `json:"title,omitempty"` // the title of a folder, such as ~/dev
+	Text  string `json:"text"`            // the Markdown of a document, empty for a folder
+	Lines []Line `json:"lines,omitempty"` // the lines of a folder
+}
+
+// The kinds of a page.
+const (
+	KindDocument = "document"
+	KindFolder   = "folder"
+)
+
+// Line is one line of the list of a folder: a document or a folder below it.
+type Line struct {
+	Kind string `json:"kind"` // the kind of the line in an index, such as memories or levels
+	Name string `json:"name"`
+	Path string `json:"path"` // the path of the document or the folder, with no leading slash
+	Text string `json:"text"` // the description
 }
 
 // Server serves the wiki on loopback. It writes nothing.
@@ -146,12 +170,48 @@ func (s *Server) sites(next http.Handler) http.Handler {
 	})
 }
 
-// routes serves the paths of the wiki.
+// routes serves the paths of the wiki. Each path outside the reserved prefix gets the page, which asks for the
+// content of its path under the prefix.
 func (s *Server) routes() http.Handler {
+	files, err := fs.Sub(static, "static")
+	if err != nil {
+		panic(err) // the embedded folder always exists
+	}
 	mux := http.NewServeMux()
+	mux.Handle("GET "+Prefix+"static/", http.StripPrefix(Prefix+"static/", http.FileServerFS(files)))
+	mux.HandleFunc("GET "+Prefix+"api/page", func(w http.ResponseWriter, r *http.Request) {
+		reply(w)(s.Backend.Page(r.Context(), r.URL.Query().Get("path")))
+	})
+	mux.HandleFunc("GET "+Prefix, http.NotFound)
+	mux.HandleFunc("GET /-", http.NotFound)
+	page, err := fs.ReadFile(files, "index.html")
+	if err != nil {
+		panic(err) // the embedded page always exists
+	}
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		fmt.Fprintln(w, "memcore")
+		servePage(w, r, page)
 	})
 	return mux
+}
+
+// servePage sends the page of the wiki. It never redirects by the name of the path, as ServeFileFS does for a path
+// that ends in /index.html, so a document of any name gets the page.
+func servePage(w http.ResponseWriter, r *http.Request, page []byte) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(page))
+}
+
+// reply returns a function that writes a value as JSON, or an error with its status.
+func reply(w http.ResponseWriter) func(any, error) {
+	return func(v any, err error) {
+		switch {
+		case errors.Is(err, ErrNotFound):
+			http.Error(w, err.Error(), http.StatusNotFound)
+		case err != nil:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(v)
+		}
+	}
 }

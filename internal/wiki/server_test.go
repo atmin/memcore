@@ -3,10 +3,12 @@ package wiki
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -169,5 +171,102 @@ func TestOptionsStar(t *testing.T) {
 	}
 	if resp.Header.Get("Content-Security-Policy") != CSP || resp.Header.Get("X-Frame-Options") != "DENY" {
 		t.Errorf("OPTIONS * lacks the headers of the design: %v", resp.Header)
+	}
+}
+
+// get sends a GET of a page of the wiki itself, and returns the recorded answer.
+func get(t *testing.T, s *Server, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest("GET", "http://localhost:6362"+target, nil)
+	r.Host = "localhost:6362"
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+// wantPage checks that an answer is the page of the wiki.
+func wantPage(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") || !strings.Contains(w.Body.String(), `<script src="/-/static/wiki.js" defer></script>`) {
+		t.Errorf("the answer is no page of the wiki: %d %s\n%s", w.Code, w.Header().Get("Content-Type"), w.Body)
+	}
+}
+
+// wantJSON decodes a JSON answer into a page.
+func wantJSON(t *testing.T, w *httptest.ResponseRecorder) Page {
+	t.Helper()
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("the answer is no JSON: %d %s\n%s", w.Code, w.Header().Get("Content-Type"), w.Body)
+	}
+	var p Page
+	if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+var testPages = map[string]Page{
+	"":                           {Path: "", Kind: KindFolder, Title: "~", Lines: []Line{{Kind: "levels", Name: "work", Path: "work", Text: "Read when you work."}}},
+	"work":                       {Path: "work", Kind: KindFolder, Title: "~/work", Lines: []Line{{Kind: "memories", Name: "fact", Path: "work/memories/fact.md", Text: "Read when you need a fact."}}},
+	"work/memories":              {Path: "work/memories", Kind: KindFolder, Title: "work/memories", Lines: []Line{{Kind: "memories", Name: "fact", Path: "work/memories/fact.md"}}},
+	"work/memories/fact.md":      {Path: "work/memories/fact.md", Kind: KindDocument, Text: "---\nname: fact\n---\n\nA fact.\n"},
+	"work/notes/a b/c d.md":      {Path: "work/notes/a b/c d.md", Kind: KindDocument, Text: "A note.\n"},
+	"work/notes/ideas":           {Path: "work/notes/ideas", Kind: KindFolder, Title: "work/notes/ideas"},
+	"app/memories/thing.md":      {Path: "app/memories/thing.md", Kind: KindDocument, Text: "A thing.\n"},
+	"work/memories/other.md":     {Path: "work/memories/other.md", Kind: KindDocument, Text: "See [fact](fact.md).\n"},
+	"work/skills/web/index.html": {Path: "work/skills/web/index.html", Kind: KindDocument, Text: "<p>A page of a skill.</p>\n"},
+	"work/memories/empty.md":     {Path: "work/memories/empty.md", Kind: KindDocument, Text: ""},
+}
+
+func TestDocument(t *testing.T) {
+	s := testServer(fakeBackend{pages: testPages})
+	// A document named index.html gets the page too, with no redirect.
+	for _, target := range []string{"/work/memories/fact.md", "/work/notes/a%20b/c%20d.md", "/app/memories/thing.md", "/work/skills/web/index.html", "/index.html"} {
+		wantPage(t, get(t, s, target))
+	}
+	// An empty document still carries its text, so the page renders it.
+	if w := get(t, s, "/-/api/page?path=work/memories/empty.md"); !strings.Contains(w.Body.String(), `"text":""`) {
+		t.Errorf("an empty document carries no text: %s", w.Body)
+	}
+	for p, want := range map[string]string{"work/memories/fact.md": "A fact.", "work/notes/a b/c d.md": "A note.", "app/memories/thing.md": "A thing."} {
+		got := wantJSON(t, get(t, s, "/-/api/page?path="+url.QueryEscape(p)))
+		if got.Kind != KindDocument || got.Path != p || !strings.Contains(got.Text, want) {
+			t.Errorf("the content of %s is %+v, want a document with %q", p, got, want)
+		}
+	}
+	if w := get(t, s, "/-/api/page?path=work/memories/missing.md"); w.Code != 404 {
+		t.Errorf("a missing document got %d, want 404", w.Code)
+	}
+	// The page and its files come from the server itself, under the reserved prefix.
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/wiki.css", "/-/static/icon.svg", "/-/static/vendor/marked.umd.js", "/-/static/vendor/purify.min.js"} {
+		if w := get(t, s, f); w.Code != 200 {
+			t.Errorf("%s got %d, want 200", f, w.Code)
+		}
+	}
+	for _, f := range []string{"/-/", "/-", "/-/nothing", "/-/static/missing.js"} {
+		if w := get(t, s, f); w.Code != 404 {
+			t.Errorf("%s got %d, want 404", f, w.Code)
+		}
+	}
+}
+
+func TestFolder(t *testing.T) {
+	s := testServer(fakeBackend{pages: testPages})
+	for _, target := range []string{"/work", "/work/", "/work/memories", "/work/notes/ideas/"} {
+		wantPage(t, get(t, s, target))
+	}
+	got := wantJSON(t, get(t, s, "/-/api/page?path=work"))
+	if got.Kind != KindFolder || got.Title != "~/work" || len(got.Lines) != 1 || got.Lines[0].Path != "work/memories/fact.md" {
+		t.Errorf("the content of work is %+v, want the folder with its line", got)
+	}
+}
+
+func TestRoot(t *testing.T) {
+	s := testServer(fakeBackend{pages: testPages})
+	wantPage(t, get(t, s, "/"))
+	got := wantJSON(t, get(t, s, "/-/api/page?path="))
+	if got.Kind != KindFolder || got.Title != "~" || len(got.Lines) != 1 || got.Lines[0].Kind != "levels" {
+		t.Errorf("the content of the root is %+v, want the folder of the root", got)
 	}
 }

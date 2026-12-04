@@ -1,0 +1,128 @@
+package commands
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/atmin/memcore/internal/wiki"
+)
+
+// wikiTree imports a tree with a document of each kind of path of the wiki, and returns the folder of the store.
+func wikiTree(t *testing.T) string {
+	t.Helper()
+	newHome(t)
+	dir := sqlEnv(t)
+	tree := t.TempDir()
+	writeT(t, tree, "work/memories/fact.md", memoryText("fact", "Read when you need a fact.", "A fact."))
+	writeT(t, tree, "work/plans/build.md", "---\nname: build\ndescription: \"Read when you build.\"\n---\n\n# Build\n\nBuild it.\n")
+	writeT(t, tree, "work/notes/ideas/README.md", "---\nname: ideas\ndescription: Read when you have an idea.\n---\n\n# notes/ideas in ~/work\n")
+	writeT(t, tree, "work/notes/ideas/wiki.md", "---\nname: wiki\ndescription: \"Read when you think of the wiki.\"\n---\n\n# Wiki\n\nAn idea.\n")
+	writeT(t, tree, "memories/root.md", memoryText("root", "Read when you need the root.", "The root."))
+	writeT(t, tree, "tools/bin/helper.sh", "#!/bin/sh\necho help\n")
+	importT(t, tree)
+	return dir
+}
+
+func TestWikiBackend(t *testing.T) {
+	wikiTree(t)
+	tests := []struct {
+		name  string
+		path  string
+		kind  string
+		title string
+		text  string   // a text of the document
+		lines []string // the paths of the lines of the folder
+	}{
+		{"a document", "work/memories/fact.md", wiki.KindDocument, "", "A fact.", nil},
+		{"a document in a topic folder", "work/notes/ideas/wiki.md", wiki.KindDocument, "", "An idea.", nil},
+		{"a level", "work", wiki.KindFolder, "~/work", "", []string{"work/memories/fact.md", "work/plans/build.md", "work/notes/ideas"}},
+		{"the index of a level", "work/README.md", wiki.KindFolder, "~/work", "", []string{"work/memories/fact.md", "work/plans/build.md", "work/notes/ideas"}},
+		{"a kind folder", "work/plans", wiki.KindFolder, "work/plans", "", []string{"work/plans/build.md"}},
+		{"a kind folder with a topic folder", "work/notes", wiki.KindFolder, "work/notes", "", []string{"work/notes/ideas"}},
+		{"a topic folder", "work/notes/ideas", wiki.KindFolder, "work/notes/ideas", "", []string{"work/notes/ideas/wiki.md"}},
+		{"the index of a topic folder", "work/notes/ideas/README.md", wiki.KindFolder, "work/notes/ideas", "", []string{"work/notes/ideas/wiki.md"}},
+		{"the root", "", wiki.KindFolder, "~", "", []string{"memories/root.md", "tools", "work"}},
+		{"a level with only a helper", "tools", wiki.KindFolder, "~/tools", "", nil},
+		{"a kind folder of the root", "memories", wiki.KindFolder, "memories", "", []string{"memories/root.md"}},
+	}
+	b := WikiBackend()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := b.Page(context.Background(), tt.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Path != tt.path && !(strings.HasSuffix(tt.path, "/README.md") && got.Path == strings.TrimSuffix(tt.path, "/README.md")) {
+				t.Errorf("the path is %q, want %q", got.Path, tt.path)
+			}
+			if got.Kind != tt.kind || got.Title != tt.title {
+				t.Errorf("the page is a %s with the title %q, want a %s with %q", got.Kind, got.Title, tt.kind, tt.title)
+			}
+			if !strings.Contains(got.Text, tt.text) {
+				t.Errorf("the text lacks %q:\n%s", tt.text, got.Text)
+			}
+			var paths []string
+			for _, l := range got.Lines {
+				paths = append(paths, l.Path)
+			}
+			for _, want := range tt.lines {
+				if !slices.Contains(paths, want) {
+					t.Errorf("the lines %v lack %s", paths, want)
+				}
+			}
+			if len(paths) != len(tt.lines) {
+				t.Errorf("the lines are %v, want %v", paths, tt.lines)
+			}
+		})
+	}
+	for _, p := range []string{"work/memories/missing.md", "missing", "work/plans/missing", "work/skills", "work/notes/missing", "../work", "/work", "work/", "-/x"} {
+		if _, err := b.Page(context.Background(), p); !errors.Is(err, wiki.ErrNotFound) {
+			t.Errorf("the path %q gave %v, want wiki.ErrNotFound", p, err)
+		}
+	}
+}
+
+func TestWikiForgottenDocument(t *testing.T) {
+	wikiTree(t)
+	if out, err := run(t, t.TempDir(), "", "forget", "work/memories/fact.md", "--reason", "A test."); err != nil {
+		t.Fatalf("forget: %v\n%s", err, out)
+	}
+	if _, err := WikiBackend().Page(context.Background(), "work/memories/fact.md"); !errors.Is(err, wiki.ErrNotFound) {
+		t.Errorf("a forgotten document gave %v, want wiki.ErrNotFound", err)
+	}
+}
+
+func TestWikiNameLinks(t *testing.T) {
+	newHome(t)
+	sqlEnv(t)
+	tree := t.TempDir()
+	writeT(t, tree, "memories/fact.md", memoryText("fact", "Read when you need a fact of the root.", "The root fact."))
+	writeT(t, tree, "work/memories/fact.md", memoryText("fact", "Read when you need a fact.", "A fact."))
+	writeT(t, tree, "work/memories/other.md", memoryText("other", "Read when you need another fact.", "Another fact."))
+	writeT(t, tree, "work/app/memories/user.md", memoryText("user", "Read when you need the user.",
+		"See [[fact]], [[ other ]] and [[nobody]]. Code `[[fact]]` stays."))
+	writeT(t, tree, "home/memories/note.md", memoryText("note", "Read when you need a note.", "See [[fact]] and [[user]] and [[sharp]]."))
+	writeT(t, tree, "c#?%/memories/sharp.md", memoryText("sharp", "Read when you need a sharp name.", "A sharp name."))
+	importT(t, tree)
+	tests := []struct {
+		path string
+		want []string
+	}{
+		{"work/app/memories/user.md", []string{"[fact](</work/memories/fact.md>)", "[other](</work/memories/other.md>)", "[[nobody]]", "`[[fact]]`"}},
+		{"home/memories/note.md", []string{"[fact](</memories/fact.md>)", "[user](</work/app/memories/user.md>)", "[sharp](</c%23%3F%25/memories/sharp.md>)"}},
+	}
+	for _, tt := range tests {
+		got, err := WikiBackend().Page(context.Background(), tt.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range tt.want {
+			if !strings.Contains(got.Text, want) {
+				t.Errorf("the text of %s lacks %q:\n%s", tt.path, want, got.Text)
+			}
+		}
+	}
+}
