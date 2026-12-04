@@ -126,3 +126,35 @@ func TestWikiNameLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestWikiSearch(t *testing.T) {
+	wikiTree(t)
+	tests := []struct {
+		words []string
+		hits  []string
+	}{
+		{[]string{"a fact."}, []string{"work/memories/fact.md"}},
+		{[]string{"WIKI", "an idea."}, []string{"work/notes/ideas/wiki.md"}},
+		{[]string{"read", "when"}, []string{"memories/root.md", "work/memories/fact.md", "work/plans/build.md", "work/notes/ideas/wiki.md", "work/notes/ideas/README.md"}},
+		{[]string{"nothing"}, nil},
+	}
+	for _, tt := range tests {
+		got, err := WikiBackend().Search(context.Background(), tt.words)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var paths []string
+		for _, h := range got {
+			paths = append(paths, h.Path)
+			if !slices.ContainsFunc(tt.words, func(w string) bool { return strings.Contains(strings.ToLower(h.Text), strings.ToLower(w)) }) {
+				t.Errorf("the hit %s of %q has the line %q, which holds no word", h.Path, tt.words, h.Text)
+			}
+		}
+		slices.Sort(paths)
+		want := slices.Clone(tt.hits)
+		slices.Sort(want)
+		if !slices.Equal(paths, want) {
+			t.Errorf("the search %q found %v, want %v", tt.words, paths, want)
+		}
+	}
+}

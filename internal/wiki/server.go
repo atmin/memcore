@@ -41,6 +41,19 @@ type Backend interface {
 	// Page returns the content at the path p of the store, as the page shows it. p has no leading slash, and ""
 	// is the root.
 	Page(ctx context.Context, p string) (Page, error)
+	// Search returns each document that holds every word, without regard to case. A word may hold spaces.
+	Search(ctx context.Context, words []string) ([]Hit, error)
+}
+
+// Hits are the documents that a search found.
+type Hits struct {
+	Hits []Hit `json:"hits"`
+}
+
+// Hit is a document that holds every word of a search.
+type Hit struct {
+	Path string `json:"path"` // the path of the document, with no leading slash
+	Text string `json:"text"` // the first line that matches
 }
 
 // Page is the content of one path: a document, or the list of a folder.
@@ -182,12 +195,27 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET "+Prefix+"api/page", func(w http.ResponseWriter, r *http.Request) {
 		reply(w)(s.Backend.Page(r.Context(), r.URL.Query().Get("path")))
 	})
+	mux.HandleFunc("GET "+Prefix+"api/search", func(w http.ResponseWriter, r *http.Request) {
+		words := Words(r.URL.Query().Get("q"))
+		if len(words) == 0 {
+			reply(w)(Hits{Hits: []Hit{}}, nil)
+			return
+		}
+		hits, err := s.Backend.Search(r.Context(), words)
+		if hits == nil {
+			hits = []Hit{}
+		}
+		reply(w)(Hits{Hits: hits}, err)
+	})
 	mux.HandleFunc("GET "+Prefix, http.NotFound)
 	mux.HandleFunc("GET /-", http.NotFound)
 	page, err := fs.ReadFile(files, "index.html")
 	if err != nil {
 		panic(err) // the embedded page always exists
 	}
+	mux.HandleFunc("GET "+Prefix+"search", func(w http.ResponseWriter, r *http.Request) {
+		servePage(w, r, page)
+	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		servePage(w, r, page)
 	})
@@ -213,5 +241,31 @@ func reply(w http.ResponseWriter) func(any, error) {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(v)
 		}
+	}
+}
+
+// Words splits the text of a search into its words, as search --memory takes them: a text in double quotes is one
+// word with its spaces, and a quote with no end runs to the end of the text.
+func Words(q string) []string {
+	var words []string
+	for {
+		q = strings.TrimSpace(q)
+		if q == "" {
+			return words
+		}
+		if rest, ok := strings.CutPrefix(q, `"`); ok {
+			phrase, after, _ := strings.Cut(rest, `"`)
+			if phrase = strings.TrimSpace(phrase); phrase != "" {
+				words = append(words, phrase)
+			}
+			q = after
+			continue
+		}
+		i := strings.IndexAny(q, " \t\n\r\"")
+		if i < 0 {
+			return append(words, q)
+		}
+		words = append(words, q[:i])
+		q = q[i:]
 	}
 }

@@ -298,3 +298,22 @@ func wikiHref(p string) string {
 	}
 	return "/" + strings.Join(parts, "/")
 }
+
+// Search returns each shown document of the store that holds every word, as search --memory finds it, with its
+// first line that matches.
+func (wikiBackend) Search(_ context.Context, words []string) ([]wiki.Hit, error) {
+	s, err := openStore()
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	hits, err := memoryHits(s, words)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]wiki.Hit, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, wiki.Hit{Path: h.path, Text: cutText(h.line)})
+	}
+	return out, nil
+}

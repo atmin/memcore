@@ -9,13 +9,28 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// fakeBackend answers from fixed pages, and records nothing.
+// fakeBackend answers from fixed pages, and records the words of each search.
 type fakeBackend struct {
-	pages map[string]Page
+	pages    map[string]Page
+	searches *[][]string
+}
+
+func (b fakeBackend) Search(_ context.Context, words []string) ([]Hit, error) {
+	if b.searches != nil {
+		*b.searches = append(*b.searches, words)
+	}
+	var hits []Hit
+	for _, p := range b.pages {
+		if p.Kind == KindDocument && strings.Contains(p.Text, strings.Join(words, " ")) {
+			hits = append(hits, Hit{Path: p.Path, Text: p.Text})
+		}
+	}
+	return hits, nil
 }
 
 func (b fakeBackend) Page(_ context.Context, p string) (Page, error) {
@@ -268,5 +283,49 @@ func TestRoot(t *testing.T) {
 	got := wantJSON(t, get(t, s, "/-/api/page?path="))
 	if got.Kind != KindFolder || got.Title != "~" || len(got.Lines) != 1 || got.Lines[0].Kind != "levels" {
 		t.Errorf("the content of the root is %+v, want the folder of the root", got)
+	}
+}
+
+func TestSearch(t *testing.T) {
+	var searches [][]string
+	s := testServer(fakeBackend{pages: testPages, searches: &searches})
+	wantPage(t, get(t, s, "/-/search"))
+	wantPage(t, get(t, s, "/-/search?q=fact"))
+	tests := []struct {
+		q     string
+		words []string
+		hits  []string
+	}{
+		{"A fact.", []string{"A", "fact."}, []string{"work/memories/fact.md"}},
+		{`"A fact."`, []string{"A fact."}, []string{"work/memories/fact.md"}},
+		{`  note  `, []string{"note"}, []string{"work/notes/a b/c d.md"}},
+		{`A "a b`, []string{"A", "a b"}, nil},
+	}
+	for _, tt := range tests {
+		searches = nil
+		w := get(t, s, "/-/api/search?q="+url.QueryEscape(tt.q))
+		if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" {
+			t.Fatalf("the search %q got %d %s", tt.q, w.Code, w.Body)
+		}
+		var got Hits
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(searches) != 1 || !slices.Equal(searches[0], tt.words) {
+			t.Errorf("the search %q asked the backend for %q, want %q", tt.q, searches, tt.words)
+		}
+		var paths []string
+		for _, h := range got.Hits {
+			paths = append(paths, h.Path)
+		}
+		if !slices.Equal(paths, tt.hits) {
+			t.Errorf("the search %q found %v, want %v", tt.q, paths, tt.hits)
+		}
+	}
+	// A search with no word asks the backend nothing, and finds nothing.
+	searches = nil
+	w := get(t, s, "/-/api/search?q=%20")
+	if w.Code != 200 || len(searches) != 0 || !strings.Contains(w.Body.String(), `"hits":[]`) {
+		t.Errorf("an empty search got %d %s, and asked the backend %d times", w.Code, w.Body, len(searches))
 	}
 }

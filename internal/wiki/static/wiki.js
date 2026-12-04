@@ -213,7 +213,42 @@
   // pages are the pages of memcore itself, under the reserved prefix: memcore://app/<name>.
   const pages = {};
 
-  window.memcoreWiki = { el, main, crumbs, schemeLink, fail, hrefOf, pages };
+  // pages.search searches the documents for the words of q in the address. Enter changes the address, so the back
+  // button and a bookmark keep each search. The page has no form, because the policy allows no form action.
+  pages.search = async function () {
+    document.title = "Search - memcore";
+    const q = new URLSearchParams(location.search).get("q") || "";
+    const input = el("input", { type: "search", placeholder: 'Words that a document holds, or "a phrase"', "aria-label": "Search the documents", autofocus: "" });
+    input.value = q;
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") location.assign("/-/search?q=" + encodeURIComponent(input.value));
+    });
+    const results = el("div", {});
+    main.replaceChildren(el("h1", {}, "Search"), input, results);
+    input.focus();
+    schemeLink("memcore://app/search");
+    if (!q.trim()) return;
+    let resp;
+    try {
+      resp = await fetch("/-/api/search?q=" + encodeURIComponent(q));
+    } catch (e) {
+      results.replaceChildren(el("p", { class: "muted" }, "The wiki does not answer: memcore ui starts it."));
+      return;
+    }
+    if (!resp.ok) {
+      results.replaceChildren(el("p", { class: "muted" }, `The search failed: ${await resp.text()}`));
+      return;
+    }
+    const { hits } = await resp.json();
+    if (hits.length === 0) {
+      results.replaceChildren(el("p", { class: "muted" }, "No results"));
+      return;
+    }
+    results.replaceChildren(
+      el("p", { class: "muted" }, hits.length === 1 ? "1 document" : `${hits.length} documents`),
+      el("ul", { class: "hits" }, hits.map((h) => el("li", {}, el("a", { class: "mono", href: hrefOf(h.path) }, h.path), el("div", { class: "muted" }, h.text))))
+    );
+  };
 
   document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("scheme").addEventListener("click", stayInTab);
