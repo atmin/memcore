@@ -154,7 +154,7 @@ func TestRememberRefusesAStoreInConflict(t *testing.T) {
 func TestRememberRunsNoGit(t *testing.T) {
 	home := newHome(t)
 	app := mkdirT(t, filepath.Join(home, "dev", "app"))
-	gitT(t, app, "init", "-q", "-b", "main")
+	mkdirT(t, filepath.Join(app, ".git"))
 	sqlEnv(t)
 	importT(t, writeTree(t, eachKind))
 	tmp := emptyTmp(t)

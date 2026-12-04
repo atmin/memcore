@@ -283,88 +283,6 @@ func TestApplySettings(t *testing.T) {
 	})
 }
 
-func TestSettingsSafety(t *testing.T) {
-	t.Run("a hook with a matcher does not count", func(t *testing.T) {
-		in := `{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"'` + exe + `' hook session-start"}]}]}}`
-		tree, err := parseSettings([]byte(in))
-		if err != nil {
-			t.Fatal(err)
-		}
-		add := claudeChanges(tree, "", denyRules("/home/a/.memcore", "/home/a", "accept", "purge", "ui"), exe, false)
-		if len(add.Hooks) != 5 {
-			t.Errorf("hooks added = %v, want all five: a hook for startup alone misses the other sources", add.Hooks)
-		}
-	})
-
-	t.Run("a tool hook for every tool does not count", func(t *testing.T) {
-		in := `{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"'` + exe + `' hook tool"}]}]}}`
-		tree, err := parseSettings([]byte(in))
-		if err != nil {
-			t.Fatal(err)
-		}
-		add := claudeChanges(tree, "", denyRules("/home/a/.memcore", "/home/a", "accept", "purge", "ui"), exe, false)
-		if len(add.Hooks) != 5 {
-			t.Errorf("hooks added = %v, want all five: the matcher of the tool hooks is Bash|Read|Grep", add.Hooks)
-		}
-	})
-
-	home := newHome(t)
-	repo := mkdirT(t, filepath.Join(home, ".memcore")) // the folder of the store, which holds the record
-	settings := filepath.Join(home, ".claude", "settings.json")
-	setup := func(t *testing.T, mode os.FileMode) {
-		writeT(t, filepath.Dir(settings), "settings.json", "{\n  \"theme\": \"dark\"\n}\n")
-		if err := os.Chmod(settings, mode); err != nil {
-			t.Fatal(err)
-		}
-	}
-	apply := func(confirm func(string) (bool, error)) (string, error) {
-		tree, err := readSettings(settings)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var out strings.Builder
-		err = applySettings(Env{Dir: home, Out: &out, Confirm: confirm}, repo, settings, tree, claudeChanges(tree, "", denyRules(repo, home, "accept", "purge", "ui"), exe, false))
-		return out.String(), err
-	}
-
-	t.Run("a change while you answer stops the write", func(t *testing.T) {
-		setup(t, 0o644)
-		_, err := apply(func(string) (bool, error) {
-			writeT(t, filepath.Dir(settings), "settings.json", "{\n  \"theme\": \"light\"\n}\n")
-			return true, nil
-		})
-		if err == nil || !strings.Contains(err.Error(), "changed") {
-			t.Errorf("error = %v, want a refusal of settings that changed", err)
-		}
-		if got := readT(t, settings); !strings.Contains(got, "light") || strings.Contains(got, "hook") {
-			t.Errorf("settings =\n%s\nwant your change, and nothing of init", got)
-		}
-	})
-
-	t.Run("the copy of private settings stays private", func(t *testing.T) {
-		os.RemoveAll(filepath.Join(repo, "init"))
-		setup(t, 0o600)
-		if _, err := apply(answer(true, new(string))); err != nil {
-			t.Fatal(err)
-		}
-		kept, _ := filepath.Glob(filepath.Join(repo, "init", "settings-*.json"))
-		if len(kept) != 1 {
-			t.Fatalf("kept = %v", kept)
-		}
-		if info, err := os.Stat(kept[0]); err != nil || info.Mode().Perm() != 0o600 {
-			t.Errorf("the copy has mode %v, want 0600", info.Mode().Perm())
-		}
-	})
-
-	t.Run("an external diff tool does not hide the diff", func(t *testing.T) {
-		t.Setenv("GIT_EXTERNAL_DIFF", "true")
-		diff, err := settingsDiff([]byte("{}\n"), []byte("{\n  \"a\": 1\n}\n"), "settings.json")
-		if err != nil || !strings.Contains(diff, `+  "a": 1`) {
-			t.Errorf("diff = %q, %v", diff, err)
-		}
-	})
-}
-
 func TestUndoSettings(t *testing.T) {
 	original := "{\n  \"theme\": \"dark\"\n}\n"
 	tests := []struct {
@@ -576,4 +494,85 @@ func readSettings(p string) (*jsonNode, error) {
 		return nil, err
 	}
 	return parseSettings(b)
+}
+
+func TestSettingsSafety(t *testing.T) {
+	t.Run("a hook with a matcher does not count", func(t *testing.T) {
+		in := `{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"'` + exe + `' hook session-start"}]}]}}`
+		tree, err := parseSettings([]byte(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		add := claudeChanges(tree, "", denyRules("/home/a/.memcore", "/home/a", "accept", "purge", "ui"), exe, false)
+		if len(add.Hooks) != 5 {
+			t.Errorf("hooks added = %v, want all five: a hook for startup alone misses the other sources", add.Hooks)
+		}
+	})
+
+	t.Run("a tool hook for every tool does not count", func(t *testing.T) {
+		in := `{"hooks":{"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"'` + exe + `' hook tool"}]}]}}`
+		tree, err := parseSettings([]byte(in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		add := claudeChanges(tree, "", denyRules("/home/a/.memcore", "/home/a", "accept", "purge", "ui"), exe, false)
+		if len(add.Hooks) != 5 {
+			t.Errorf("hooks added = %v, want all five: the matcher of the tool hooks is Bash|Read|Grep", add.Hooks)
+		}
+	})
+
+	home := newHome(t)
+	repo := mkdirT(t, filepath.Join(home, ".memcore")) // the folder of the store, which holds the record
+	settings := filepath.Join(home, ".claude", "settings.json")
+	setup := func(t *testing.T, mode os.FileMode) {
+		writeT(t, filepath.Dir(settings), "settings.json", "{\n  \"theme\": \"dark\"\n}\n")
+		if err := os.Chmod(settings, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply := func(confirm func(string) (bool, error)) (string, error) {
+		tree, err := readSettings(settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		err = applySettings(Env{Dir: home, Out: &out, Confirm: confirm}, repo, settings, tree, claudeChanges(tree, "", denyRules(repo, home, "accept", "purge", "ui"), exe, false))
+		return out.String(), err
+	}
+
+	t.Run("a change while you answer stops the write", func(t *testing.T) {
+		setup(t, 0o644)
+		_, err := apply(func(string) (bool, error) {
+			writeT(t, filepath.Dir(settings), "settings.json", "{\n  \"theme\": \"light\"\n}\n")
+			return true, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "changed") {
+			t.Errorf("error = %v, want a refusal of settings that changed", err)
+		}
+		if got := readT(t, settings); !strings.Contains(got, "light") || strings.Contains(got, "hook") {
+			t.Errorf("settings =\n%s\nwant your change, and nothing of init", got)
+		}
+	})
+
+	t.Run("the copy of private settings stays private", func(t *testing.T) {
+		os.RemoveAll(filepath.Join(repo, "init"))
+		setup(t, 0o600)
+		if _, err := apply(answer(true, new(string))); err != nil {
+			t.Fatal(err)
+		}
+		kept, _ := filepath.Glob(filepath.Join(repo, "init", "settings-*.json"))
+		if len(kept) != 1 {
+			t.Fatalf("kept = %v", kept)
+		}
+		if info, err := os.Stat(kept[0]); err != nil || info.Mode().Perm() != 0o600 {
+			t.Errorf("the copy has mode %v, want 0600", info.Mode().Perm())
+		}
+	})
+
+	t.Run("the diff is in the unified format", func(t *testing.T) {
+		want := "--- settings.json\n+++ settings.json, after the change\n@@ -1 +1,3 @@\n-{}\n+{\n+  \"a\": 1\n+}\n"
+		if diff := settingsDiff([]byte("{}\n"), []byte("{\n  \"a\": 1\n}\n"), "settings.json"); diff != want {
+			t.Errorf("diff =\n%s\nwant\n%s", diff, want)
+		}
+	})
 }

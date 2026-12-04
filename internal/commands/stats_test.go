@@ -1,13 +1,8 @@
 package commands
 
 import (
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
-
-	"github.com/atmin/memcore/internal/store"
 )
 
 // statsNow is the time of the call in the tests of stats.
@@ -26,18 +21,6 @@ func setClock(t *testing.T, now time.Time) {
 	old := clock
 	clock = func() time.Time { return now }
 	t.Cleanup(func() { clock = old })
-}
-
-// writeLog replaces the use log of a memory repo with lines.
-func writeLog(t *testing.T, repo string, lines ...string) {
-	t.Helper()
-	text := strings.Join(lines, "\n")
-	if text != "" {
-		text += "\n"
-	}
-	if err := os.WriteFile(filepath.Join(store.StateDir(repo), "log.jsonl"), []byte(text), 0o644); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestContextAverages(t *testing.T) {
@@ -60,14 +43,4 @@ func TestContextAverages(t *testing.T) {
 			}
 		})
 	}
-}
-
-// facts builds the facts of commits for a test: a subject, then changes as "<status> <path>".
-func factOf(subject string, changes ...string) fact {
-	f := fact{subject: subject}
-	for _, c := range changes {
-		status, p, _ := strings.Cut(c, " ")
-		f.changes = append(f.changes, fileStatus{status, p})
-	}
-	return f
 }

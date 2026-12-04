@@ -2,25 +2,11 @@ package commands
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 )
 
 func memoryText(name, description, body string) string {
 	return fmt.Sprintf("---\nname: %s\ndescription: %q\ntype: feedback\nsessions: []\n---\n\n%s\n", name, description, body)
-}
-
-// head returns the subject of the last commit.
-func head(t *testing.T, repo string) string {
-	t.Helper()
-	return strings.TrimSpace(gitT(t, repo, "log", "-1", "--format=%s"))
-}
-
-func clean(t *testing.T, repo string) {
-	t.Helper()
-	if got := strings.TrimSpace(gitT(t, repo, "status", "--porcelain")); got != "" {
-		t.Errorf("status = %q, want clean", got)
-	}
 }
 
 func TestBudgetWarning(t *testing.T) {

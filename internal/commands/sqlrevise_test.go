@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -251,34 +252,6 @@ func TestReviseAddsTheSession(t *testing.T) {
 	}
 }
 
-func TestReviseRunsNoGit(t *testing.T) {
-	home := newHome(t)
-	app := mkdirT(t, home+"/dev/app")
-	gitT(t, app, "init", "-q", "-b", "main")
-	sqlEnv(t)
-	importT(t, writeTree(t, eachKind))
-	if out, err := run(t, app, memoryText("fact", "Read when you need the fact.", "A fact."), "remember"); err != nil {
-		t.Fatalf("remember: %v\n%s", err, out)
-	}
-	tmp := emptyTmp(t)
-	marker := markerGit(t)
-
-	for _, c := range []struct {
-		stdin, arg string
-		ok         bool
-	}{
-		{memoryText("fact", "Read when you need the fact.", "Another fact."), "fact", true},
-		{memoryText("fact", "Read when you need the fact.", "Another fact."), "dev/app/memories/fact.md", true},
-		{memoryText("fact", "Read when you need the fact.", "See [x](none.md)."), "fact", false},
-	} {
-		out, err := run(t, app, c.stdin, "revise", c.arg, "--reason", "A test.")
-		if (err == nil) != c.ok {
-			t.Errorf("revise %s: %v\n%s", c.arg, err, out)
-		}
-	}
-	wantNoGit(t, marker, tmp)
-}
-
 func TestReviseEndsAConflictOfForgets(t *testing.T) {
 	home := newHome(t)
 	dir := sqlEnv(t)
@@ -376,4 +349,32 @@ func TestReviseCases(t *testing.T) {
 			runCase(t, base, c)
 		})
 	}
+}
+
+func TestReviseRunsNoGit(t *testing.T) {
+	home := newHome(t)
+	app := mkdirT(t, home+"/dev/app")
+	mkdirT(t, filepath.Join(app, ".git"))
+	sqlEnv(t)
+	importT(t, writeTree(t, eachKind))
+	if out, err := run(t, app, memoryText("fact", "Read when you need the fact.", "A fact."), "remember"); err != nil {
+		t.Fatalf("remember: %v\n%s", err, out)
+	}
+	tmp := emptyTmp(t)
+	marker := markerGit(t)
+
+	for _, c := range []struct {
+		stdin, arg string
+		ok         bool
+	}{
+		{memoryText("fact", "Read when you need the fact.", "Another fact."), "fact", true},
+		{memoryText("fact", "Read when you need the fact.", "Another fact."), "dev/app/memories/fact.md", true},
+		{memoryText("fact", "Read when you need the fact.", "See [x](none.md)."), "fact", false},
+	} {
+		out, err := run(t, app, c.stdin, "revise", c.arg, "--reason", "A test.")
+		if (err == nil) != c.ok {
+			t.Errorf("revise %s: %v\n%s", c.arg, err, out)
+		}
+	}
+	wantNoGit(t, marker, tmp)
 }

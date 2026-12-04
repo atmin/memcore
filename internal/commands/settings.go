@@ -13,8 +13,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/atmin/memcore/internal/store"
 )
 
 // jsonNode is one JSON value that keeps the order of its keys and each number as written. So an edit of the
@@ -340,11 +338,7 @@ func applySettings(env Env, state, settings string, tree *jsonNode, add initReco
 		return fmt.Errorf("read the settings %s: %w", settings, err)
 	}
 	updated := tree.encode()
-	diff, err := settingsDiff(old, updated, tilde(settings))
-	if err != nil {
-		return err
-	}
-	fmt.Fprint(env.Out, diff)
+	fmt.Fprint(env.Out, settingsDiff(old, updated, tilde(settings)))
 	if env.Confirm == nil {
 		return errors.New("change the settings: no terminal to ask at")
 	}
@@ -409,30 +403,10 @@ func writeAtomic(p string, content []byte) error {
 	return nil
 }
 
-// settingsDiff is the diff of two versions of the settings, from git diff --no-index, under one label.
-func settingsDiff(old, updated []byte, label string) (string, error) {
-	dir, err := os.MkdirTemp("", "memcore-settings-")
-	if err != nil {
-		return "", fmt.Errorf("compare the settings: %w", err)
-	}
-	defer os.RemoveAll(dir)
-	a, b := filepath.Join(dir, "a.json"), filepath.Join(dir, "b.json")
-	if err := os.WriteFile(a, old, 0o600); err != nil {
-		return "", fmt.Errorf("compare the settings: %w", err)
-	}
-	if err := os.WriteFile(b, updated, 0o600); err != nil {
-		return "", fmt.Errorf("compare the settings: %w", err)
-	}
-	// git diff exits 1 when the files differ, so only output without a hunk is an error.
-	out, err := store.Git(dir, "diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--", a, b)
-	i := strings.Index(out, "\n@@")
-	if i < 0 {
-		if err != nil {
-			return "", fmt.Errorf("compare the settings: %w", err)
-		}
-		return "", nil
-	}
-	return "--- " + label + "\n+++ " + label + ", after the change\n" + out[i+1:], nil
+// settingsDiff is the diff of two versions of the settings in the unified format, under one label, or "" when
+// they are equal.
+func settingsDiff(old, updated []byte, label string) string {
+	return unified(label, label+", after the change", splitLines(string(old)), splitLines(string(updated)))
 }
 
 // merge adds the additions to the record, each once. The first value of autoMemoryEnabled stays.
@@ -592,11 +566,7 @@ func undoSettings(env Env, state, settings string) error {
 		}
 		return keptHooks(settings, tree)
 	}
-	diff, err := settingsDiff(old, updated, tilde(settings))
-	if err != nil {
-		return err
-	}
-	fmt.Fprint(env.Out, diff)
+	fmt.Fprint(env.Out, settingsDiff(old, updated, tilde(settings)))
 	if env.Confirm == nil {
 		return errors.New("undo the settings: no terminal to ask at")
 	}

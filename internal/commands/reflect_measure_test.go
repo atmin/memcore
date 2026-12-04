@@ -1,13 +1,10 @@
 package commands
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/atmin/memcore/internal/thinking"
 )
 
 // tl returns one line of a trimmed transcript, from "who|text".
@@ -85,16 +82,4 @@ func TestMeasureRules(t *testing.T) {
 	if got := longer(1000)(tls(long(1001)), 0); !got {
 		t.Error("longer(1000) misses a line of 1001 bytes")
 	}
-}
-
-// noModel fails the test when the stage calls the agent.
-func noModel(t *testing.T) {
-	t.Helper()
-	fakeAgent(t, func(int, thinking.Request) (thinking.Reply, error) {
-		t.Error("the stage called the agent")
-		return thinking.Reply{}, errors.New("no call")
-	}, func(thinking.Request) (thinking.Reply, error) {
-		t.Error("the stage called the agent")
-		return thinking.Reply{}, errors.New("no call")
-	})
 }

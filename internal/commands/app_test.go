@@ -3,7 +3,6 @@ package commands
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,30 +35,6 @@ func writeExec(t *testing.T, path, text string) {
 	if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// launch runs a launcher with sh, a bare environment and the home, and returns what the fake memcore recorded.
-func launch(t *testing.T, launcher, home string) []string {
-	t.Helper()
-	cmd := exec.Command("/bin/sh", launcher)
-	cmd.Env = []string{"HOME=" + home}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("run the launcher: %v\n%s", err, out)
-	}
-	b, err := os.ReadFile(filepath.Join(home, "ran"))
-	if err != nil {
-		t.Fatalf("the launcher ran no memcore: %v", err)
-	}
-	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
-}
-
-func modeT(t *testing.T, path string) os.FileMode {
-	t.Helper()
-	fi, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fi.Mode().Perm()
 }
 
 func TestUIUninstall(t *testing.T) {

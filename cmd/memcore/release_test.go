@@ -8,11 +8,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/atmin/memcore/internal/store"
 )
 
 // pinned matches a uses: line that names a full commit sha.
@@ -291,10 +290,38 @@ func (f fixtureFormula) text() string {
 	return fmt.Sprintf("class Memcore < Formula\n  version %q\n  # %s\nend\n", f.version, f.body)
 }
 
-// gitIn runs git through store.Git, and fails the test on an error.
+// repoVariables are the variables of git rev-parse --local-env-vars, and the editors. A git hook sets them, and
+// they would point git away from its folder.
+var repoVariables = []string{
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+	"GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+	"GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+	"GIT_SHALLOW_FILE", "GIT_COMMON_DIR", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
+}
+
+// runGit runs the installed git in dir, without the variables of repoVariables, and returns its standard output.
+// The scripts of the release push the Homebrew tap with git, so these tests alone run git.
+func runGit(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); !slices.Contains(repoVariables, name) {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+// gitIn runs git through runGit, and fails the test on an error.
 func gitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	out, err := store.Git(dir, args...)
+	out, err := runGit(dir, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,7 +567,7 @@ func TestPublishHomebrewFormula(t *testing.T) {
 					t.Errorf("%s is now %q", name, got)
 				}
 			}
-			if _, err := store.Git(tp.remote, "merge-base", "--is-ancestor", start, final); err != nil {
+			if _, err := runGit(tp.remote, "merge-base", "--is-ancestor", start, final); err != nil {
 				t.Errorf("the tap did not move forward: %v", err)
 			}
 			if author := gitIn(t, tp.remote, "log", "-1", "--format=%an <%ae>", final); (author == botAuthor) != tt.pushed {
@@ -605,23 +632,19 @@ func TestPublishHomebrewFormula(t *testing.T) {
 	})
 }
 
-// TestNativeBuilds builds memcore with CGO_ENABLED=0 for each target of a release. Each build holds glaze, the
-// native window, and the build with -tags nonative holds none.
+// TestNativeBuilds builds memcore with CGO_ENABLED=0 for each target of a release. No build holds glaze or
+// purego, the modules of the native window.
 func TestNativeBuilds(t *testing.T) {
-	for _, tt := range []struct {
-		goos, goarch, tags string
-		glaze              bool
-	}{
-		{"darwin", "arm64", "", true},
-		{"darwin", "amd64", "", true},
-		{"linux", "arm64", "", true},
-		{"linux", "amd64", "", true},
-		{"linux", "amd64", "nonative", false},
+	for _, tt := range []struct{ goos, goarch string }{
+		{"darwin", "arm64"},
+		{"darwin", "amd64"},
+		{"linux", "arm64"},
+		{"linux", "amd64"},
 	} {
-		t.Run(tt.goos+"/"+tt.goarch+" "+tt.tags, func(t *testing.T) {
+		t.Run(tt.goos+"/"+tt.goarch, func(t *testing.T) {
 			t.Parallel()
 			bin := filepath.Join(t.TempDir(), "memcore")
-			build := exec.Command("go", "build", "-tags", tt.tags, "-o", bin, ".")
+			build := exec.Command("go", "build", "-o", bin, ".")
 			build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+tt.goos, "GOARCH="+tt.goarch)
 			if out, err := build.CombinedOutput(); err != nil {
 				t.Fatalf("go build: %v\n%s", err, out)
@@ -630,8 +653,10 @@ func TestNativeBuilds(t *testing.T) {
 			if err != nil {
 				t.Fatalf("go version -m: %v\n%s", err, out)
 			}
-			if got := strings.Contains(string(out), "github.com/crgimenes/glaze"); got != tt.glaze {
-				t.Errorf("the build holds glaze: %v, want %v\n%s", got, tt.glaze, out)
+			for _, module := range []string{"github.com/crgimenes/glaze", "github.com/ebitengine/purego"} {
+				if strings.Contains(string(out), module) {
+					t.Errorf("the build holds %s\n%s", module, out)
+				}
 			}
 		})
 	}

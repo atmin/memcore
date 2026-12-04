@@ -157,34 +157,23 @@ func TestOrientWithoutAVoiceSkill(t *testing.T) {
 
 func TestOrientFromAWorktreeWithoutGit(t *testing.T) {
 	home := newHome(t)
+	// The layout of git by hand: a main checkout, a worktree of it, and a repo with a separate git folder.
 	main := mkdirT(t, filepath.Join(home, "dev", "app"))
-	gitT(t, main, "init", "-q", "-b", "main")
-	writeT(t, main, "a.txt", "a\n")
-	gitT(t, main, "add", "-A")
-	gitT(t, main, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "test: a commit")
+	wtGit := mkdirT(t, filepath.Join(main, ".git", "worktrees", "app-wt"))
+	writeT(t, wtGit, "commondir", "../..\n")
 	worktree := filepath.Join(home, "dev", "app-wt")
-	gitT(t, main, "worktree", "add", "-q", worktree)
+	writeT(t, worktree, ".git", "gitdir: "+wtGit+"\n")
 	sub := mkdirT(t, filepath.Join(worktree, "src"))
 	separate := mkdirT(t, filepath.Join(home, "dev", "sep"))
-	gitT(t, separate, "init", "-q", "--separate-git-dir", filepath.Join(t.TempDir(), "sep.git"))
+	writeT(t, separate, ".git", "gitdir: "+mkdirT(t, filepath.Join(t.TempDir(), "sep.git"))+"\n")
 	plain := mkdirT(t, filepath.Join(home, "dev", "plain", "sub"))
-	var want []string
-	for _, dir := range []string{sub, worktree, main, separate, plain} {
-		level, err := store.Level(dir, home)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want = append(want, level)
-	}
-	if want[0] != "dev/app" || want[3] != "dev/sep" || want[4] != "dev/plain/sub" {
-		t.Fatalf("the git store gives the levels %v", want)
-	}
+	want := []string{"dev/app", "dev/app", "dev/app", "dev/sep", "dev/plain/sub"}
 	withoutGit(t)
 
 	for i, dir := range []string{sub, worktree, main, separate, plain} {
 		got, err := levelOf(dir, home)
 		if err != nil || got != want[i] {
-			t.Errorf("the level of %s is %q, %v; want %q as the git store gives", dir, got, err, want[i])
+			t.Errorf("the level of %s is %q, %v; want %q", dir, got, err, want[i])
 		}
 	}
 	if _, err := levelOf(t.TempDir(), home); !errors.Is(err, store.ErrOutsideHome) {
@@ -230,16 +219,13 @@ func treeBytes(t *testing.T, root string) map[string]string {
 	return out
 }
 
-func TestReadsLeaveAGitRepoUntouched(t *testing.T) {
+func TestReadsLeaveATreeUntouched(t *testing.T) {
 	home := newHome(t)
 	tree := mkdirT(t, filepath.Join(home, "memory"))
 	for _, f := range eachKind {
 		writeFile(t, tree, f.path, f.body, f.exec)
 	}
 	writeT(t, tree, "README.md", "# ~\n")
-	gitT(t, tree, "init", "-q", "-b", "main")
-	gitT(t, tree, "add", "-A")
-	gitT(t, tree, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "test: a tree")
 	dir := sqlEnv(t)
 	importT(t, tree)
 	s := openSQL(t, dir)

@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/atmin/memcore/internal/store"
 )
 
 // TestMain isolates the tests from the agent, the store and the folders of the machine.
@@ -62,16 +60,6 @@ func runWith(t *testing.T, env Env, args ...string) (string, error) {
 		t.Fatalf("no command %q", args[0])
 	}
 	return out.String(), err
-}
-
-// gitT runs git in dir and fails the test on an error.
-func gitT(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	out, err := store.Git(dir, args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return out
 }
 
 func mkdirT(t *testing.T, dir string) string {

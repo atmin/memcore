@@ -271,9 +271,9 @@ func setupStoreClaude(env Env, dir string, dryRun bool) error {
 		}
 		return applySettings(env, dir, settings, tree, add)
 	}
-	diff, err := settingsDiff(old, tree.encode(), tilde(settings))
-	if err != nil || diff == "" {
-		return err
+	diff := settingsDiff(old, tree.encode(), tilde(settings))
+	if diff == "" {
+		return nil
 	}
 	fmt.Fprintf(env.Out, "A dry run changes no setting. init would change %s as below:\n%s", tilde(settings), diff)
 	return nil

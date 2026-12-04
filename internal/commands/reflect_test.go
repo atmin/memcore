@@ -1,24 +1,12 @@
 package commands
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/atmin/memcore/internal/thinking"
 )
-
-// transcriptText returns a trimmed transcript: its header, then one line for each "who|text", a minute apart from at.
-func transcriptText(session string, at time.Time, lines ...string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "{\"agent\":\"claude\",\"session\":%q,\"dir\":\"/home/me/dev\"}\n", session)
-	for i, l := range lines {
-		who, text, _ := strings.Cut(l, "|")
-		fmt.Fprintf(&b, "{\"time\":%q,\"who\":%q,\"text\":%q}\n", at.Add(time.Duration(i)*time.Minute).UTC().Format(time.RFC3339), who, text)
-	}
-	return b.String()
-}
 
 // startEvent returns the logged start of a session.
 func startEvent(session string, at time.Time, commit string) Event {

@@ -183,7 +183,7 @@ func TestMoveOfARenameInsideATopic(t *testing.T) {
 func TestMoveRunsNoGit(t *testing.T) {
 	home := newHome(t)
 	app := mkdirT(t, filepath.Join(home, "dev", "app"))
-	gitT(t, app, "init", "-q", "-b", "main")
+	mkdirT(t, filepath.Join(app, ".git"))
 	dir := sqlEnv(t)
 	importT(t, writeTree(t, eachKind))
 	s := openSQL(t, dir)

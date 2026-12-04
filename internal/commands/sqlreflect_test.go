@@ -151,15 +151,6 @@ func memoryAt(description, body string) string {
 	return "---\ndescription: " + description + "\n---\n\n" + body + "\n"
 }
 
-// bodiesOf returns the body of each memory by its path.
-func bodiesOf(memories []thinking.Memory) map[string]string {
-	out := map[string]string{}
-	for _, m := range memories {
-		out[m.Path] = m.Body
-	}
-	return out
-}
-
 // correctionsAt returns a correction for each time.
 func correctionsAt(times ...time.Time) []thinking.Correction {
 	var out []thinking.Correction

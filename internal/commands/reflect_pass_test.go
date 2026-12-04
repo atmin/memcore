@@ -1,8 +1,6 @@
 package commands
 
 import (
-	"encoding/json"
-	"slices"
 	"strings"
 	"testing"
 
@@ -49,22 +47,4 @@ func heldAndNone(cost float64) func(thinking.Request) (thinking.Reply, error) {
 var nearestPaths = []string{
 	"dev/memories/ask-before-push.md", "dev/memories/frost.md", "dev/memories/push-a.md",
 	"dev/memories/push-b.md", "dev/memories/push-c.md", "dev/memories/push-d.md",
-}
-
-func checkJudgePaths(t *testing.T, req thinking.Request, want []string) {
-	t.Helper()
-	var in struct{ Memories []thinking.Memory }
-	if err := json.Unmarshal([]byte(req.Input), &in); err != nil {
-		t.Fatal(err)
-	}
-	if in.Memories == nil {
-		t.Fatal("the judge must receive a JSON array of memories")
-	}
-	var paths []string
-	for _, m := range in.Memories {
-		paths = append(paths, m.Path)
-	}
-	if !slices.Equal(paths, want) {
-		t.Errorf("judge got %v, want %v", paths, want)
-	}
 }

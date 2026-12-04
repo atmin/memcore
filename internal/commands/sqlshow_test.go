@@ -1,8 +1,6 @@
 package commands
 
 import (
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,41 +41,6 @@ func nextSQL(parent sqlstore.Version, body string) sqlstore.Change {
 // forgetSQL returns the change that forgets the document of v at its path.
 func forgetSQL(v sqlstore.Version) sqlstore.Change {
 	return sqlstore.Change{Parents: []string{v.ID}, Level: v.Level, Kind: v.Kind, Name: v.Name, Forgotten: true}
-}
-
-// treeDocuments returns the path of each document and each index of a tree, with the kind of the document, or
-// "index" for the index of a level.
-func treeDocuments(t *testing.T, repo string) map[string]string {
-	t.Helper()
-	out := map[string]string{}
-	err := filepath.WalkDir(repo, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, err := filepath.Rel(repo, p)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		_, kind, _, err := sqlstore.ParsePath(rel)
-		switch {
-		case errors.Is(err, sqlstore.ErrLevelIndex):
-			out[rel] = "index"
-		case err == nil:
-			out[rel] = kind
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return out
 }
 
 func TestShowOfAVersion(t *testing.T) {

@@ -3,8 +3,6 @@ package sqlstore
 import (
 	"errors"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -62,26 +60,6 @@ var forgottenFiles = []treeFile{
 	{"old/memories/z.md", "---\nname: z\ndescription: Read when a level holds only a forgotten document.\n---\n", false},
 }
 
-// writeIndexTree writes indexTree into a new folder, and returns it.
-func writeIndexTree(t *testing.T) string {
-	t.Helper()
-	root := t.TempDir()
-	for _, f := range indexTree {
-		p := filepath.Join(root, filepath.FromSlash(f.path))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mode := os.FileMode(0o644)
-		if f.exec {
-			mode = 0o755
-		}
-		if err := os.WriteFile(p, []byte(f.body), mode); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return root
-}
-
 // fillIndexStore writes each file of indexTree into a new store, and each file of forgottenFiles with its forget.
 // It accepts each skill, script and conventions file, as an import does.
 func fillIndexStore(t *testing.T) *Store {
@@ -107,18 +85,31 @@ func fillIndexStore(t *testing.T) *Store {
 	return s
 }
 
+// indexOfLevel holds the index of each level of indexTree, as the index writer of the tree printed it before it left.
+var indexOfLevel = map[string]store.Index{
+	"":            {Level: "", Topic: "", Lines: []store.Line{{Kind: "memories", Name: "greet", Path: "memories/greet.md", Text: "Read when you greet."}, {Kind: "memories", Name: "payments-x", Path: "memories/payments-x.md", Text: "Read when you sort a name after a topic folder."}, {Kind: "memories", Name: "payments/", Path: "memories/payments/README.md", Text: "Read when you pay."}, {Kind: "memories", Name: "plain", Path: "memories/plain.md", Text: "No description. Run memcore verify memories/plain.md."}, {Kind: "skills", Name: "check", Path: "skills/check/SKILL.md", Text: "No description. Run memcore verify skills/check/SKILL.md."}, {Kind: "skills", Name: "voice", Path: "skills/voice/SKILL.md", Text: "Read before you write."}, {Kind: "scripts", Name: "check", Path: "bin/check", Text: "Run when you check."}, {Kind: "scripts", Name: "stack", Path: "bin/stack", Text: "No comment line says when to run it."}, {Kind: "conventions", Name: "conventions", Path: "conventions.md", Text: "Read before you change anything in this repo."}, {Kind: "glossary", Name: "glossary", Path: "glossary.md", Text: "Read before you name anything at this level."}, {Kind: "plans", Name: "release", Path: "plans/release.md", Text: "Read when you release."}, {Kind: "notes", Name: "incidents/", Path: "notes/incidents/README.md", Text: "Read when you look into an incident."}, {Kind: "notes", Name: "spike", Path: "notes/spike.md", Text: "Read when you measure."}, {Kind: "levels", Name: ".hidden", Path: ".hidden/README.md", Text: "Read when you work under ~/.hidden."}, {Kind: "levels", Name: "bin", Path: "+bin/README.md", Text: "Read when you work under ~/bin."}, {Kind: "levels", Name: "dev", Path: "dev/README.md", Text: "Read when you work under ~/dev."}}},
+	"dev":         {Level: "dev", Topic: "", Lines: []store.Line{{Kind: "levels", Name: "app", Path: "dev/app/README.md", Text: "Read when you work under ~/dev/app."}}},
+	"dev/app":     {Level: "dev/app", Topic: "", Lines: []store.Line{{Kind: "memories", Name: "tests", Path: "dev/app/memories/tests.md", Text: "Read before you write code."}, {Kind: "levels", Name: "bin", Path: "dev/app/+bin/README.md", Text: "Read when you work under ~/dev/app/bin."}}},
+	"dev/app/bin": {Level: "dev/app/bin", Topic: "", Lines: []store.Line{{Kind: "notes", Name: "path", Path: "dev/app/+bin/notes/path.md", Text: "Read when PATH breaks."}}},
+	".hidden":     {Level: ".hidden", Topic: "", Lines: []store.Line{{Kind: "memories", Name: "x", Path: ".hidden/memories/x.md", Text: "Read when a level is hidden."}}},
+	"bin":         {Level: "bin", Topic: "", Lines: []store.Line{{Kind: "memories", Name: "y", Path: "+bin/memories/y.md", Text: "Read when a level has an escaped folder."}}},
+}
+
+// topicOf holds the index of each topic folder of indexTree and its text, as the index writer of the tree printed
+// them before it left.
+var topicOf = map[string]struct {
+	index store.Index
+	text  string
+}{
+	"memories/payments":      {store.Index{Level: "", Topic: "memories/payments", Lines: []store.Line{{Kind: "topics", Name: "cash/", Path: "memories/payments/cash/README.md", Text: "No description. Run memcore verify memories/payments/cash/README.md."}, {Kind: "memories", Name: "card", Path: "memories/payments/card.md", Text: "Read when you pay by card."}}}, "---\nname: payments\ndescription: Read when you pay.\n---\n\n# memories/payments in ~\n\n## Topics\n\n- [cash/](cash/README.md): No description. Run memcore verify memories/payments/cash/README.md.\n\n## Memories\n\n- [card](card.md): Read when you pay by card.\n"},
+	"memories/payments/cash": {store.Index{Level: "", Topic: "memories/payments/cash", Lines: []store.Line{{Kind: "memories", Name: "coins", Path: "memories/payments/cash/coins.md", Text: "Read when you count coins."}}}, "---\nname: cash\n---\n\n# memories/payments/cash in ~\n\n## Memories\n\n- [coins](coins.md): Read when you count coins.\n"},
+	"notes/incidents":        {store.Index{Level: "", Topic: "notes/incidents", Lines: []store.Line{{Kind: "notes", Name: "outage", Path: "notes/incidents/outage.md", Text: "Read when the service is down."}}}, "---\nname: incidents\ndescription: Read when you look into an incident.\n---\n\n# notes/incidents in ~\n\n## Notes\n\n- [outage](outage.md): Read when the service is down.\n"},
+}
+
 func TestIndexOfALevel(t *testing.T) {
-	root := writeIndexTree(t)
-	tree, err := store.OpenTree(root)
-	if err != nil {
-		t.Fatal(err)
-	}
 	s := fillIndexStore(t)
 	for _, level := range indexLevels {
-		want, err := store.LinesIn(tree, level)
-		if err != nil {
-			t.Fatal(err)
-		}
+		want := indexOfLevel[level]
 		got, err := s.Index(level)
 		if err != nil {
 			t.Fatalf("Index(%q): %v", level, err)
@@ -159,11 +150,6 @@ func TestIndexOfALevel(t *testing.T) {
 }
 
 func TestTopicIndex(t *testing.T) {
-	root := writeIndexTree(t)
-	tree, err := store.OpenTree(root)
-	if err != nil {
-		t.Fatal(err)
-	}
 	s := fillIndexStore(t)
 	for _, tt := range []struct {
 		level, kind, topic, folder string
@@ -172,20 +158,13 @@ func TestTopicIndex(t *testing.T) {
 		{"", "memory", "payments/cash", "memories/payments/cash"},
 		{"", "note", "incidents", "notes/incidents"},
 	} {
-		want, err := store.TopicIndexIn(tree, tt.folder)
-		if err != nil {
-			t.Fatal(err)
-		}
+		want, wantText := topicOf[tt.folder].index, topicOf[tt.folder].text
 		got, err := s.TopicIndex(tt.level, tt.kind, tt.topic)
 		if err != nil {
 			t.Fatalf("TopicIndex(%q, %q, %q): %v", tt.level, tt.kind, tt.topic, err)
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("TopicIndex of %s =\n%+v\nwant the lines of the tree\n%+v", tt.folder, got, want)
-		}
-		wantText, err := store.RenderTopic(root, want)
-		if err != nil {
-			t.Fatal(err)
 		}
 		h, err := s.Head(tt.level, "topic", folderOf(tt.kind)+"/"+tt.topic)
 		if err != nil {
