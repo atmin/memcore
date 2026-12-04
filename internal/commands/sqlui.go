@@ -19,19 +19,28 @@ import (
 var openBrowser = ui.OpenExternal
 
 // runSQLUI opens the wiki of the store in the default browser. It removes the mark serve.stopped, starts the
-// resident memcore when none of this version runs, waits until it answers, and opens the root. When the resident
+// resident memcore when none of this version runs, waits until it answers, and opens the address, or the root. The
+// address is a path as show takes it, a path with a leading slash, or an address of the scheme memcore. When the resident
 // memcore cannot listen, it prints the cause and the setting. With --stop, it stops the resident memcore, and
 // writes the mark, so no command starts it until the next memcore ui. Only the person runs it.
 func runSQLUI(env Env, args []string) error {
-	const usage = "usage: memcore ui [--stop], with " + storeSwitch + "=sqlite"
+	const usage = "usage: memcore ui [<address>] | --stop, with " + storeSwitch + "=sqlite"
 	flags := flag.NewFlagSet("ui", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	stop := flags.Bool("stop", false, "stop the resident memcore")
 	pos, err := parseInterleaved(flags, args)
-	if err != nil || len(pos) != 0 || (*stop && len(args) != 1) {
+	if err != nil || len(pos) > 1 || (*stop && len(args) != 1) {
 		return usageErr(usage)
 	}
 	if err := guards.Agent(); err != nil {
+		return err
+	}
+	addr := ""
+	if len(pos) == 1 {
+		addr = pos[0]
+	}
+	target, err := wiki.Address(addr)
+	if err != nil {
 		return err
 	}
 	dir, err := storeDir()
@@ -45,7 +54,7 @@ func runSQLUI(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	link := base + "/"
+	link := base + target
 	if err := openBrowser(link); err != nil {
 		return err
 	}

@@ -184,7 +184,7 @@ func TestUIStop(t *testing.T) {
 	if err != nil || out != "The wiki does not run. No command starts it until memcore ui.\n" {
 		t.Errorf("a second ui --stop = %q, %v", out, err)
 	}
-	for _, args := range [][]string{{"ui", "--stop", "--stop"}, {"ui", "extra"}} {
+	for _, args := range [][]string{{"ui", "--stop", "--stop"}, {"ui", "--stop", "dev"}, {"ui", "dev", "notes"}} {
 		if _, err := run(t, home, "", args...); err == nil || !strings.Contains(err.Error(), "usage") {
 			t.Errorf("%v: error = %v, want the usage", args, err)
 		}
@@ -209,5 +209,45 @@ func TestUIOtherStore(t *testing.T) {
 	}
 	if len(*opened) != 0 {
 		t.Errorf("ui opened %q, the wiki of another store", *opened)
+	}
+}
+
+func TestUIOpensAddress(t *testing.T) {
+	home, dir, port := uiStore(t)
+	starts := residentInProcess(t)
+	opened := browserOpens(t)
+	base := fmt.Sprintf("http://localhost:%d", port)
+	for _, tt := range []struct{ addr, want string }{
+		{"memory/memories/fact.md", "/memory/memories/fact.md"},
+		{"/memory/memories/fact.md", "/memory/memories/fact.md"},
+		{"memcore:///memory/memories/fact.md", "/memory/memories/fact.md"},
+		{"memcore://app", "/"},
+		{"memcore://app/search", "/-/search"},
+		{"app", "/app"},
+	} {
+		*opened = nil
+		out, err := run(t, home, "", "ui", tt.addr)
+		if err != nil || len(*opened) != 1 || (*opened)[0] != base+tt.want || out != "Opened "+base+tt.want+"\n" {
+			t.Errorf("ui %s opened %q and printed %q, %v, want %s", tt.addr, *opened, out, err, base+tt.want)
+		}
+	}
+	if code, _ := getWiki(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), port, "/memory/memories/fact.md"); code != 200 {
+		t.Errorf("the page of the document answered %d, want 200", code)
+	}
+	// An address with another host opens nothing, and removes no mark.
+	if _, err := run(t, home, "", "ui", "--stop"); err != nil {
+		t.Fatal(err)
+	}
+	*opened = nil
+	before := starts()
+	_, err := run(t, home, "", "ui", "memcore://memory/memories/fact.md")
+	if err == nil || !strings.Contains(err.Error(), "memcore:///memory/memories/fact.md") {
+		t.Errorf("ui with another host: error = %v, want one that names memcore:///memory/memories/fact.md", err)
+	}
+	if len(*opened) != 0 || starts() != before {
+		t.Errorf("ui with another host opened %q and started %d times", *opened, starts()-before)
+	}
+	if _, err := os.Stat(filepath.Join(dir, serveStopped)); err != nil {
+		t.Errorf("ui with another host removed the mark serve.stopped: %v", err)
 	}
 }
