@@ -1,6 +1,6 @@
 # memcore
 
-*A palimpsest for agents.*
+*Long-term memory for you and your agents.*
 
 memcore is long-term memory for the agents you work with, kept as Markdown documents in one local SQLite database. The head of each document holds what is true now, and its versions hold earlier beliefs. The `memcore` command does the work for the agents. It needs no other program. For a reflect pass, it runs the agent that you already use.
 
