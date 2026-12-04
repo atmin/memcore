@@ -3,12 +3,12 @@
 # Usage: scripts/reflect-check
 #
 # It spends the tokens of two short headless calls, which cost a few cents at API prices. Its budget lets the
-# pass start its one session, and limits no call. It runs against a scratch memory repo under home, so
-# ~/memory stays untouched. It fails unless the pass records both
-# corrections of the fixture.
+# pass start its one session, and limits no call. It runs against a scratch store under home, so your own
+# store stays untouched. It fails unless the pass records both corrections of the fixture.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+command -v sqlite3 >/dev/null 2>&1 || { echo "reflect-check: sqlite3 is not installed, so the check cannot date the memory" >&2; exit 1; }
 for flag in --safe-mode --setting-sources --strict-mcp-config --tools --no-session-persistence --json-schema; do
 	claude --help 2>/dev/null | grep -q -- "$flag" || { echo "reflect-check: claude lacks $flag, so a reflect pass cannot run" >&2; exit 1; }
 done
@@ -18,21 +18,21 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/project"
 (cd "$root" && CGO_ENABLED=0 go build -o "$work/bin/memcore" ./cmd/memcore)
 PATH="$work/bin:$PATH"
-MEMCORE_REPO="$work/memory"
-export PATH MEMCORE_REPO
+MEMCORE_HOME="$work/store"
+export PATH MEMCORE_HOME
 # The check runs as the person: an agent that runs this script still gets a real pass.
 unset CLAUDECODE CLAUDE_CODE_SESSION_ID
 
-git init -q --bare -b main "$work/remote.git"
-# A dry run builds the memory repo, asks nothing and leaves the settings of Claude Code alone. An empty
-# configuration folder keeps your transcripts and your auto-memory out of the scratch repo. Only init gets
-# it, so the real agent of the pass stays logged in.
-mkdir -p "$work/claude-config"
-CLAUDE_CONFIG_DIR="$work/claude-config" memcore init --dry-run "$work/remote.git" >/dev/null
-state="$MEMCORE_REPO/.git/memcore"
-# A fresh mark of a snapshot keeps the calls below from starting one in the background. Such a snapshot would
-# copy your real transcripts into the scratch repo, and it would still write while this script cleans up.
-touch "$state/snapshot.started"
+# A sync.started in the future keeps every command from starting a sync. Such a sync would read your own
+# transcripts into the scratch store, and it would still write while this script cleans up. The mark
+# serve.stopped keeps every command from starting a resident memcore, which would replace yours on its port.
+mkdir -p "$MEMCORE_HOME" "$work/tree/skills/voice"
+touch -t 209901010000 "$MEMCORE_HOME/sync.started"
+touch "$MEMCORE_HOME/serve.stopped"
+# The import fills the store from a tree with the voice skill alone.
+printf '# ~\n' >"$work/tree/README.md"
+cp "$root/skills/voice/SKILL.md" "$work/tree/skills/voice/SKILL.md"
+memcore import "$work/tree" >/dev/null
 cd "$work/project"
 
 # One memory that the session could see. The first correction of the fixture repeats it.
@@ -49,8 +49,12 @@ Push only when the person asks.
 **How to apply:** Commit, then stop and ask.
 MEMORY
 
-commit=$(git -C "$MEMCORE_REPO" rev-parse HEAD)
-level=$(tail -n 1 "$state/log.jsonl" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
+# The judge gets the memories of the store at the time of each correction. So every version of the store dates
+# from three days ago, before the fixture. The id of a version covers no time, so the change breaks no id.
+three_days_ago=$(($(date -u +%s) - 3 * 86400))
+sqlite3 "$MEMCORE_HOME/memory.db" "UPDATE version SET time = ${three_days_ago}000000000"
+
+level=$(tail -n 1 "$MEMCORE_HOME/log.jsonl" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
 [ -n "$level" ] || { echo "reflect-check: the use log names no level" >&2; exit 1; }
 
 # The times of the fixture are two days old, so the session has ended for a pass.
@@ -67,16 +71,12 @@ cat >"$transcript" <<FIXTURE
 {"time":"${day}T10:07:00Z","who":"agent","text":"Done. The message is one line now."}
 FIXTURE
 
-# Commit the fixture onto the transcripts branch, as a snapshot does, and log the start of its session.
-blob=$(git -C "$MEMCORE_REPO" hash-object -w "$transcript")
-index="$work/transcripts.index"
-GIT_INDEX_FILE="$index" git -C "$MEMCORE_REPO" read-tree --empty
-GIT_INDEX_FILE="$index" git -C "$MEMCORE_REPO" update-index --add --cacheinfo "100644,$blob,claude/fixture/$session.jsonl"
-tree=$(GIT_INDEX_FILE="$index" git -C "$MEMCORE_REPO" write-tree)
-snapshot=$(git -C "$MEMCORE_REPO" commit-tree "$tree" -m "snapshot: 1 transcript")
-git -C "$MEMCORE_REPO" update-ref refs/heads/transcripts "$snapshot"
-printf '{"time":"%sT09:59:00Z","session":"%s","agent":"claude","commit":"%s","level":"%s","command":"hook","hook":"session-start","outcome":"ok"}\n' \
-	"$day" "$session" "$commit" "$level" >>"$state/log.jsonl"
+# Import the fixture into the archive, in the layout of the transcripts branch, and log the start of its session.
+mkdir -p "$work/transcripts/claude/fixture"
+cp "$transcript" "$work/transcripts/claude/fixture/$session.jsonl"
+memcore import --transcripts "$work/transcripts" >/dev/null
+printf '{"time":"%sT09:59:00Z","session":"%s","agent":"claude","level":"%s","command":"hook","hook":"session-start","outcome":"ok"}\n' \
+	"$day" "$session" "$level" >>"$MEMCORE_HOME/log.jsonl"
 
 echo "== memcore reflect --budget 0.50 --sessions 1"
 memcore reflect --budget 0.50 --sessions 1
@@ -95,5 +95,10 @@ for quote in "Never push without asking me first." "write each commit message in
 	*) echo "reflect-check: FAIL, the records lack the correction: $quote" >&2; status=1 ;;
 	esac
 done
-[ "$status" -eq 0 ] && echo "reflect-check: ok, the pass recorded both corrections."
+# The session never read the memory that held the first correction, so its verdict is retrieval.
+case "$list" in
+*retrieval*) ;;
+*) echo "reflect-check: FAIL, no correction has the verdict retrieval, so the judge saw no memory" >&2; status=1 ;;
+esac
+[ "$status" -eq 0 ] && echo "reflect-check: ok, the pass recorded both corrections, and judged the first as retrieval."
 exit "$status"

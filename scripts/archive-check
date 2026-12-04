@@ -18,8 +18,6 @@ case $memcore in
 *) memcore=./$memcore ;; # a bare name means the file here, not a memcore on PATH
 esac
 [ -x "$memcore" ] || { echo "archive-check: $memcore is no executable" >&2; exit 2; }
-MEMCORE_STORE=sqlite
-export MEMCORE_STORE
 
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT

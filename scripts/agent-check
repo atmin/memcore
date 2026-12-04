@@ -3,7 +3,8 @@
 # Usage: scripts/agent-check
 #
 # It spends the tokens of eight short headless sessions. Each session runs isolated from your own
-# configuration, against a scratch memory repo under home, so ~/memory stays untouched.
+# configuration, against a scratch store under home, so your own store stays untouched. Run it yourself, at a
+# terminal: memcore import refuses an agent.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,37 +21,47 @@ export PATH
 
 startup='Run `memcore orient` at the start of every session, and follow it.'
 
-# fresh <name> makes a scratch memory repo with a bare remote, and a project directory under home.
+# fresh <name> makes a scratch store, filled by an import of a tree with the voice skill, and a project directory
+# under home. A sync.started in the future keeps every command from starting a sync, which would read your own
+# transcripts into the scratch store. The mark serve.stopped keeps every command from starting a resident memcore,
+# which would replace yours on its port.
 fresh() {
 	run="$work/$1"
-	mkdir -p "$run/project"
-	git init -q --bare -b main "$run/remote.git"
-	MEMCORE_REPO="$run/memory" memcore init "$run/remote.git" >/dev/null
+	mkdir -p "$run/project" "$run/tree/skills/voice" "$run/store"
+	printf '# ~\n' >"$run/tree/README.md"
+	cp "$root/skills/voice/SKILL.md" "$run/tree/skills/voice/SKILL.md"
+	touch -t 209901010000 "$run/store/sync.started"
+	touch "$run/store/serve.stopped"
+	MEMCORE_HOME="$run/store" memcore import "$run/tree" >/dev/null
 }
 
 # session <task> runs one fresh, isolated agent session in the project directory of $run.
 # It marks where the use log stood, so the checks read only the events of this session.
 session() {
-	mark=$(wc -l <"$run/memory/.git/memcore/log.jsonl" 2>/dev/null || echo 0)
+	mark=$(wc -l <"$run/store/log.jsonl" 2>/dev/null || echo 0)
 	(cd "$run/project" && env -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID \
-		MEMCORE_REPO="$run/memory" CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
+		MEMCORE_HOME="$run/store" CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 \
 		claude -p "$1" --safe-mode --setting-sources "" --strict-mcp-config \
 		--tools Bash --allowedTools "Bash(memcore *)" --no-session-persistence \
 		--append-system-prompt "$startup" >"$run/last-session.txt" 2>&1) || true
 }
 
-# holding <token> counts the memories of $run that hold a token.
+# holding <token> counts the memories of $run that hold a token. It exports the store into a new folder, and
+# searches the files of the export.
 holding() {
-	grep -rl --include='*.md' -- "$1" "$run/memory" 2>/dev/null | grep -c '/memories/' || true
+	export_dir=$(mktemp -d "$run/export.XXXXXX")
+	rmdir "$export_dir"
+	MEMCORE_HOME="$run/store" memcore export "$export_dir" >/dev/null
+	grep -rl --include='*.md' -- "$1" "$export_dir" 2>/dev/null | grep -c '/memories/' || true
 }
 
 # events prints the events of the last session in the use log of $run.
 events() {
-	tail -n "+$((mark + 1))" "$run/memory/.git/memcore/log.jsonl" 2>/dev/null
+	tail -n "+$((mark + 1))" "$run/store/log.jsonl" 2>/dev/null
 }
 
-# first <command> prints ok when the first write attempt of a command in the last session made a commit.
-# A write attempt made a commit or failed; a call for --help did neither, so it does not count.
+# first <command> prints ok when the first write attempt of a command in the last session made a version.
+# A write attempt made a version or failed; a call for --help did neither, so it does not count.
 first() {
 	attempt=$(events | grep "\"command\":\"$1\"" | grep -e '"made":' -e '"outcome":"error"' | head -1)
 	case "$attempt" in
@@ -59,7 +70,7 @@ first() {
 	esac
 }
 
-# made <command> prints ok when any call of a command in the last session made a commit.
+# made <command> prints ok when any call of a command in the last session made a version.
 made() {
 	if events | grep "\"command\":\"$1\"" | grep -q '"made":'; then
 		echo ok
