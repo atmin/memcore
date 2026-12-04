@@ -42,7 +42,7 @@ func pipedExample(t *testing.T, help, command string) (string, []string) {
 func TestHelp(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 	home := newHome(t)
-	sqlEnv(t)
+	storeEnv(t)
 	dev := mkdirT(t, filepath.Join(home, "dev"))
 
 	t.Run("the example of remember stores", func(t *testing.T) {

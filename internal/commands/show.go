@@ -1,0 +1,425 @@
+package commands
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/atmin/memcore/internal/archive"
+	"github.com/atmin/memcore/internal/sqlstore"
+	"github.com/atmin/memcore/internal/store"
+)
+
+// runShow prints a document of the SQLite store, an index, or an old version of a document. It prints a
+// document as export writes it, and an index as the git store writes its file. It prints each head of a
+// document in conflict, after a line that names the head. For a skill, a script and a conventions file, by a path
+// or by doc:<id>, it prints the accepted version, and then each head that is not accepted, after a line that says
+// so.
+func runShow(env Env, args []string) error {
+	if len(args) != 1 {
+		return usageErr("usage: memcore show <path>[@<version>] | doc:<id>[@<version>] | session:<id>")
+	}
+	a, err := parseDocArg(args[0])
+	if err != nil {
+		return err
+	}
+	if a.session != "" {
+		return showSession(env, a.session)
+	}
+	s, err := openStore()
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if a, err = resolveArg(s, a); err != nil {
+		return err
+	}
+	if a.path != "" {
+		env.event().Paths = []string{a.path}
+	}
+	if a.path != "" && a.version == "" {
+		text, ok, err := showIndex(s, a.path)
+		if err != nil {
+			return err
+		}
+		if ok {
+			_, err = io.WriteString(env.Out, text)
+			return err
+		}
+		if level, kind, name, err := sqlstore.ParsePath(a.path); err == nil && sqlstore.Waits(kind) {
+			docs, done, err := showWaitingAt(env.Out, s, a.path, level, kind, name)
+			if done {
+				env.event().Docs = docs
+			}
+			if err != nil || done {
+				return err
+			}
+		}
+	}
+	doc, err := findDoc(s, a)
+	if err != nil {
+		return err
+	}
+	env.event().Docs = []string{doc}
+	if a.version != "" {
+		v, err := findVersion(s, doc, a.version)
+		if err != nil {
+			return err
+		}
+		if a.path == "" {
+			env.event().Paths = versionPaths(v)
+		}
+		return printVersion(env.Out, s, v)
+	}
+	heads, err := docHeads(s, doc)
+	if err != nil {
+		return err
+	}
+	where := a.path
+	if where == "" {
+		env.event().Paths = versionPaths(heads...)
+		where = docPrefix + doc
+		if slices.ContainsFunc(heads, func(h sqlstore.Version) bool { return sqlstore.Waits(h.Kind) }) {
+			done, err := showWaiting(env.Out, s, where, []string{doc}, nil, nil)
+			if err != nil || done {
+				return err
+			}
+		}
+	}
+	if len(heads) == 1 {
+		return printVersion(env.Out, s, heads[0])
+	}
+	var out bytes.Buffer
+	fmt.Fprintf(&out, "%s is in conflict: its document %s has %d heads. A version that names all of them as parents ends the conflict.\n",
+		where, doc, len(heads))
+	if err := writeHeads(&out, s, heads); err != nil {
+		return err
+	}
+	_, err = env.Out.Write(out.Bytes())
+	return err
+}
+
+// writeHeads writes each of heads after a line that names it, and a forget as that line alone.
+func writeHeads(out *bytes.Buffer, s *sqlstore.Store, heads []sqlstore.Version) error {
+	for _, h := range heads {
+		if h.Forgotten {
+			fmt.Fprintf(out, "== %s: forgotten\n", headLine(h))
+			continue
+		}
+		b, err := renderDoc(s, h)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "== %s\n", headLine(h))
+		out.Write(b)
+		endLine(out) // the line of the next head starts on a line of its own
+	}
+	return nil
+}
+
+// endLine ends the text of out with a line feed, unless it is empty or ends with one.
+func endLine(out *bytes.Buffer) {
+	if b := out.Bytes(); len(b) > 0 && b[len(b)-1] != '\n' {
+		out.WriteByte('\n')
+	}
+}
+
+// showWaitingAt prints the documents of a kind that waits at the path p, the path of level, kind and name, by
+// showWaiting: the documents of the accepted versions at the path, and of each head at the path. It returns the
+// ids of those documents.
+func showWaitingAt(w io.Writer, s *sqlstore.Store, p, level, kind, name string) ([]string, bool, error) {
+	shown, err := s.Shown(level, kind, name)
+	var accepted []sqlstore.Version
+	var conflict *sqlstore.ConflictError
+	switch {
+	case err == nil:
+		accepted = []sqlstore.Version{shown}
+	case errors.As(err, &conflict):
+		accepted = conflict.Heads
+	case !errors.Is(err, sqlstore.ErrNotFound):
+		return nil, false, err
+	}
+	var docs []string
+	for _, v := range accepted {
+		if !slices.Contains(docs, v.Doc) {
+			docs = append(docs, v.Doc)
+		}
+	}
+	hs, err := s.HeadsAt([]string{level})
+	if err != nil {
+		return nil, false, err
+	}
+	for _, h := range hs {
+		if h.Kind == kind && h.Name == name && !slices.Contains(docs, h.Doc) {
+			docs = append(docs, h.Doc)
+		}
+	}
+	done, err := showWaiting(w, s, p, docs, accepted, conflict)
+	return docs, done, err
+}
+
+// showWaiting prints the documents docs of a kind that waits, under the label p: the accepted versions, and then
+// each head that is not accepted, after the line "<p> has a version that is not accepted: <id>". With no accepted
+// version given and one document, it takes the accepted versions of that document at any path, so a waiting move
+// shows the accepted version at its old path. A label with no accepted version first gets a line that says so, and
+// accepted versions in conflict print as the heads of a document in conflict do. A body that is purged or has not
+// arrived prints as a line that says so. It reports false, and prints nothing, when no accepted version is shown
+// and no head waits: show then prints the heads as for any other kind.
+func showWaiting(w io.Writer, s *sqlstore.Store, p string, docs []string, accepted []sqlstore.Version, conflict *sqlstore.ConflictError) (bool, error) {
+	slices.Sort(docs)
+	if len(accepted) == 0 && len(docs) == 1 {
+		as, err := s.AcceptedOf(docs[0])
+		if err != nil {
+			return false, err
+		}
+		accepted = as
+		if len(as) > 1 {
+			conflict = &sqlstore.ConflictError{Conflict: sqlstore.Conflict{Type: sqlstore.ConflictOfAcceptedVersions, Doc: docs[0], Heads: as}}
+		}
+	}
+	var waiting []sqlstore.Version
+	for _, doc := range docs {
+		as, err := s.AcceptedOf(doc)
+		if err != nil {
+			return false, err
+		}
+		heads, err := docHeads(s, doc)
+		if err != nil {
+			return false, err
+		}
+		for _, h := range heads {
+			if !slices.ContainsFunc(as, func(a sqlstore.Version) bool { return a.ID == h.ID }) {
+				waiting = append(waiting, h)
+			}
+		}
+	}
+	if len(accepted) == 0 && len(waiting) == 0 {
+		return false, nil
+	}
+	var out bytes.Buffer
+	switch {
+	case conflict != nil:
+		fmt.Fprintf(&out, "%s is in conflict: %s.\n", p, conflict.Error())
+		if err := writeHeads(&out, s, accepted); err != nil {
+			return false, err
+		}
+	case len(accepted) == 1:
+		if err := writeAvailable(&out, s, accepted[0]); err != nil {
+			return false, err
+		}
+	default:
+		fmt.Fprintf(&out, "%s has no accepted version.\n", p)
+	}
+	for _, h := range waiting {
+		endLine(&out)
+		fmt.Fprintf(&out, "%s has a version that is not accepted: %s\n", p, h.ID)
+		if err := writeAvailable(&out, s, h); err != nil {
+			return false, err
+		}
+	}
+	_, err := w.Write(out.Bytes())
+	return true, err
+}
+
+// writeAvailable writes the version v as printVersion prints it. A body that is purged or has not arrived writes
+// one line that says so, so the versions after it still print.
+func writeAvailable(out *bytes.Buffer, s *sqlstore.Store, v sqlstore.Version) error {
+	err := printVersion(out, s, v)
+	switch {
+	case errors.Is(err, sqlstore.ErrPurged):
+		fmt.Fprintf(out, "The body of the version %s is purged.\n", v.ID)
+	case errors.Is(err, sqlstore.ErrNotFound):
+		fmt.Fprintf(out, "The body of the version %s has not arrived.\n", v.ID)
+	case err != nil:
+		return err
+	}
+	return nil
+}
+
+// printVersion prints one version: the document as a file, or the line of a forget.
+func printVersion(w io.Writer, s *sqlstore.Store, v sqlstore.Version) error {
+	if v.Forgotten {
+		_, err := io.WriteString(w, forgetText(v))
+		return err
+	}
+	b, err := renderDoc(s, v)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(b)
+	return err
+}
+
+// docHeads returns the heads of the document doc, the newest first.
+func docHeads(s *sqlstore.Store, doc string) ([]sqlstore.Version, error) {
+	vs, err := s.History(doc)
+	if err != nil {
+		return nil, err
+	}
+	named := map[string]bool{}
+	for _, v := range vs {
+		for _, p := range v.Parents {
+			named[p] = true
+		}
+	}
+	var out []sqlstore.Version
+	for _, v := range vs {
+		if !named[v.ID] {
+			out = append(out, v)
+		}
+	}
+	slices.SortFunc(out, func(a, b sqlstore.Version) int { return cmp.Or(cmp.Compare(b.Time, a.Time), cmp.Compare(a.ID, b.ID)) })
+	return out, nil
+}
+
+// showIndex returns the text of the index at the path p: the index of a level, or the index of a topic folder
+// with the frontmatter of its stored head. It returns false for a path that is no index.
+func showIndex(s *sqlstore.Store, p string) (string, bool, error) {
+	level, kind, name, err := sqlstore.ParsePath(p)
+	switch {
+	case errors.Is(err, sqlstore.ErrLevelIndex):
+		dir := path.Dir(p)
+		if dir == "." {
+			dir = ""
+		}
+		level, _ := store.LevelOf(dir)
+		ix, err := s.Index(level)
+		if err != nil {
+			return "", false, err
+		}
+		if level != "" && len(ix.Lines) == 0 {
+			live, err := hasLiveHead(s, level)
+			if err != nil {
+				return "", false, err
+			}
+			if !live {
+				return "", false, noDocument(p) // a level with no document has no index
+			}
+		}
+		return store.Render(ix), true, nil
+	case err != nil || kind != "topic":
+		return "", false, nil
+	}
+	folder, topic, _ := strings.Cut(name, "/")
+	docKind := "memory"
+	if folder == "notes" {
+		docKind = "note"
+	}
+	ix, err := s.TopicIndex(level, docKind, topic)
+	if errors.Is(err, sqlstore.ErrNotFound) {
+		return "", false, nil // findDoc reports the forgotten or missing index
+	}
+	if err != nil {
+		return "", false, err
+	}
+	h, err := s.Head(level, kind, name)
+	var conflict *sqlstore.ConflictError
+	if errors.As(err, &conflict) {
+		return "", false, nil // runShow prints the heads in conflict
+	}
+	if err != nil {
+		return "", false, err
+	}
+	text, err := topicFrom(s, h, ix)
+	if err != nil {
+		return "", false, err
+	}
+	return text, true, nil
+}
+
+// topicText returns the text of the topic index of the head h, as show prints it: the frontmatter of its
+// stored body, and the list that the index of its topic folder gives.
+func topicText(s *sqlstore.Store, h sqlstore.Version) (string, error) {
+	folder, topic, _ := strings.Cut(h.Name, "/")
+	docKind := "memory"
+	if folder == "notes" {
+		docKind = "note"
+	}
+	ix, err := s.TopicIndex(h.Level, docKind, topic)
+	if err != nil {
+		return "", err
+	}
+	return topicFrom(s, h, ix)
+}
+
+// topicFrom returns the text of the topic index of the head h with the lines of ix.
+func topicFrom(s *sqlstore.Store, h sqlstore.Version, ix store.Index) (string, error) {
+	b, err := s.Body(h.Body)
+	if err != nil {
+		return "", err
+	}
+	return store.RenderTopicFrom(b, ix)
+}
+
+// hasLiveHead reports whether the level holds a shown version that is not forgotten, such as a helper, which gives
+// no line in its index.
+func hasLiveHead(s *sqlstore.Store, level string) (bool, error) {
+	hs, err := s.ShownAt([]string{level})
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(hs, func(h sqlstore.Version) bool { return !h.Forgotten }), nil
+}
+
+// showSession prints the transcript of the archive that id selects: its header as one line, then each line as its
+// time, who spoke and its text. id is the key of a transcript, or a prefix of a session. An id that fits several
+// transcripts prints their keys, and an error.
+func showSession(env Env, id string) error {
+	dir, err := storeDir()
+	if err != nil {
+		return err
+	}
+	// show reads only an archive that a sync made, and creates none.
+	if _, err := os.Stat(filepath.Join(dir, archive.File)); errors.Is(err, fs.ErrNotExist) {
+		return inputErrf("%s%s names no transcript: the archive of transcripts is empty", sessionPrefix, id)
+	}
+	a, err := archive.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	ts, err := a.Transcripts(id)
+	if err != nil {
+		return err
+	}
+	switch len(ts) {
+	case 0:
+		return inputErrf("%s%s names no transcript: session:<id> takes the key of a transcript, or a prefix of its session", sessionPrefix, id)
+	case 1:
+	default:
+		var w strings.Builder
+		for _, t := range ts {
+			fmt.Fprintf(&w, "%s%s\n", sessionPrefix, t.Key)
+		}
+		if _, err := io.WriteString(env.Out, w.String()); err != nil {
+			return fmt.Errorf("print the keys of the transcripts: %w", err)
+		}
+		return inputErrf("%s%s fits %d transcripts: show one by its key, as printed above", sessionPrefix, id, len(ts))
+	}
+	lines, err := a.Lines(ts[0].ID)
+	if err != nil {
+		return err
+	}
+	var w bytes.Buffer
+	enc := json.NewEncoder(&w)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(ts[0].Header); err != nil {
+		return fmt.Errorf("print the header of the transcript: %w", err)
+	}
+	for _, l := range lines {
+		fmt.Fprintf(&w, "%s %s: %s\n", l.Time, l.Who, l.Text)
+	}
+	if _, err := env.Out.Write(w.Bytes()); err != nil {
+		return fmt.Errorf("print the transcript: %w", err)
+	}
+	return nil
+}

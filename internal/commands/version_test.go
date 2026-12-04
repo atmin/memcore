@@ -38,7 +38,7 @@ func TestVersionLine(t *testing.T) {
 
 func TestVersion(t *testing.T) {
 	home := newHome(t)
-	sqlEnv(t)
+	storeEnv(t)
 	out, err := run(t, home, "", "version")
 	if err != nil || out != "memcore dev\n" {
 		t.Errorf("version: %v, output %q, want %q", err, out, "memcore dev\n")

@@ -17,7 +17,7 @@ func fakeWikiApp(t *testing.T, system string) (home, calls, store string) {
 	home, _ = fakeApp(t, system, 0)
 	t.Setenv("CLAUDECODE", "")
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	store = sqlEnv(t)
+	store = storeEnv(t)
 	t.Setenv("MEMCORE_PORT", "")
 	calls = t.TempDir()
 	bin := t.TempDir()

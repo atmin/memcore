@@ -115,7 +115,7 @@ func putT(t *testing.T, dir, p, body string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := openSQL(t, dir)
+	s := openStoreT(t, dir)
 	defer s.Close()
 	c := sqlstore.Change{Level: level, Kind: kind, Name: name, Body: []byte(body), Reason: "A test."}
 	head, err := s.Head(level, kind, name)

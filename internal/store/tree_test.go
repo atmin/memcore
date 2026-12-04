@@ -16,19 +16,19 @@ var walkAllowed = map[string]string{
 	// The reader itself.
 	"internal/store/tree.go": "the reader of the working tree",
 	// The folders of Claude Code, which lie outside the memory repo.
-	"internal/commands/sqlsetup.go::importStoreAutoMemory": "lists the project folders of Claude Code",
-	"internal/commands/sqlsetup.go::importTodo":            "lists the auto-memory of a project of Claude Code",
-	"internal/commands/sqlsetup.go::importBlockers":        "lists the auto-memory files of Claude Code",
-	"internal/commands/snapshot.go::transcriptFiles":       "lists the transcripts of Claude Code",
+	"internal/commands/setup.go::importStoreAutoMemory": "lists the project folders of Claude Code",
+	"internal/commands/setup.go::importTodo":            "lists the auto-memory of a project of Claude Code",
+	"internal/commands/setup.go::importBlockers":        "lists the auto-memory files of Claude Code",
+	"internal/commands/snapshot.go::transcriptFiles":    "lists the transcripts of Claude Code",
 	// The folder of Codex, which lies outside the memory repo.
 	"internal/commands/snapshot.go::codexFiles": "lists the session files of Codex",
 	"internal/readers/claude.go::ProjectDirs":   "finds the directories that a project folder of Claude Code names",
 	// Other directories.
-	"internal/commands/sqlimport.go::importTree":       "walks a tree for the SQLite store, with no git, by the ignore list of init",
-	"internal/commands/sqlarchive.go::listTranscripts": "walks a folder of transcripts for the archive, which lies outside the memory repo",
-	"internal/commands/sqlexport.go::checkEmpty":       "checks the folder that an export writes into",
-	"internal/commands/sqlfiles.go::removeUnwanted":    "cleans the folder files of the SQLite store, which memcore writes",
-	"internal/commands/sqlfiles.go::linkScripts":       "reads ~/.local/bin, to remove the links of the SQLite store",
+	"internal/commands/import.go::importTree":       "walks a tree for the SQLite store, with no git, by the ignore list of init",
+	"internal/commands/archive.go::listTranscripts": "walks a folder of transcripts for the archive, which lies outside the memory repo",
+	"internal/commands/export.go::checkEmpty":       "checks the folder that an export writes into",
+	"internal/commands/files.go::removeUnwanted":    "cleans the folder files of the SQLite store, which memcore writes",
+	"internal/commands/files.go::linkScripts":       "reads ~/.local/bin, to remove the links of the SQLite store",
 	// The reads of a named path, which find the spelling of a path that a caller names.
 	"internal/commands/reads.go::spelling":  "reads a named path, to find its spelling on disk",
 	"internal/commands/paths.go::exactCase": "reads a named path, to check its case on disk",
