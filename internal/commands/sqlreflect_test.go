@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/atmin/memcore/internal/archive"
+	"github.com/atmin/memcore/internal/bucket"
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/thinking"
 )
@@ -1058,5 +1060,371 @@ func TestStoreHelpOfReflectNamesNoBranch(t *testing.T) {
 				t.Errorf("%v does not name %q:\n%s", args, word, out)
 			}
 		}
+	}
+}
+
+// recordOf returns a record of the transcript key of session, with one correction that quotes quote.
+func recordOf(session, key, quote string) reflectRecord {
+	c := reflectCorrection{Time: passOld.Format(time.RFC3339), Quote: quote, Summary: "s", Verdict: verdictCapture}
+	return reflectRecord{Session: session, File: key, Lines: 1, Level: "~", Corrections: []reflectCorrection{c}}
+}
+
+// writeRecords replaces reflect.jsonl of the store in dir with the records, and then the extra lines.
+func writeRecords(t *testing.T, dir string, records []reflectRecord, extra ...string) {
+	t.Helper()
+	var b strings.Builder
+	for _, r := range records {
+		line, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(append(line, '\n'))
+	}
+	for _, line := range extra {
+		b.WriteString(line + "\n")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, storeReflectFile), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// recordsText returns the text of reflect.jsonl of the store in dir.
+func recordsText(t *testing.T, dir string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, storeReflectFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// shopRecords writes the records of the session s1, of its variant and of the session s2 to the store in dir.
+func shopRecords(t *testing.T, dir string) {
+	t.Helper()
+	writeRecords(t, dir, []reflectRecord{
+		recordOf("s1", shopKey, purgedText),
+		recordOf("s1", shopVariant, "Another "+purgedWord+"."),
+		recordOf("s2", sessionKey("s2"), "Water the beans."),
+	})
+}
+
+// wantNoShopRecord checks that reflect.jsonl of the store in dir holds no record of s1, and the record of s2.
+func wantNoShopRecord(t *testing.T, dir string) {
+	t.Helper()
+	text := recordsText(t, dir)
+	if strings.Contains(text, purgedText) || strings.Contains(text, purgedWord) || strings.Contains(text, `"session":"s1"`) {
+		t.Errorf("reflect.jsonl holds a record of s1:\n%s", text)
+	}
+	if !strings.Contains(text, "Water the beans.") {
+		t.Errorf("reflect.jsonl lost the record of s2:\n%s", text)
+	}
+}
+
+func TestPurgeSessionDropsItsRecords(t *testing.T) {
+	_, dir := purgedSessionStore(t)
+	writeRecords(t, dir, []reflectRecord{recordOf("s1", shopKey, purgedText), recordOf("s2", sessionKey("s2"), "Water the beans.")})
+	purgeSessionT(t, "s1")
+	wantNoShopRecord(t, dir)
+}
+
+func TestPurgeSessionDropsTheRecordOfEachVariant(t *testing.T) {
+	_, dir := purgedSessionStore(t)
+	shopRecords(t, dir)
+	purgeSessionT(t, "s1")
+	wantNoShopRecord(t, dir)
+}
+
+func TestPurgeSessionFailsWhileAReflectPassRuns(t *testing.T) {
+	_, dir := purgedSessionStore(t)
+	shopRecords(t, dir)
+	unlock, ok, err := lockStoreFile(dir, reflectLock)
+	if err != nil || !ok {
+		t.Fatalf("take the lock: %v, %v", ok, err)
+	}
+	out, err := purgeSessionRun(t, "s1")
+	unlock()
+	if !errors.Is(err, errReflectRuns) || !strings.Contains(err.Error(), "a reflect pass runs") {
+		t.Errorf("purge while a reflect pass runs returned %v, want errReflectRuns:\n%s", err, out)
+	}
+	if got := sessionKeys(t, dir); len(got) != 2 {
+		t.Errorf("the archive holds %v, want both transcripts", got)
+	}
+	if text := recordsText(t, dir); !strings.Contains(text, purgedText) {
+		t.Errorf("the refused purge changed reflect.jsonl:\n%s", text)
+	}
+}
+
+func TestPurgeSessionDropsItsRecordsBeforeAFailedRequest(t *testing.T) {
+	home, dir, _, folder := transcriptStore(t, purgedText)
+	restNow(t)
+	writeSession(t, home, "s2", "Water the beans.")
+	syncT(t, dir)
+	shopRecords(t, dir)
+	fail := func(string) error { return errors.New("the invented request failed") }
+	withBucket(t, &hookedBucket{Bucket: folder, put: fail, get: fail, list: fail})
+	if out, err := purgeSessionRun(t, "s1"); err == nil {
+		t.Fatalf("purge with failed requests returned no error:\n%s", out)
+	}
+	wantNoShopRecord(t, dir)
+}
+
+func TestPurgeSessionDropsItsRecordsWhenTheFetchRefusesAnObject(t *testing.T) {
+	home, dir, _, folder := transcriptStore(t, purgedText)
+	restNow(t)
+	writeSession(t, home, "s2", "Water the beans.")
+	syncT(t, dir)
+	shopRecords(t, dir)
+	if err := folder.Put(context.Background(), "session/broken", []byte("no object")); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := purgeSessionRun(t, "s1"); err == nil {
+		t.Fatalf("purge with a refused object returned no error:\n%s", out)
+	}
+	wantNoShopRecord(t, dir)
+}
+
+// removedOnB makes two machines that hold the sessions s1 and s2, and purges s2 on the second machine, so the
+// bucket holds its removal. The first machine holds a record of each session, and has not fetched the removal.
+func removedOnB(t *testing.T) (a, b machine, folder *bucket.Folder) {
+	t.Helper()
+	a, b, _, folder = twoMachines(t)
+	restNow(t)
+	writeSession(t, a.home, "s1", purgedText)
+	writeSession(t, a.home, "s2", "Water the beans.")
+	a.sync(t)
+	b.sync(t)
+	writeRecords(t, a.dir, []reflectRecord{recordOf("s1", shopKey, purgedText), recordOf("s2", sessionKey("s2"), "Water the beans.")})
+	b.use(t)
+	purgeSessionT(t, "s2")
+	a.use(t)
+	return a, b, folder
+}
+
+func TestPurgeSessionDropsTheRecordsOfAFetchedRemoval(t *testing.T) {
+	a, _, _ := removedOnB(t)
+	purgeSessionT(t, "s1")
+	if text := recordsText(t, a.dir); text != "" {
+		t.Errorf("reflect.jsonl holds records of the removed sessions:\n%s", text)
+	}
+}
+
+func TestPurgeSessionDropsAgainAfterAStoppedBucketWork(t *testing.T) {
+	a, _, folder := removedOnB(t)
+	// The fetch brings the removal of s2, and the put of the removal of s1 fails.
+	withBucket(t, &hookedBucket{Bucket: folder, put: func(key string) error {
+		if strings.HasPrefix(key, "removed/") {
+			return errors.New("the invented request failed")
+		}
+		return nil
+	}})
+	if out, err := purgeSessionRun(t, "s1"); err == nil {
+		t.Fatalf("purge with a failed request returned no error:\n%s", out)
+	}
+	if text := recordsText(t, a.dir); text != "" {
+		t.Errorf("reflect.jsonl holds records of the removed sessions:\n%s", text)
+	}
+}
+
+func TestPurgeSessionReportsAFailedDrop(t *testing.T) {
+	_, dir, _, folder := transcriptStore(t, purgedText)
+	restNow(t)
+	syncT(t, dir)
+	shopRecords(t, dir)
+	if err := os.MkdirAll(filepath.Join(dir, storeReflectFile+".new", "held"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := purgeSessionRun(t, "s1")
+	if err == nil || !strings.Contains(err.Error(), "reflect.jsonl still holds its records") || !strings.Contains(err.Error(), "next sync") {
+		t.Fatalf("purge with a failed drop returned %v, want the next sync:\n%s", err, out)
+	}
+	if got := sessionKeys(t, dir); len(got) != 0 {
+		t.Errorf("the archive holds %v, want the session removed", got)
+	}
+	if got := listKeys(t, folder, "removed/"); len(got) != 1 {
+		t.Errorf("removed/ holds %v, want the removal of the bucket work", got)
+	}
+	if !strings.Contains(out, "The bucket holds the removal") {
+		t.Errorf("the bucket work did not end:\n%s", out)
+	}
+}
+
+func TestAFetchedRemovalDropsItsRecords(t *testing.T) {
+	a, _, _ := removedOnB(t)
+	a.sync(t)
+	text := recordsText(t, a.dir)
+	if strings.Contains(text, "Water the beans.") || !strings.Contains(text, purgedText) {
+		t.Errorf("reflect.jsonl after the fetch of the removal of s2:\n%s", text)
+	}
+}
+
+// removedLocally makes a store with no bucket whose archive holds the session s1 and the removal of s2, and a
+// record of each. It returns the folder of the store.
+func removedLocally(t *testing.T) string {
+	t.Helper()
+	home := newHome(t)
+	dir := sqlEnv(t)
+	writeSession(t, home, "s1", purgedText)
+	writeSession(t, home, "s2", "Water the beans.")
+	syncT(t, dir)
+	a, err := archive.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Remove(archive.Root(sessionKey("s2")), 100); err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	writeRecords(t, dir, []reflectRecord{recordOf("s1", shopKey, purgedText), recordOf("s2", sessionKey("s2"), "Water the beans.")})
+	if _, err := os.Stat(filepath.Join(dir, bucketFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the store has a bucket, or the check failed: %v", err)
+	}
+	return dir
+}
+
+// wantS2Dropped checks that reflect.jsonl of the store in dir holds the record of s1, and none of s2.
+func wantS2Dropped(t *testing.T, dir string) {
+	t.Helper()
+	if text := recordsText(t, dir); strings.Contains(text, "Water the beans.") || !strings.Contains(text, purgedText) {
+		t.Errorf("reflect.jsonl holds:\n%s\nwant only the record of s1", text)
+	}
+}
+
+func TestASyncWithNoBucketDropsTheRecords(t *testing.T) {
+	dir := removedLocally(t)
+	syncT(t, dir)
+	wantS2Dropped(t, dir)
+}
+
+func TestASyncDropsTheRecordsAfterAFailedRewrite(t *testing.T) {
+	dir := removedLocally(t)
+	held := filepath.Join(dir, storeReflectFile+".new")
+	if err := os.MkdirAll(filepath.Join(held, "held"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runSync(t, dir)
+	if err != nil {
+		t.Fatalf("sync: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "The next sync tries again") || !strings.Contains(recordsText(t, dir), "Water the beans.") {
+		t.Errorf("the failed drop warns %q, and reflect.jsonl holds:\n%s", out, recordsText(t, dir))
+	}
+	if err := os.RemoveAll(held); err != nil {
+		t.Fatal(err)
+	}
+	syncT(t, dir)
+	wantS2Dropped(t, dir)
+}
+
+func TestASyncSkipsTheDropWhileAReflectPassRuns(t *testing.T) {
+	dir := removedLocally(t)
+	unlock, ok, err := lockStoreFile(dir, reflectLock)
+	if err != nil || !ok {
+		t.Fatalf("take the lock: %v, %v", ok, err)
+	}
+	syncT(t, dir)
+	if text := recordsText(t, dir); !strings.Contains(text, "Water the beans.") {
+		t.Errorf("a sync beside a pass dropped a record:\n%s", text)
+	}
+	unlock()
+	syncT(t, dir)
+	wantS2Dropped(t, dir)
+}
+
+// dropDir makes a folder of a store whose archive holds the removal of the session s1, and reflect.jsonl with a
+// record of s1, a record of s2 and a broken line.
+func dropDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	putTranscript(t, dir, "claude/p/s1.jsonl", claudeHeader("s1"), personLines(passOld, purgedText))
+	putTranscript(t, dir, "claude/p/s2.jsonl", claudeHeader("s2"), personLines(passOld, "Water the beans."))
+	a, err := archive.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Remove("claude/p/s1.jsonl", 100); err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	writeRecords(t, dir, []reflectRecord{recordOf("s1", "claude/p/s1.jsonl", purgedText), recordOf("s2", "claude/p/s2.jsonl", "Water the beans.")}, "not a record")
+	return dir
+}
+
+func TestTheDropTwiceChangesNothing(t *testing.T) {
+	dir := dropDir(t)
+	if err := dropRemovedRecords(dir); err != nil {
+		t.Fatal(err)
+	}
+	first := recordsText(t, dir)
+	if strings.Contains(first, purgedText) || !strings.Contains(first, "Water the beans.") {
+		t.Fatalf("the first drop leaves:\n%s", first)
+	}
+	old := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	p := filepath.Join(dir, storeReflectFile)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := dropRemovedRecords(dir); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(p)
+	if err != nil || recordsText(t, dir) != first || !info.ModTime().Equal(old) {
+		t.Errorf("the second drop wrote the file: %v, %v", info, err)
+	}
+}
+
+func TestTheDropKeepsTheFilePrivate(t *testing.T) {
+	dir := dropDir(t)
+	p := filepath.Join(dir, storeReflectFile)
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := dropRemovedRecords(dir); err != nil {
+		t.Fatal(err)
+	}
+	wantPrivate(t, p)
+	if _, err := os.Stat(p + ".new"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the drop left the new file, or the check failed: %v", err)
+	}
+}
+
+func TestTheDropKeepsABrokenLine(t *testing.T) {
+	dir := dropDir(t)
+	if err := dropRemovedRecords(dir); err != nil {
+		t.Fatal(err)
+	}
+	if text := recordsText(t, dir); !strings.HasSuffix(text, "\nnot a record\n") {
+		t.Errorf("the drop lost the broken line:\n%s", text)
+	}
+}
+
+func TestTheDropWithoutRecordsWritesNothing(t *testing.T) {
+	dir := dropDir(t)
+	if err := os.Remove(filepath.Join(dir, storeReflectFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := dropRemovedRecords(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{storeReflectFile, storeReflectFile + ".new"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the drop created %s, or the check failed: %v", name, err)
+		}
+	}
+}
+
+func TestTheDropWithoutAnArchiveCreatesNone(t *testing.T) {
+	dir := t.TempDir()
+	writeRecords(t, dir, []reflectRecord{recordOf("s1", "claude/p/s1.jsonl", purgedText)})
+	if err := dropRemovedRecords(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, archive.File)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the drop created the archive, or the check failed: %v", err)
+	}
+	if text := recordsText(t, dir); !strings.Contains(text, purgedText) {
+		t.Errorf("the drop changed reflect.jsonl:\n%s", text)
 	}
 }

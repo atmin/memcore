@@ -80,11 +80,26 @@ func runSQLSync(env Env, args []string) error {
 	rows, err := syncBucket(env, dir)
 	unlock()
 	archiveSync(env, dir, rows)
+	syncDrop(env, dir)
 	// The end of the sync is the end of the transcript work, so a long upload holds back the next sync.
 	if merr := markSyncEnded(dir); merr != nil {
 		fmt.Fprintf(env.Err, "warning: %v\n", merr)
 	}
 	return err
+}
+
+// syncDrop drops the records of reflect of each removed session, also on a store with no bucket. It takes
+// reflect.lock with one try, and skips the drop while a pass holds it. A drop that fails prints a warning, and the
+// next sync tries again.
+func syncDrop(env Env, dir string) {
+	unlock, ok, err := lockStoreFile(dir, reflectLock)
+	if err == nil && ok {
+		err = dropRemovedRecords(dir)
+		unlock()
+	}
+	if err != nil {
+		fmt.Fprintf(env.Err, "warning: drop the records of the removed sessions: %v. The next sync tries again\n", err)
+	}
 }
 
 // transcriptRest is how long each source file of a transcript must stay unchanged before a sync puts the transcript.

@@ -581,3 +581,23 @@ func TestAnArchiveOfTheFirstBuildOpens(t *testing.T) {
 		t.Errorf("the archive holds %v after a removal, want the other transcript", got)
 	}
 }
+
+func TestRemovedListsTheRemovedRoots(t *testing.T) {
+	a := newArchive(t)
+	if got, err := a.Removed(); err != nil || len(got) != 0 {
+		t.Errorf("Removed of a new archive = %v, %v; want nothing", got, err)
+	}
+	appendOK(t, a, rootKey, mainHeader, says("one"), nil)
+	appendOK(t, a, "claude/p/s-222.jsonl", mainHeader, says("two"), nil)
+	appendOK(t, a, "claude/p/s-333.jsonl", mainHeader, says("three"), nil)
+	removeOK(t, a, "claude/p/s-333.jsonl", 100)
+	removeOK(t, a, rootKey, 200)
+	// A removal of another machine counts too.
+	if _, err := a.ReceiveRemoval(RemovedFolder+"x", "claude/q/s-444.jsonl", 300); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{rootKey, "claude/p/s-333.jsonl", "claude/q/s-444.jsonl"}
+	if got, err := a.Removed(); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("Removed = %v, %v; want %v", got, err, want)
+	}
+}

@@ -478,3 +478,74 @@ func liveDocAt(p string) (string, error) {
 	}
 	return "", inputErrf("--with: %d live documents hold %s: %s%s: move one of them to another path first", len(docs), p, docPrefix, strings.Join(docs, ", "+docPrefix))
 }
+
+// dropRemovedRecords removes from reflect.jsonl each record whose transcript has a removed root in the archive. It
+// writes the kept lines to reflect.jsonl.new with the mode 0600, and renames that file over reflect.jsonl. It keeps
+// a line that it cannot read, and writes nothing when no line goes. Without an archive or without reflect.jsonl it
+// does nothing, and creates neither. It keeps no state, so a second call changes nothing.
+func dropRemovedRecords(dir string) error {
+	if ok, err := hasArchive(dir); err != nil || !ok {
+		return err
+	}
+	p := filepath.Join(dir, storeReflectFile)
+	b, err := os.ReadFile(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the records of reflect: %w", err)
+	}
+	a, err := archive.Open(dir)
+	if err != nil {
+		return err
+	}
+	roots, err := a.Removed()
+	a.Close()
+	if err != nil {
+		return err
+	}
+	gone := map[string]bool{}
+	for _, root := range roots {
+		gone[root] = true
+	}
+	var kept []byte
+	dropped := false
+	for _, line := range bytes.SplitAfter(b, []byte("\n")) {
+		var r struct {
+			File string `json:"file"`
+		}
+		if json.Unmarshal(line, &r) == nil && r.File != "" && gone[archive.Root(r.File)] {
+			dropped = true
+			continue
+		}
+		kept = append(kept, line...)
+	}
+	if !dropped {
+		return nil
+	}
+	return replacePrivate(p, kept)
+}
+
+// replacePrivate replaces the file p with b: it writes p.new with the mode 0600, and renames it over p.
+func replacePrivate(p string, b []byte) error {
+	tmp := p + ".new"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("write %s: %w", filepath.Base(tmp), err)
+	}
+	err = f.Chmod(0o600)
+	if err == nil {
+		_, err = f.Write(b)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, p)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("write %s: %w", filepath.Base(p), err)
+	}
+	return nil
+}

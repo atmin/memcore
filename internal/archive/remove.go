@@ -292,6 +292,27 @@ func (a *Archive) truncateLog() error {
 	return nil
 }
 
+// Removed returns each removed root of the archive, sorted: the roots of this machine and the fetched ones.
+func (a *Archive) Removed() ([]string, error) {
+	rows, err := a.db.Query(`SELECT key FROM removed ORDER BY key`)
+	if err != nil {
+		return nil, fmt.Errorf("read the removed sessions: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var root string
+		if err := rows.Scan(&root); err != nil {
+			return nil, fmt.Errorf("read the removed sessions: %w", err)
+		}
+		out = append(out, root)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the removed sessions: %w", err)
+	}
+	return out, nil
+}
+
 // UnsentRemovals returns each removed root that no row of object under removed/ names, sorted by the root.
 func (a *Archive) UnsentRemovals() ([]Removal, error) {
 	rows, err := a.db.Query(`SELECT r.key, r.time FROM removed r

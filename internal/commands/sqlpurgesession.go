@@ -17,6 +17,9 @@ import (
 // errPassRuns is the error of a removal while another process holds archive.lock.
 var errPassRuns = errors.New("an archive pass runs on this store, and nothing is removed: run the command again when it ends")
 
+// errReflectRuns is the error of a removal while another process holds reflect.lock.
+var errReflectRuns = errors.New("a reflect pass runs on this store, and nothing is removed: run the command again when it ends")
+
 // runPurgeSession removes the session of id from the archive for good, after the person confirms: the family of
 // the transcripts that id selects, as show session:<id> selects them. Their keys must have one root, or it prints
 // the keys and fails. It lists each transcript of the family, and names what it does not reach. After a yes it
@@ -26,9 +29,13 @@ var errPassRuns = errors.New("an archive pass runs on this store, and nothing is
 // the files that fails twice, or an object that the fetch refused leaves the family removed here, and the command
 // says that the bucket may still hold it.
 //
+// Before the removal it takes reflect.lock with one try, and holds it to the end. Right after the removal, and again
+// on each return after it, it drops the records of reflect of each removed session. A drop that fails stops nothing,
+// and the error of the last drop joins the result.
+//
 // The event of the command holds no path. The id, the root and each key are input, so no error in the use log quotes
 // them.
-func runPurgeSession(env Env, id string) error {
+func runPurgeSession(env Env, id string) (err error) {
 	e := env.event()
 	e.input(id)
 	dir, err := storeDir()
@@ -100,6 +107,15 @@ func runPurgeSession(env Env, id string) error {
 		_, err := fmt.Fprintln(env.Out, "Nothing removed.")
 		return err
 	}
+	// A running reflect pass may append a record of the session, so the purge refuses to run beside one.
+	unlockReflect, held, err := lockStoreFile(dir, reflectLock)
+	if err != nil {
+		return err
+	}
+	if !held {
+		return errReflectRuns
+	}
+	defer unlockReflect()
 	unlock, held, err := lockStoreFile(dir, archiveLock)
 	if err != nil {
 		return err
@@ -115,6 +131,14 @@ func runPurgeSession(env Env, id string) error {
 	// The pass and the transcript work open the archive themselves.
 	a.Close()
 	a = nil
+	// The first drop runs before any request. The last one also drops the records of a removal that the bucket
+	// work fetched.
+	_ = dropRemovedRecords(dir) // the last drop reports its error
+	defer func() {
+		if derr := dropRemovedRecords(dir); derr != nil {
+			err = errors.Join(err, fmt.Errorf("the session is removed, but reflect.jsonl still holds its records: %w. The next sync drops them", derr))
+		}
+	}()
 	if _, err := fmt.Fprintf(env.Out, "Removed the session here: %d transcripts.\n", n); err != nil {
 		return fmt.Errorf("print the removal: %w", err)
 	}
