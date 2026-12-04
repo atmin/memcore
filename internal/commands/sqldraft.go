@@ -100,7 +100,6 @@ func runSQLDraft(env Env, args []string) error {
 		}
 	}
 	if kind == "script" {
-		// The work tree holds no link on PATH, so every name that PATH holds is taken.
 		if err := freeScriptName(t, name); err != nil {
 			return err
 		}

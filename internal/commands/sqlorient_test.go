@@ -1,7 +1,6 @@
 package commands
 
 import (
-	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -13,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
 )
 
@@ -37,38 +35,6 @@ func withoutGit(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 }
 
-func TestOrientIndexesEqualTheGitStore(t *testing.T) {
-	home, repo := gitStoreTree(t)
-	dirs := []string{home, filepath.Join(home, "dev"), filepath.Join(home, "dev", "app"), mkdirT(t, filepath.Join(home, "dev", "app", "src", "deep"))}
-	gitOrient := map[string]string{}
-	for _, dir := range dirs {
-		out, err := run(t, dir, "", "orient")
-		if err != nil {
-			t.Fatalf("orient with the git store from %s: %v\n%s", dir, err, out)
-		}
-		gitOrient[dir] = strings.ReplaceAll(indexPart(t, out), " [unreviewed]", "")
-	}
-	sqlEnv(t)
-	importT(t, repo)
-	withoutGit(t)
-
-	for _, dir := range dirs {
-		out, err := run(t, dir, "", "orient")
-		if err != nil {
-			t.Fatalf("orient with the SQLite store from %s: %v\n%s", dir, err, out)
-		}
-		if got := indexPart(t, out); got != gitOrient[dir] {
-			t.Errorf("orient from %s prints the indexes\n%s\nwant the indexes of the git store\n%s", dir, got, gitOrient[dir])
-		}
-	}
-	deep := indexPart(t, mustOrient(t, dirs[3]))
-	for _, title := range []string{"\n~/dev/app\n", "\n~/dev\n", "\n~\n", "1 plan and 1 note: memcore show dev/app/README.md lists them."} {
-		if !strings.Contains(deep, title) {
-			t.Errorf("orient from a folder inside a repo does not print %q:\n%s", title, deep)
-		}
-	}
-}
-
 // mustOrient runs orient in dir, and fails the test on an error.
 func mustOrient(t *testing.T, dir string) string {
 	t.Helper()
@@ -80,9 +46,9 @@ func mustOrient(t *testing.T, dir string) string {
 }
 
 func TestOrientListsTheCommandsOfTheStore(t *testing.T) {
-	home, repo, _ := newMemory(t)
+	home := newHome(t)
 	dir := sqlEnv(t)
-	importT(t, repo)
+	importT(t, plainTree(t))
 	withoutGit(t)
 
 	out := mustOrient(t, home)
@@ -120,7 +86,7 @@ func wantStoreCommands(t *testing.T, print string, want []string) {
 			listed = append(listed, name)
 		}
 	}
-	if len(storeCommandNames) != 17 || strings.Join(listed, ",") != strings.Join(want, ",") {
+	if len(storeCommandNames) != 18 || strings.Join(listed, ",") != strings.Join(want, ",") {
 		t.Errorf("the print lists the commands %v, want the %d commands %v:\n%s", listed, len(want), want, print)
 	}
 	gitOnly := regexp.MustCompile(`\b(push|recover|drop)\b`)
@@ -305,71 +271,6 @@ func TestReadsLeaveAGitRepoUntouched(t *testing.T) {
 		if after[p] != b {
 			t.Errorf("the reads changed %s", p)
 		}
-	}
-}
-
-func TestSwitchOffKeepsTheGitReads(t *testing.T) {
-	home, repo, _ := newMemory(t)
-	remember(t, home, "fact", "Read when you need the fact.")
-	file, err := os.ReadFile(filepath.Join(repo, "memories", "fact.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, value := range []string{"", "git", "SQLite"} {
-		t.Setenv("MEMCORE_STORE", value)
-		t.Setenv("MEMCORE_HOME", filepath.Join(t.TempDir(), "store"))
-
-		if out := mustOrient(t, home); !strings.HasPrefix(out, "memcore keeps the long-term memory of your agents, in "+tilde(repo)+".") || !strings.Contains(out, "  memcore remember") {
-			t.Errorf("MEMCORE_STORE=%q: orient does not print the git store:\n%s", value, out)
-		}
-		if out, err := run(t, home, "", "show", "memories/fact.md"); err != nil || out != string(file) {
-			t.Errorf("MEMCORE_STORE=%q: show prints %q, %v; want the file of the git store", value, out, err)
-		}
-		var out bytes.Buffer
-		if err := Run(Env{Dir: home, In: strings.NewReader(""), Out: &out, Err: &out}, "history", []string{"memories/fact.md"}); !errors.Is(err, ErrUnknown) {
-			t.Errorf("MEMCORE_STORE=%q: history returns %v, want %v", value, err, ErrUnknown)
-		}
-		if _, err := os.Stat(os.Getenv("MEMCORE_HOME")); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("MEMCORE_STORE=%q: the store folder exists, or the check failed: %v", value, err)
-		}
-	}
-}
-
-func TestOrientCountsAsTheGitStore(t *testing.T) {
-	home, repo, _ := newMemory(t)
-	doc := func(name string) string {
-		return "---\nname: " + name + "\ndescription: Read when you need " + name + ".\n---\n"
-	}
-	for _, p := range []string{"plans/a.md", "plans/x/README.md", "plans/x/b.md", "notes/n.md", "notes/.hidden/c.md", "notes/t/d.md"} {
-		writeT(t, repo, "dev/"+p, doc(strings.TrimSuffix(filepath.Base(p), ".md")))
-	}
-	writeT(t, repo, "dev/notes/t/README.md", "---\nname: t\ndescription: Read when you need t.\n---\n\n# notes/t in ~/dev\n")
-	writeT(t, repo, "dev/README.md", "# ~/dev\n")
-	gitT(t, repo, "add", "-A")
-	gitT(t, repo, "commit", "-q", "-m", "test: plans and notes")
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	want := strings.ReplaceAll(indexPart(t, mustOrient(t, dev)), " [unreviewed]", "")
-	if !strings.Contains(want, "2 plans and 2 notes: memcore show dev/README.md lists them.") {
-		t.Fatalf("the git store counts\n%s\nwant 2 plans and 2 notes", want)
-	}
-	dir := sqlEnv(t)
-	importT(t, repo)
-	withoutGit(t)
-
-	if got := indexPart(t, mustOrient(t, dev)); got != want {
-		t.Errorf("orient counts\n%s\nwant the counts of the git store\n%s", got, want)
-	}
-
-	s := openSQL(t, dir)
-	n, err := s.Head("dev", "note", "n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeSQL(t, s, nextSQL(n, doc("n")+"\nOne head.\n"))
-	writeSQL(t, s, nextSQL(n, doc("n")+"\nAnother head.\n"))
-	writeSQL(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "dev", Kind: "note", Name: "n", Body: []byte(doc("n") + "\nA second document.\n")})
-	if got := indexPart(t, mustOrient(t, dev)); got != want {
-		t.Errorf("orient with three heads at one note path counts\n%s\nwant one note there\n%s", got, want)
 	}
 }
 

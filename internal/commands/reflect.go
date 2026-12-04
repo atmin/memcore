@@ -9,14 +9,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/atmin/memcore/internal/store"
 	"github.com/atmin/memcore/internal/thinking"
 )
 
@@ -32,10 +29,6 @@ type reflectCorrection struct {
 	Verdict string `json:"verdict,omitempty"` // capture, retrieval, application, stale or unrelated
 	Path    string `json:"path,omitempty"`    // the memory of a retrieval miss, an application miss or a stale memory
 	Reason  string `json:"reason,omitempty"`  // one sentence of the judge
-}
-
-func (c reflectCorrection) forJudge() thinking.Correction {
-	return thinking.Correction{Time: c.Time, Quote: c.Quote, Summary: c.Summary}
 }
 
 // reflectRecord is one line of reflect.jsonl: what a reflect pass found in one file of the transcripts branch, or in
@@ -77,17 +70,6 @@ type reflectUnit struct {
 	Start   time.Time
 }
 
-// reflectPath is the file of the records of reflect passes, in the local state.
-func reflectPath(repo string) string {
-	return filepath.Join(store.StateDir(repo), "reflect.jsonl")
-}
-
-// readReflect returns the records of the reflect passes, in the order of the file. A later record of a file of the
-// transcripts branch replaces an earlier one, at the place of the later one. A missing file holds no record.
-func readReflect(repo string) ([]reflectRecord, error) {
-	return readReflectFile(reflectPath(repo))
-}
-
 // readReflectFile returns the records of the file p as readReflect does.
 func readReflectFile(p string) ([]reflectRecord, error) {
 	f, err := os.Open(p)
@@ -125,11 +107,6 @@ func readReflectFile(p string) ([]reflectRecord, error) {
 		}
 	}
 	return records, nil
-}
-
-// appendReflect appends one record to the records of the reflect passes.
-func appendReflect(repo string, r reflectRecord) error {
-	return appendReflectFile(reflectPath(repo), r, false)
 }
 
 // appendReflectFile appends one record to the file p. With private, the file gets the mode 0600, also when it
@@ -248,17 +225,6 @@ type reflectAnswer struct {
 	Doc      string `json:"doc,omitempty"`    // the id of the document of Path, on the new store
 }
 
-// answersPath is the file of the answers, in the local state.
-func answersPath(repo string) string {
-	return filepath.Join(store.StateDir(repo), "answers.jsonl")
-}
-
-// readAnswers returns the answers by the id of their correction. The newest answer of an id replaces the older
-// ones. A missing file holds no answer.
-func readAnswers(repo string) (map[string]reflectAnswer, error) {
-	return readAnswersFile(answersPath(repo))
-}
-
 // readAnswersFile returns the answers of the file p as readAnswers does.
 func readAnswersFile(p string) (map[string]reflectAnswer, error) {
 	answers := map[string]reflectAnswer{}
@@ -288,11 +254,6 @@ func readAnswersFile(p string) (map[string]reflectAnswer, error) {
 	return answers, nil
 }
 
-// appendAnswers appends answers to the file of the answers, in one write.
-func appendAnswers(repo string, answers []reflectAnswer) error {
-	return appendAnswersFile(answersPath(repo), answers, false)
-}
-
 // appendAnswersFile appends answers to the file p, in one write. private sets the mode as appendReflectFile does.
 func appendAnswersFile(p string, answers []reflectAnswer, private bool) error {
 	var lines []byte
@@ -320,70 +281,6 @@ func sessionOf(p string) (agent, session string, ok bool) {
 	}
 	id, _, _ := strings.Cut(strings.TrimSuffix(parts[2], ".jsonl"), ".")
 	return parts[0], id, id != ""
-}
-
-// reflectSessions returns the files of the transcripts branch that a reflect pass judges now, by the oldest start of
-// their sessions first. A file counts when all of these hold:
-//   - It is the transcript of a main session, or a version beside it.
-//   - The use log holds a start of that session, so memcore knows what the session saw.
-//   - No record holds the blob of the file.
-//   - Its last line is older than settled.
-//
-// The start of a session of Claude Code is its first session-start hook. The unit takes its level and its directory
-// from that event. A session of Codex has no hook, so its start is its first event with the agent codex. The unit
-// takes its level from that event, and its directory from the header of the transcript. A codex exec run is no
-// session with the person, so a transcript whose header holds "source":"exec" does not count.
-func reflectSessions(repo string, events []Event, records []reflectRecord, now time.Time) ([]reflectUnit, error) {
-	ref, ok := revParse(repo, transcriptsRef)
-	if !ok {
-		return nil, nil
-	}
-	starts := sessionStarts(events)
-	done := map[string]bool{}
-	for _, r := range records {
-		done[r.Blob] = true
-	}
-	tree, err := store.Git(repo, "ls-tree", "-r", "-z", ref)
-	if err != nil {
-		return nil, fmt.Errorf("read the transcripts branch: %w", err)
-	}
-	var units []reflectUnit
-	for _, entry := range strings.Split(strings.TrimRight(tree, "\x00"), "\x00") {
-		meta, p, ok := strings.Cut(entry, "\t")
-		f := strings.Fields(meta)
-		if !ok || len(f) != 3 {
-			continue
-		}
-		agent, session, ok := sessionOf(p)
-		if !ok || done[f[2]] {
-			continue
-		}
-		start, ok := starts[agent][session]
-		if !ok {
-			continue
-		}
-		content, err := store.Git(repo, "cat-file", "blob", f[2])
-		if err != nil {
-			return nil, fmt.Errorf("read %s on the transcripts branch: %w", p, err)
-		}
-		if last, ok := lastLineTime(content); !ok || now.Sub(last) < settled {
-			continue
-		}
-		dir := start.Dir
-		if agent == "codex" {
-			h := transcriptHeader(content)
-			if h.Source == "exec" {
-				continue
-			}
-			dir = ""
-			if h.Dir != "" {
-				dir = tilde(h.Dir)
-			}
-		}
-		units = append(units, reflectUnit{Session: session, File: p, Blob: f[2], Dir: dir, Level: start.Level, Start: eventTime(start)})
-	}
-	sortUnits(units)
-	return units, nil
 }
 
 // sortUnits orders units by the oldest start of their sessions first. The files of one session stay together.
@@ -429,33 +326,6 @@ type header struct {
 	Source string `json:"source"` // exec for a codex exec run
 }
 
-// transcriptHeader returns the header of a trimmed transcript, or an empty header when the first line is none.
-func transcriptHeader(content string) header {
-	first, _, _ := strings.Cut(content, "\n")
-	var h header
-	if json.Unmarshal([]byte(first), &h) != nil {
-		return header{}
-	}
-	return h
-}
-
-// lastLineTime returns the time of the last line of a trimmed transcript that has one, and false when no line has.
-func lastLineTime(content string) (time.Time, bool) {
-	lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		var rec struct {
-			Time string `json:"time"`
-		}
-		if json.Unmarshal([]byte(lines[i]), &rec) != nil || rec.Time == "" {
-			continue
-		}
-		if t, err := time.Parse(time.RFC3339, rec.Time); err == nil {
-			return t, true
-		}
-	}
-	return time.Time{}, false
-}
-
 // The verdicts of a reflect pass about one correction.
 const (
 	verdictCapture     = "capture"     // no memory held the fact
@@ -465,57 +335,6 @@ const (
 	verdictUnrelated   = "unrelated"   // the correction concerns no memory
 	verdictBefore      = "before"      // memcore saw the session only after the correction, so no pass judges it
 )
-
-// seenCommit returns the commit of the memory repo that a session saw at a time: the commit of its newest
-// event at or before that time. It returns "" when the use log holds no such event with a commit. Then memcore
-// saw the session only after that time, and no later commit says what memory held at the time.
-func seenCommit(events []Event, session string, at time.Time) string {
-	var before *Event
-	for i := range events {
-		e := &events[i]
-		if e.Session != session || e.Commit == "" {
-			continue
-		}
-		if t := eventTime(*e); !t.After(at) && (before == nil || !t.Before(eventTime(*before))) {
-			before = e
-		}
-	}
-	if before == nil {
-		return ""
-	}
-	return before.Commit
-}
-
-// seenMemories returns the memories on the path of a level at a commit: those of the level and of each level
-// above it, up to the root. The level is as the use log holds it, ~ or ~/<level>.
-func seenMemories(repo, commit, level string) ([]thinking.Memory, error) {
-	rel := strings.TrimPrefix(strings.TrimPrefix(level, "~"), "/")
-	var memories []thinking.Memory
-	for _, l := range store.Path(rel) {
-		folder := path.Join(store.Folder(l), "memories")
-		tree, err := store.Git(repo, "ls-tree", "-r", "-z", commit, "--", folder)
-		if err != nil {
-			return nil, fmt.Errorf("list the memories of %s at %s: %w", title(l), short(commit), err)
-		}
-		for _, entry := range strings.Split(strings.TrimRight(tree, "\x00"), "\x00") {
-			meta, p, ok := strings.Cut(entry, "\t")
-			f := strings.Fields(meta)
-			if !ok || len(f) != 3 || f[1] != "blob" || !store.IsMemory(p) {
-				continue
-			}
-			text, err := store.Git(repo, "cat-file", "blob", f[2])
-			if err != nil {
-				return nil, fmt.Errorf("read %s at %s: %w", p, short(commit), err)
-			}
-			m := thinking.Memory{Path: p, Body: text}
-			if fm, body, err := store.ParseFrontmatter(strings.NewReader(text)); err == nil {
-				m.Description, m.Body = fm.Values["description"], strings.TrimSpace(body)
-			}
-			memories = append(memories, m)
-		}
-	}
-	return memories, nil
-}
 
 // verdicts turns the findings of the judge into verdicts, one for each correction. The use log decides between
 // a retrieval miss and an application miss: the session read the memory at or before the time of the correction,

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/atmin/memcore/internal/sqlstore"
-	"github.com/atmin/memcore/internal/store"
 )
 
 // storeEvents reads the use log of the store in dir, and fails the test on a line that does not parse.
@@ -98,6 +97,7 @@ func TestAStoreCommandLogsAnEvent(t *testing.T) {
 		{[]string{"init", "--bad"}, "", "error"},
 		{[]string{"join"}, "", "error"},
 		{[]string{"help"}, "", "ok"},
+		{[]string{"version"}, "", "ok"},
 		{[]string{"ui", "--bad"}, "", "error"},
 	}
 	listed := map[string]bool{}
@@ -331,55 +331,6 @@ func TestAFailedAppendOfTheStoreLogWarns(t *testing.T) {
 	}
 	if !strings.Contains(out, "warning: open the use log of the store") {
 		t.Errorf("orient prints no warning about the use log:\n%s", out)
-	}
-}
-
-func TestAGitCommandLogsToTheRepoWithTheSwitchOn(t *testing.T) {
-	home, repo, _ := newMemory(t)
-	dir := sqlEnv(t)
-	writeDoc(t, dir, "fact", "fact\n")
-	if out, err := run(t, home, "", "version"); err != nil {
-		t.Fatalf("version: %v\n%s", err, out)
-	}
-	if e := last(t, repo); e.Command != "version" || e.Outcome != "ok" {
-		t.Errorf("the last event of the memory repo is %+v, want version", e)
-	}
-	noStoreLog(t, dir)
-}
-
-func TestTheStoreLogReadsAsTheGitLog(t *testing.T) {
-	dir := t.TempDir()
-	e := &Event{Time: "2026-12-03T10:00:00Z", Command: "orient", Outcome: "ok", Level: "~/dev", Words: map[string]int{"header": 3}}
-	if err := appendStoreEvent(dir, e); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.OpenFile(filepath.Join(dir, storeLogFile), os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString("not an event\n"); err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-
-	got, broken, err := readStoreLog(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if broken != 1 || len(got) != 1 || !reflect.DeepEqual(got[0], *e) {
-		t.Errorf("readStoreLog = %+v, %d broken; want [%+v] and 1 broken", got, broken, *e)
-	}
-	repo := t.TempDir()
-	writeT(t, repo, filepath.Join(".git", "memcore", "log.jsonl"), readT(t, filepath.Join(dir, storeLogFile)))
-	if store.StateDir(repo) != filepath.Join(repo, ".git", "memcore") {
-		t.Fatalf("the state folder of a repo is %s", store.StateDir(repo))
-	}
-	fromRepo, repoBroken, err := readLog(repo)
-	if err != nil || repoBroken != broken || !reflect.DeepEqual(fromRepo, got) {
-		t.Errorf("readLog = %+v, %d, %v; want the events of readStoreLog", fromRepo, repoBroken, err)
-	}
-	if none, n, err := readStoreLog(t.TempDir()); err != nil || none != nil || n != 0 {
-		t.Errorf("readStoreLog of a folder without a log = %v, %d, %v; want nothing", none, n, err)
 	}
 }
 

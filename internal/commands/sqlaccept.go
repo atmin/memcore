@@ -19,7 +19,7 @@ func runSQLAccept(env Env, args []string) error {
 		return err
 	}
 	if len(args) == 0 {
-		return usageErr("usage: memcore accept <version> [<version> ...], with " + storeSwitch + "=sqlite")
+		return usageErr("usage: memcore accept <version> [<version> ...]")
 	}
 	var refs []string
 	for _, a := range args {

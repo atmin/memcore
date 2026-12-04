@@ -24,7 +24,7 @@ const searchCut = 200
 // --memory, it prints each shown document of the store whose body holds every word instead. An argument with a
 // space is a phrase, and no word is an operator.
 func runSQLSearch(env Env, args []string) error {
-	const usage = "usage: memcore search [--memory] <words>, with " + storeSwitch + "=sqlite"
+	const usage = "usage: memcore search [--memory] <words>"
 	memory := len(args) > 0 && args[0] == "--memory"
 	if memory {
 		args = args[1:]

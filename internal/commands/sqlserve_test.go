@@ -219,7 +219,6 @@ func TestWikiPort(t *testing.T) {
 // event to the use log.
 func TestServeStartsNoSync(t *testing.T) {
 	newHome(t)
-	t.Setenv("MEMCORE_STORE", "sqlite")
 	dir := connectedStore(t)
 	starts := syncStarts(t, nil)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")

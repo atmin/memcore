@@ -160,74 +160,6 @@ func bodiesOf(memories []thinking.Memory) map[string]string {
 	return out
 }
 
-// memoriesAt returns the memories on the path of level at the time at, from the store in dir.
-func memoriesAt(t *testing.T, dir, level string, at time.Time) []thinking.Memory {
-	t.Helper()
-	s := openSQL(t, dir)
-	memories, err := storeMemories(s, level, at.UnixNano())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return memories
-}
-
-func TestStoreMemoriesAtATime(t *testing.T) {
-	dir := t.TempDir()
-	at := reflectNow.Add(-24 * time.Hour)
-	before, after := at.Add(-time.Hour), at.Add(time.Hour)
-	putVersion(t, dir, sqlstore.NewDocID(), nil, "dev/memories/before.md", memoryAt("Read before.", "Before."), before)
-	putVersion(t, dir, sqlstore.NewDocID(), nil, "dev/memories/after.md", memoryAt("Read after.", "After."), after)
-	v1 := putVersion(t, dir, sqlstore.NewDocID(), nil, "dev/memories/revised.md", memoryAt("Read revised.", "Old."), before)
-	putVersion(t, dir, v1.Doc, &v1, "dev/memories/revised.md", memoryAt("Read revised.", "New."), after)
-	gone := putVersion(t, dir, sqlstore.NewDocID(), nil, "dev/memories/gone.md", memoryAt("Read gone.", "Gone."), before.Add(-time.Hour))
-	putVersion(t, dir, gone.Doc, &gone, "dev/memories/gone.md", "", before)
-	putVersion(t, dir, sqlstore.NewDocID(), nil, "memories/root.md", memoryAt("Read at the root.", "Root."), before)
-	putVersion(t, dir, sqlstore.NewDocID(), nil, "other/memories/other.md", memoryAt("Read other.", "Other."), before)
-	putVersion(t, dir, sqlstore.NewDocID(), nil, "dev/notes/idea.md", memoryAt("Read an idea.", "Idea."), before)
-	got := memoriesAt(t, dir, "~/dev", at)
-	want := map[string]string{"dev/memories/before.md": "Before.", "dev/memories/revised.md": "Old.", "memories/root.md": "Root."}
-	if !reflect.DeepEqual(bodiesOf(got), want) {
-		t.Errorf("the memories at the time are %q, want %q", bodiesOf(got), want)
-	}
-	for _, m := range got {
-		if m.Path == "dev/memories/before.md" && m.Description != "Read before." {
-			t.Errorf("the description of %s is %q", m.Path, m.Description)
-		}
-	}
-}
-
-func TestStoreMemoriesSkipAPurgedBody(t *testing.T) {
-	dir := t.TempDir()
-	at := reflectNow.Add(-24 * time.Hour)
-	purged := putVersion(t, dir, sqlstore.NewDocID(), nil, "memories/purged.md", memoryAt("Read purged.", "Secret."), at.Add(-time.Hour))
-	putVersion(t, dir, sqlstore.NewDocID(), nil, "memories/kept.md", memoryAt("Read kept.", "Kept."), at.Add(-time.Hour))
-	s := openSQL(t, dir)
-	if err := s.Purge(purged.Body, 1); err != nil {
-		t.Fatal(err)
-	}
-	if got, want := bodiesOf(memoriesAt(t, dir, "~", at)), map[string]string{"memories/kept.md": "Kept."}; !reflect.DeepEqual(got, want) {
-		t.Errorf("the memories are %q, want %q", got, want)
-	}
-}
-
-func TestStoreMemoriesKeepTheNewestHeadOfAPath(t *testing.T) {
-	dir := t.TempDir()
-	at := reflectNow.Add(-24 * time.Hour)
-	putVersion(t, dir, sqlstore.NewDocID(), nil, "memories/shared.md", memoryAt("Read shared.", "Older document."), at.Add(-3*time.Hour))
-	putVersion(t, dir, sqlstore.NewDocID(), nil, "memories/shared.md", memoryAt("Read shared.", "Newer document."), at.Add(-2*time.Hour))
-	v1 := putVersion(t, dir, sqlstore.NewDocID(), nil, "memories/conflict.md", memoryAt("Read conflict.", "One."), at.Add(-3*time.Hour))
-	putVersion(t, dir, v1.Doc, &v1, "memories/conflict.md", memoryAt("Read conflict.", "Left."), at.Add(-time.Hour))
-	putVersion(t, dir, v1.Doc, &v1, "memories/conflict.md", memoryAt("Read conflict.", "Right."), at.Add(-2*time.Hour))
-	// A newer forget of another document at the same path hides no live memory.
-	putVersion(t, dir, sqlstore.NewDocID(), nil, "memories/kept.md", memoryAt("Read kept.", "Kept."), at.Add(-3*time.Hour))
-	gone := putVersion(t, dir, sqlstore.NewDocID(), nil, "memories/kept.md", memoryAt("Read kept.", "Gone."), at.Add(-150*time.Minute))
-	putVersion(t, dir, gone.Doc, &gone, "memories/kept.md", "", at.Add(-time.Hour))
-	want := map[string]string{"memories/shared.md": "Newer document.", "memories/conflict.md": "Left.", "memories/kept.md": "Kept."}
-	if got := bodiesOf(memoriesAt(t, dir, "~", at)); !reflect.DeepEqual(got, want) {
-		t.Errorf("the memories are %q, want %q", got, want)
-	}
-}
-
 // correctionsAt returns a correction for each time.
 func correctionsAt(times ...time.Time) []thinking.Correction {
 	var out []thinking.Correction
@@ -333,30 +265,6 @@ func TestAStoreAppendSetsTheMode(t *testing.T) {
 			}
 			wantPrivate(t, p)
 		})
-	}
-}
-
-func TestAGitAppendKeepsTheModeOfAnExistingFile(t *testing.T) {
-	_, repo, _ := newMemory(t)
-	for _, p := range []string{reflectPath(repo), answersPath(repo)} {
-		if err := os.WriteFile(p, nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(p, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := appendReflect(repo, reflectRecord{Session: "s1", File: "claude/p1/s1.jsonl", Blob: "b1"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := appendAnswers(repo, []reflectAnswer{{ID: "abc", Session: "s1", Answered: "t"}}); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []string{reflectPath(repo), answersPath(repo)} {
-		info, err := os.Stat(p)
-		if err != nil || info.Mode().Perm() != 0o644 {
-			t.Errorf("an append of the git store left %s with %v, %v; want the mode 0644", p, info.Mode(), err)
-		}
 	}
 }
 
@@ -672,24 +580,6 @@ func TestStoreReflectRefusesBadFlags(t *testing.T) {
 	}
 }
 
-func TestStoreReflectReadsNoStoredSetting(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	gitT(t, repo, "config", "memcore.reflectbudget", "0.01")
-	gitT(t, repo, "config", "memcore.reflectmodel", "haiku")
-	gitT(t, repo, "config", "memcore.reflectagent", "llama")
-	dir := sqlEnv(t)
-	passStore(t, dir)
-	calls := fakeAgent(t, twoCorrections(0.10), heldAndNone(0.05))
-	out := reflectT(t, home)
-	wantLines(t, out, "Judged 2 sessions with 2 corrections", "No session waits.\n")
-	for i, req := range *calls {
-		if req.Model != "sonnet" {
-			t.Errorf("call %d uses the model %q, want sonnet", i, req.Model)
-		}
-	}
-}
-
 func TestStoreReflectRefusesAnAgent(t *testing.T) {
 	home, dir, _ := passFixture(t)
 	calls := noAgent(t)
@@ -745,21 +635,6 @@ func TestStoreReflectWithoutAnArchive(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, archive.File)); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("reflect created the archive, or the check failed: %v", err)
-	}
-}
-
-func TestStoreReflectStartsFromNothing(t *testing.T) {
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
-	if err := appendReflect(repo, reflectRecord{Session: "s-first", File: "claude/p1/s-first.jsonl", Blob: "b1", Corrections: []reflectCorrection{}}); err != nil {
-		t.Fatal(err)
-	}
-	dir := sqlEnv(t)
-	passStore(t, dir)
-	fakeAgent(t, twoCorrections(0), heldAndNone(0))
-	wantLines(t, reflectT(t, home), "Judged 2 sessions with 2 corrections")
-	if records := storeRecords(t, dir); len(records) != 2 || records[0].Session != "s-first" {
-		t.Errorf("records = %+v, want both sessions", records)
 	}
 }
 

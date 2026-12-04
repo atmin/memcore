@@ -18,7 +18,7 @@ const nothingToReview = "Nothing waits for a review.\n"
 // last sync refused, and the line about old undelivered versions. It prints one line when nothing waits.
 func runSQLReview(env Env, args []string) error {
 	if len(args) != 0 {
-		return usageErr("usage: memcore review, with " + storeSwitch + "=sqlite")
+		return usageErr("usage: memcore review")
 	}
 	dir, err := storeDir()
 	if err != nil {

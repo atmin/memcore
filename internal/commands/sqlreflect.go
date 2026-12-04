@@ -109,16 +109,6 @@ func storeHeadsAt(s *sqlstore.Store, level string, at int64) ([]sqlstore.Version
 	return out, nil
 }
 
-// storeMemories returns the memories on the path of a level at the time at, in nanoseconds, by storeHeadsAt. It
-// skips a body that is purged or has not arrived.
-func storeMemories(s *sqlstore.Store, level string, at int64) ([]thinking.Memory, error) {
-	hs, err := storeHeadsAt(s, level, at)
-	if err != nil {
-		return nil, err
-	}
-	return renderMemories(s, hs)
-}
-
 // renderMemories returns the memories of the heads hs. It skips a body that is purged or has not arrived.
 func renderMemories(s *sqlstore.Store, hs []sqlstore.Version) ([]thinking.Memory, error) {
 	var memories []thinking.Memory

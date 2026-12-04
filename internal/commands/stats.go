@@ -104,55 +104,6 @@ type week struct {
 	started          int           // the sessions with a logged start in the week
 }
 
-// runStats prints what the use log and git history say about the use of memory, per week, newest first.
-// It writes nothing itself.
-// With a path, it prints the reads of each document under that path instead.
-func runStats(env Env, args []string) error {
-	if len(args) > 1 {
-		return usageErr("usage: memcore stats [<path>]")
-	}
-	repo, err := openRepo()
-	if err != nil {
-		return err
-	}
-	events, broken, err := readLog(repo)
-	if err != nil {
-		return err
-	}
-	if len(args) == 1 {
-		return writeReadsUnder(env, repo, events, broken, args[0])
-	}
-	facts, _, err := commitFacts(repo, loggedCommits(events))
-	if err != nil {
-		return err
-	}
-	now := clock().UTC()
-	var b strings.Builder
-	fmt.Fprintf(&b, "memcore stats to %s, in weeks of 7 days, newest first.\n", stamp(now))
-	writeBroken(&b, broken)
-	if len(events) == 0 && broken == 0 {
-		b.WriteString("\nThe use log is empty.\n")
-	}
-	records, err := readReflect(repo)
-	if err != nil {
-		return err
-	}
-	weeks := measure(events, facts, now)
-	countMisses(weeks, events, records, now)
-	for k, w := range weeks {
-		writeWeek(&b, w, k)
-	}
-	if len(events) > 0 {
-		if err := writeUnread(&b, repo, events, now); err != nil {
-			return err
-		}
-	}
-	if _, err := io.WriteString(env.Out, b.String()); err != nil {
-		return fmt.Errorf("write the stats: %w", err)
-	}
-	return nil
-}
-
 // writeBroken names the count of the lines of the use log that do not parse, when there are any.
 func writeBroken(b *strings.Builder, broken int) {
 	switch broken {
@@ -162,44 +113,6 @@ func writeBroken(b *strings.Builder, broken int) {
 	default:
 		fmt.Fprintf(b, "%d lines of the use log do not parse, so stats leaves them out.\n", broken)
 	}
-}
-
-// writeReadsUnder prints the reads of each memory, note and plan under a path of the memory repo, in the whole
-// use log, with the most reads first and ties by path. A read counts under the path that its document has now.
-// The path . covers the whole repo.
-func writeReadsUnder(env Env, repo string, events []Event, broken int, arg string) error {
-	under, where, err := readsArg(arg, "the whole memory repo")
-	if err != nil {
-		return err
-	}
-	now := clock().UTC()
-	lines := ordered(events)
-	follow := follower(lines, now)
-	reads := map[string]int{}
-	for _, l := range lines {
-		if l.at.After(now) {
-			continue
-		}
-		for _, p := range readsOf(l.Event) {
-			reads[follow(p, l.place)]++
-		}
-	}
-	out, err := store.Git(repo, "ls-tree", "-z", "-r", "--name-only", "HEAD")
-	if err != nil {
-		return fmt.Errorf("list the documents: %w", err)
-	}
-	var docs []ranked
-	for _, p := range strings.Split(out, "\x00") {
-		if under != "" && p != under && !strings.HasPrefix(p, under+"/") {
-			continue
-		}
-		kind := store.Kind(p)
-		if !store.IsMemory(p) && !(slices.Contains([]string{"notes", "plans"}, kind) && strings.HasSuffix(p, ".md") && path.Base(p) != "README.md") {
-			continue
-		}
-		docs = append(docs, ranked{reads[p], p})
-	}
-	return printReads(env, docs, broken, where)
 }
 
 // readsArg returns the path under which stats counts the reads, "" for the whole tree, and the text that names it.
@@ -237,38 +150,6 @@ func printReads(env Env, docs []ranked, broken int, where string) error {
 	return nil
 }
 
-// summary returns the three lines of week 0 that start inbox: use and context cost, review, friction and marks.
-// A log without a line in week 0 gives zeros.
-func summary(repo string, now time.Time) (string, error) {
-	events, _, err := readLog(repo)
-	if err != nil {
-		return "", err
-	}
-	facts, _, err := commitFacts(repo, loggedCommits(events))
-	if err != nil {
-		return "", err
-	}
-	w := week{end: now}
-	if weeks := measure(events, facts, now); len(weeks) > 0 {
-		w = weeks[0]
-	}
-	r := w.review
-	var b strings.Builder
-	fmt.Fprintf(&b, "This week: %s, %.1f reads per session, %s around memcore, %.1f prints of orient per session, about %s each.\n",
-		plural(w.sessions, "session"), w.perSession(), plural(w.around, "read"), w.printsPerSession(), plural(tokens(w.wordsPerPrint()), "token"))
-	fmt.Fprintf(&b, "Review: %s pushed%s, %d dropped. %s\n", plural(r.pushed, "commit"), byAgentText(r.byAgent), r.dropped, acceptedText(r, true))
-	fmt.Fprintf(&b, "Friction: %s. Marks: %d #again, %d #wrong, %d #stale. memcore stats shows more.\n",
-		plural(w.failed, "failed call"), w.marks[0], w.marks[1], w.marks[2])
-	return b.String(), nil
-}
-
-// readLog returns the events of the use log, in the order of the file. It also returns the count of the lines
-// that do not parse. Such a line is not an event, or its time is not RFC 3339. A blank line does not parse
-// either. A missing log holds no event.
-func readLog(repo string) ([]Event, int, error) {
-	return readLogFile(filepath.Join(store.StateDir(repo), "log.jsonl"))
-}
-
 // readLogFile reads the use log in the file p, and counts the broken lines. A missing file holds no event.
 func readLogFile(p string) ([]Event, int, error) {
 	f, err := os.Open(p)
@@ -303,84 +184,8 @@ func readLogFile(p string) ([]Event, int, error) {
 	}
 }
 
-// loggedCommits returns the commits that the review counts: those in made, pushed and dropped, sorted, once each.
-func loggedCommits(events []Event) []string {
-	var shas []string
-	for _, e := range events {
-		for _, list := range [][]string{e.Made, e.Pushed, e.Dropped} {
-			shas = append(shas, list...)
-		}
-	}
-	slices.Sort(shas)
-	return slices.Compact(shas)
-}
-
 // shaRE matches a full commit id, in SHA-1 or SHA-256.
 var shaRE = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
-
-// commitFacts reads the subject and the changed paths of each commit from git. It runs one git cat-file to find
-// the commits that git lacks, and returns their count. Then it runs one git diff-tree for the rest. --always
-// gives a commit that changes nothing its subject too. The output of diff-tree parts at NUL bytes, so every
-// path stays exact.
-func commitFacts(repo string, shas []string) (map[string]fact, int, error) {
-	facts := map[string]fact{}
-	missing := 0
-	var asked []string
-	for _, sha := range slices.Compact(slices.Sorted(slices.Values(shas))) {
-		if shaRE.MatchString(sha) {
-			asked = append(asked, sha)
-		} else {
-			missing++ // no commit of git has such a name
-		}
-	}
-	if len(asked) == 0 {
-		return facts, missing, nil
-	}
-	out, err := store.GitStdin(repo, strings.Join(asked, "\n")+"\n", "cat-file", "--batch-check")
-	if err != nil {
-		return nil, 0, fmt.Errorf("find the logged commits: %w", err)
-	}
-	have := map[string]bool{}
-	var found []string
-	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-		if f := strings.Fields(line); len(f) == 3 && f[1] == "commit" {
-			have[f[0]] = true
-			found = append(found, f[0])
-		} else {
-			missing++
-		}
-	}
-	if len(found) == 0 {
-		return facts, missing, nil
-	}
-	out, err = store.GitStdin(repo, strings.Join(found, "\n")+"\n",
-		"diff-tree", "--stdin", "-z", "-r", "--root", "--no-renames", "--name-status", "--always", "--format=%H%x00%s")
-	if err != nil {
-		return nil, 0, fmt.Errorf("read the logged commits: %w", err)
-	}
-	// Each commit prints its id and its subject, then a status letter and a path for each change.
-	parts := strings.Split(out, "\x00")
-	current := ""
-	for i := 0; i < len(parts); {
-		token := strings.TrimPrefix(parts[i], "\n")
-		switch {
-		case token == "":
-			i++
-		case current != "" && len(token) == 1 && i+1 < len(parts):
-			f := facts[current]
-			f.changes = append(f.changes, fileStatus{token, parts[i+1]})
-			facts[current] = f
-			i += 2
-		case have[token] && i+1 < len(parts):
-			current = token
-			facts[current] = fact{subject: parts[i+1]}
-			i += 2
-		default:
-			return nil, 0, fmt.Errorf("read the logged commits: git diff-tree printed %q", token)
-		}
-	}
-	return facts, missing, nil
-}
 
 // weekRules are the rules of the loop of the weeks that differ between the two stores.
 type weekRules struct {
@@ -390,12 +195,6 @@ type weekRules struct {
 
 // gitRules are the rules of the weeks of the git store: a read follows the moves of its path.
 var gitRules = weekRules{follow: follower, isMemory: store.IsMemory}
-
-// measure computes the weeks 0 to 3 before now, newest first. It leaves out a week that ends before the log starts.
-// facts holds what git says about the logged commits. A commit without facts counts as missing.
-func measure(events []Event, facts map[string]fact, now time.Time) []week {
-	return measureWeeks(events, facts, now, gitRules)
-}
 
 // measureWeeks computes the weeks of measure with the rules of a store.
 func measureWeeks(events []Event, facts map[string]fact, now time.Time, rules weekRules) []week {
@@ -689,12 +488,6 @@ func logStart(events []Event) (time.Time, bool) {
 	return start, len(events) > 0
 }
 
-// writeUnread writes the memories with no logged read in 30 days, or why it cannot list them yet.
-// Then it names the time of the first read around memcore, because before it only show logged reads.
-func writeUnread(b *strings.Builder, repo string, events []Event, now time.Time) error {
-	return writeUnreadWith(b, events, now, func() ([]string, error) { return unread(repo, events, now) })
-}
-
 // writeUnreadWith writes what writeUnread writes, with list in place of the list of the git store.
 func writeUnreadWith(b *strings.Builder, events []Event, now time.Time, list func() ([]string, error)) error {
 	start, _ := logStart(events)
@@ -726,79 +519,6 @@ func writeUnreadWith(b *strings.Builder, events []Event, now time.Time, list fun
 		fmt.Fprintf(b, "The log holds reads around memcore since %s.\n", stamp(first))
 	}
 	return nil
-}
-
-// unread returns the memories at HEAD that no read of the use log names in the 30 days before now. The list
-// is sorted. A memory counts only when its addition is older than 30 days. The addition is the author date of
-// the newest commit that adds the memory, since a fold keeps author dates. Every read counts, with a session
-// or without one.
-func unread(repo string, events []Event, now time.Time) ([]string, error) {
-	since := now.Add(-unreadWindow)
-	lines := ordered(events)
-	follow := follower(lines, now)
-	read := map[string]bool{}
-	for _, l := range lines {
-		if l.at.After(since) && !l.at.After(now) {
-			for _, p := range readsOf(l.Event) {
-				read[follow(p, l.place)] = true
-			}
-		}
-	}
-	out, err := store.Git(repo, "ls-tree", "-z", "-r", "--name-only", "HEAD")
-	if err != nil {
-		return nil, fmt.Errorf("list the memories: %w", err)
-	}
-	added, err := additions(repo)
-	if err != nil {
-		return nil, err
-	}
-	var paths []string
-	for _, p := range strings.Split(out, "\x00") {
-		if at, ok := added[p]; ok && store.IsMemory(p) && !read[p] && at.Before(since) {
-			paths = append(paths, p)
-		}
-	}
-	slices.Sort(paths)
-	return paths, nil
-}
-
-// additions returns the age of each path on HEAD: the author date of the commit that added its document. A
-// rename keeps the date of the document, as git detects the rename, so a move keeps the age of a memory. A
-// path that a later commit adds again starts a new age. The format starts with a NUL, so the empty field
-// before each date tells it from a status.
-func additions(repo string) (map[string]time.Time, error) {
-	out, err := store.Git(repo, "log", "-z", "--reverse", "-M", "--diff-filter=AR", "--name-status", "--format=%x00%at", "HEAD")
-	if err != nil {
-		return nil, fmt.Errorf("read the additions of the memories: %w", err)
-	}
-	added := map[string]time.Time{}
-	var at time.Time
-	parts := strings.Split(out, "\x00")
-	for i := 0; i < len(parts); i++ {
-		status := strings.TrimPrefix(parts[i], "\n") // a line break ends the date
-		switch {
-		case parts[i] == "" && i+1 < len(parts) && parts[i+1] != "":
-			i++
-			sec, err := strconv.ParseInt(parts[i], 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("read the additions of the memories: git log printed %q", parts[i])
-			}
-			at = time.Unix(sec, 0)
-		case status == "A" && i+1 < len(parts):
-			i++
-			added[parts[i]] = at
-		case strings.HasPrefix(status, "R") && i+2 < len(parts):
-			from, to := parts[i+1], parts[i+2]
-			i += 2
-			if was, ok := added[from]; ok {
-				added[to] = was
-				delete(added, from)
-			} else {
-				added[to] = at
-			}
-		}
-	}
-	return added, nil
 }
 
 // readsOf returns the reads of a line: the path of a successful show, or the paths that hook tool logged.
@@ -855,16 +575,6 @@ func normalize(e Event) string {
 	return digitsRE.ReplaceAllString(msg, "<n>")
 }
 
-// writeWeek writes the numbers of week k.
-func writeWeek(b *strings.Builder, w week, k int) {
-	if !writeWeekStart(b, w) {
-		return
-	}
-	writeCapture(b, w)
-	writeReview(b, w, k)
-	writeRest(b, w, nil)
-}
-
 // writeWeekStart writes the first line of a week, and reports false for a week without a call. Such a week then
 // holds only its misses, when it has some.
 func writeWeekStart(b *strings.Builder, w week) bool {
@@ -885,28 +595,6 @@ func writeCapture(b *strings.Builder, w week) {
 	m, o := w.memories, w.others
 	fmt.Fprintf(b, "  Capture of memories: %d remembered, %d revised, %d forgotten. Other documents: %d drafted, %d revised, %d forgotten.\n",
 		m.remembered, m.revised, m.forgotten, o.drafted, o.revised, o.forgotten)
-}
-
-// writeReview writes the lines of the review queue of week k: the commits, the accepted memories and the missing
-// commits.
-func writeReview(b *strings.Builder, w week, k int) {
-	r := w.review
-	fmt.Fprintf(b, "  Review: %s created, %s. %d pushed%s, %d dropped, %s.\n",
-		plural(r.created, "commit"), ofThem(r.createdFixups), r.pushed, byAgentText(r.byAgent), r.dropped, ofThem(r.droppedFixups))
-	// A push of weeks 0 and 1 may still gain mistakes.
-	fmt.Fprintf(b, "  %s", acceptedText(r, time.Duration(k)*weekLength < mistakeWindow))
-	if r.accepted > 0 {
-		precision := int(math.Round(float64(r.accepted-r.mistakes) * 100 / float64(r.accepted)))
-		fmt.Fprintf(b, " Precision: %d%%.", precision)
-	}
-	b.WriteString("\n")
-	switch r.missing {
-	case 0:
-	case 1:
-		b.WriteString("  1 logged commit is missing from git.\n")
-	default:
-		fmt.Fprintf(b, "  %d logged commits are missing from git.\n", r.missing)
-	}
 }
 
 // writeRest writes the lines of a week after the capture and the review: the use, the context, the friction, the
@@ -950,22 +638,6 @@ func writeMisses(b *strings.Builder, w week) {
 		w.misses.capture, w.misses.retrieval, w.misses.application, w.misses.stale, plural(w.judged, "judged session"), w.started)
 }
 
-// countMisses fills the misses of each week from the records of the reflect passes. A correction counts in the
-// week of its own time. A session counts in the week of its first logged start, as started, and as judged when
-// a record holds it.
-func countMisses(weeks []week, events []Event, records []reflectRecord, now time.Time) {
-	starts := map[string]time.Time{}
-	for _, e := range events {
-		if e.Command != "hook" || e.Hook != "session-start" || e.Session == "" {
-			continue
-		}
-		if first, ok := starts[e.Session]; !ok || eventTime(e).Before(first) {
-			starts[e.Session] = eventTime(e)
-		}
-	}
-	countMissesFrom(weeks, starts, records, now)
-}
-
 // countMissesFrom fills the misses of each week as countMisses does, with starts, the start of each session.
 func countMissesFrom(weeks []week, starts map[string]time.Time, records []reflectRecord, now time.Time) {
 	at := func(t time.Time) (int, bool) {
@@ -997,19 +669,6 @@ func countMissesFrom(weeks []week, starts map[string]time.Time, records []reflec
 			weeks[k].misses.add(c.Verdict)
 		}
 	}
-}
-
-// acceptedText says how many memories the pushes accepted, and how many of these memories were mistakes.
-// soFar says that the mistakes can still grow.
-func acceptedText(r review, soFar bool) string {
-	if r.accepted == 0 {
-		return "Accepted memories: 0."
-	}
-	more := ""
-	if soFar {
-		more = " so far"
-	}
-	return fmt.Sprintf("Accepted memories: %d, with %s%s.", r.accepted, plural(r.mistakes, "mistake"), more)
 }
 
 // perSession returns the reads per session of a week, rounded to one decimal, or 0 without a session.
@@ -1049,22 +708,6 @@ func writeCounts(b *strings.Builder, counts []ranked, rest int) {
 	if rest > 0 {
 		fmt.Fprintf(b, "      and %d more\n", rest)
 	}
-}
-
-// ofThem says how many of the commits before it are fixups.
-func ofThem(fixups int) string {
-	if fixups == 1 {
-		return "1 of them a fixup"
-	}
-	return fmt.Sprintf("%d of them fixups", fixups)
-}
-
-// byAgentText says how many of the pushed commits before it an agent pushed, after a comma, or nothing when none.
-func byAgentText(n int) string {
-	if n == 0 {
-		return ""
-	}
-	return fmt.Sprintf(", %d of them by an agent", n)
 }
 
 // tokens estimates the tokens of English text from its words: words × 4 ÷ 3, rounded.

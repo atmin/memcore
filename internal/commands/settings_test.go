@@ -2,13 +2,13 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/atmin/memcore/internal/store"
 )
 
 func TestSettingsTree(t *testing.T) {
@@ -55,6 +55,57 @@ func settingsOf(t *testing.T, tree *jsonNode) map[string]any {
 	return v
 }
 
+// readInitRecordT reads the record of init in the folder of the store dir.
+func readInitRecordT(t *testing.T, dir string) initRecord {
+	t.Helper()
+	rec, err := readInitRecord(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// replaceT replaces old with new once in a file, and fails the test when old is missing.
+func replaceT(t *testing.T, p, old, new string) {
+	t.Helper()
+	s := readT(t, p)
+	if !strings.Contains(s, old) {
+		t.Fatalf("%s holds no %q:\n%s", p, old, s)
+	}
+	if err := os.WriteFile(p, []byte(strings.Replace(s, old, new, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMemcoreHooks(t *testing.T) {
+	hook := func(command string) string {
+		b, _ := json.Marshal(command)
+		return `{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": ` + string(b) + `}]}]}}`
+	}
+	for _, tt := range []struct {
+		command string
+		runs    bool
+	}{
+		{"'/home/a/.local/bin/memcore' hook session-start", true},
+		{"memcore orient", true},
+		{"/usr/local/bin/memcore\thook tool", true},
+		{`"/opt/my tools/memcore" snapshot`, true},
+		{"memcore", true},
+		{"cd ~/dev && memcore inbox; true", true},
+		{"echo hello", false},
+		{"memcore-notes sync", false},
+		{"cat ~/notes/memcore.md", false},
+	} {
+		tree, err := parseSettings([]byte(hook(tt.command)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(memcoreHooks(tree)) == 1; got != tt.runs {
+			t.Errorf("memcoreHooks finds %q: %v, want %v", tt.command, got, tt.runs)
+		}
+	}
+}
+
 func TestClaudeChanges(t *testing.T) {
 	yours := `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}]},"permissions":{"deny":["Bash(rm *)"]}}`
 	tests := []struct {
@@ -66,7 +117,7 @@ func TestClaudeChanges(t *testing.T) {
 		{"no file", "", false, 5 + 4},
 		{"an empty file", "{}", true, 5 + 4 + 1},
 		{"a hook and a rule of yours", yours, false, 5 + 4},
-		{"a rule already there", `{"permissions":{"deny":["Bash(memcore drop *)"]}}`, false, 5 + 3},
+		{"a rule already there", `{"permissions":{"deny":["Bash(memcore purge *)"]}}`, false, 5 + 3},
 		{"auto-memory already off", `{"autoMemoryEnabled":false}`, true, 5 + 4},
 		{"a tool hook of yours with another matcher", `{"hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"'` + exe + `' hook tool"}]}]}}`, false, 5 + 4},
 	}
@@ -76,7 +127,7 @@ func TestClaudeChanges(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			add := repoChanges(tree, "/home/a/memory", "/home/a", exe, tt.autoOff)
+			add := claudeChanges(tree, "", denyRules("/home/a/.memcore", "/home/a", "accept", "purge", "ui"), exe, tt.autoOff)
 			if got := len(add.Hooks) + len(add.Deny) + map[bool]int{true: 1}[add.AutoMemory != nil]; got != tt.additions {
 				t.Errorf("additions = %+v, want %d", add, tt.additions)
 			}
@@ -112,12 +163,12 @@ func TestClaudeChanges(t *testing.T) {
 				}
 				return s
 			}(), "\n")
-			for _, want := range []string{"Edit(~/memory/**)", "Bash(memcore drop *)", "Bash(memcore recover *)", "Bash(memcore ui *)"} {
+			for _, want := range []string{"Edit(~/.memcore/**)", "Bash(memcore accept *)", "Bash(memcore purge *)", "Bash(memcore ui *)"} {
 				if strings.Count(deny, want) != 1 {
 					t.Errorf("deny =\n%s\nwant %s once", deny, want)
 				}
 			}
-			for _, cmd := range []string{"init", "push"} {
+			for _, cmd := range []string{"init", "join"} {
 				if strings.Contains(deny, cmd) {
 					t.Errorf("deny =\n%s\nwant no rule for %s", deny, cmd)
 				}
@@ -138,23 +189,24 @@ func TestClaudeChanges(t *testing.T) {
 			if w, ok := wantCreated[tt.name]; ok && strings.Join(add.Created, " ") != w {
 				t.Errorf("created = %q, want %q", add.Created, w)
 			}
-			if again := repoChanges(tree, "/home/a/memory", "/home/a", exe, tt.autoOff); len(again.Hooks)+len(again.Deny)+len(again.Created) != 0 || again.AutoMemory != nil {
+			if again := claudeChanges(tree, "", denyRules("/home/a/.memcore", "/home/a", "accept", "purge", "ui"), exe, tt.autoOff); len(again.Hooks)+len(again.Deny)+len(again.Created) != 0 || again.AutoMemory != nil {
 				t.Errorf("a second run adds %+v, want nothing", again)
 			}
 		})
 	}
 
-	t.Run("a repo outside home", func(t *testing.T) {
+	t.Run("a store outside home", func(t *testing.T) {
 		tree, _ := parseSettings(nil)
-		add := repoChanges(tree, "/srv/memory", "/home/a", exe, false)
-		if add.Deny[0] != "Edit(//srv/memory/**)" {
+		add := claudeChanges(tree, "", denyRules("/srv/memcore", "/home/a", "ui"), exe, false)
+		if add.Deny[0] != "Edit(//srv/memcore/**)" {
 			t.Errorf("deny = %v, want an absolute path with //", add.Deny)
 		}
 	})
 }
 
 func TestApplySettings(t *testing.T) {
-	home, repo, _ := newMemory(t)
+	home := newHome(t)
+	repo := mkdirT(t, filepath.Join(home, ".memcore")) // the folder of the store, which holds the record
 	settings := filepath.Join(home, ".claude", "settings.json")
 	original := "{\n  \"theme\": \"dark\"\n}\n"
 	writeT(t, filepath.Dir(settings), "settings.json", original)
@@ -163,10 +215,10 @@ func TestApplySettings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		add := repoChanges(tree, repo, home, exe, true)
+		add := claudeChanges(tree, "", denyRules(repo, home, "accept", "purge", "ui"), exe, true)
 		var asked string
 		var out strings.Builder
-		err = applySettings(Env{Dir: home, Out: &out, Confirm: answer(yes, &asked)}, store.StateDir(repo), settings, tree, add)
+		err = applySettings(Env{Dir: home, Out: &out, Confirm: answer(yes, &asked)}, repo, settings, tree, add)
 		return out.String(), asked, err
 	}
 
@@ -181,7 +233,7 @@ func TestApplySettings(t *testing.T) {
 		if got := readT(t, settings); got != original {
 			t.Errorf("settings =\n%s\nwant them as they were", got)
 		}
-		if _, err := os.Stat(filepath.Join(store.StateDir(repo), "init.json")); err == nil {
+		if _, err := os.Stat(filepath.Join(repo, "init.json")); err == nil {
 			t.Error("a no wrote the record")
 		}
 	})
@@ -194,7 +246,7 @@ func TestApplySettings(t *testing.T) {
 		if !strings.HasPrefix(got, "{\n  \"theme\": \"dark\",") || !strings.Contains(got, "'"+exe+"' hook prompt") {
 			t.Errorf("settings =\n%s", got)
 		}
-		kept, _ := filepath.Glob(filepath.Join(store.StateDir(repo), "init", "settings-*.json"))
+		kept, _ := filepath.Glob(filepath.Join(repo, "init", "settings-*.json"))
 		if len(kept) != 1 || readT(t, kept[0]) != original {
 			t.Errorf("kept = %v, want one copy of the original", kept)
 		}
@@ -231,14 +283,6 @@ func TestApplySettings(t *testing.T) {
 	})
 }
 
-func readInitRecordT(t *testing.T, repo string) initRecord {
-	t.Helper()
-	rec, err := readInitRecord(store.StateDir(repo))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return rec
-}
 func TestSettingsSafety(t *testing.T) {
 	t.Run("a hook with a matcher does not count", func(t *testing.T) {
 		in := `{"hooks":{"SessionStart":[{"matcher":"startup","hooks":[{"type":"command","command":"'` + exe + `' hook session-start"}]}]}}`
@@ -246,7 +290,7 @@ func TestSettingsSafety(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		add := repoChanges(tree, "/home/a/memory", "/home/a", exe, false)
+		add := claudeChanges(tree, "", denyRules("/home/a/.memcore", "/home/a", "accept", "purge", "ui"), exe, false)
 		if len(add.Hooks) != 5 {
 			t.Errorf("hooks added = %v, want all five: a hook for startup alone misses the other sources", add.Hooks)
 		}
@@ -258,13 +302,14 @@ func TestSettingsSafety(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		add := repoChanges(tree, "/home/a/memory", "/home/a", exe, false)
+		add := claudeChanges(tree, "", denyRules("/home/a/.memcore", "/home/a", "accept", "purge", "ui"), exe, false)
 		if len(add.Hooks) != 5 {
 			t.Errorf("hooks added = %v, want all five: the matcher of the tool hooks is Bash|Read|Grep", add.Hooks)
 		}
 	})
 
-	home, repo, _ := newMemory(t)
+	home := newHome(t)
+	repo := mkdirT(t, filepath.Join(home, ".memcore")) // the folder of the store, which holds the record
 	settings := filepath.Join(home, ".claude", "settings.json")
 	setup := func(t *testing.T, mode os.FileMode) {
 		writeT(t, filepath.Dir(settings), "settings.json", "{\n  \"theme\": \"dark\"\n}\n")
@@ -278,7 +323,7 @@ func TestSettingsSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 		var out strings.Builder
-		err = applySettings(Env{Dir: home, Out: &out, Confirm: confirm}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, false))
+		err = applySettings(Env{Dir: home, Out: &out, Confirm: confirm}, repo, settings, tree, claudeChanges(tree, "", denyRules(repo, home, "accept", "purge", "ui"), exe, false))
 		return out.String(), err
 	}
 
@@ -297,12 +342,12 @@ func TestSettingsSafety(t *testing.T) {
 	})
 
 	t.Run("the copy of private settings stays private", func(t *testing.T) {
-		os.RemoveAll(filepath.Join(store.StateDir(repo), "init"))
+		os.RemoveAll(filepath.Join(repo, "init"))
 		setup(t, 0o600)
 		if _, err := apply(answer(true, new(string))); err != nil {
 			t.Fatal(err)
 		}
-		kept, _ := filepath.Glob(filepath.Join(store.StateDir(repo), "init", "settings-*.json"))
+		kept, _ := filepath.Glob(filepath.Join(repo, "init", "settings-*.json"))
 		if len(kept) != 1 {
 			t.Fatalf("kept = %v", kept)
 		}
@@ -333,28 +378,29 @@ func TestUndoSettings(t *testing.T) {
 		{"a plain undo restores the original", nil, nil, []string{"hook", "memcore", "autoMemoryEnabled"}, nil, ""},
 		{"a setting added after init stays", func(t *testing.T, s string) {
 			replaceT(t, s, `"theme": "dark",`, `"theme": "dark",`+"\n  \"model\": \"opus\",")
-		}, []string{`"model": "opus"`}, []string{"hook session-start", "Bash(memcore drop *)"}, nil, ""},
+		}, []string{`"model": "opus"`}, []string{"hook session-start", "Bash(memcore purge *)"}, nil, ""},
 		{"a changed hook and auto-memory turned back on stay", func(t *testing.T, s string) {
 			replaceT(t, s, "hook session-start\"", "hook session-start --quiet\"")
 			replaceT(t, s, `"autoMemoryEnabled": false`, `"autoMemoryEnabled": true`)
 		}, []string{"hook session-start --quiet", `"autoMemoryEnabled": true`}, []string{"hook prompt", "hook session-end"},
 			[]string{"SessionStart", "autoMemoryEnabled"}, "SessionStart"},
 		{"an addition that you removed is skipped", func(t *testing.T, s string) {
-			replaceT(t, s, `"Bash(memcore drop *)",`, ``)
+			replaceT(t, s, `"Bash(memcore purge *)",`, ``)
 		}, nil, []string{"memcore"}, nil, ""},
 		{"a hook with a new path is a conflict", func(t *testing.T, s string) {
 			replaceT(t, s, "'"+exe+"' hook session-start", "/usr/local/bin/memcore hook session-start")
 		}, []string{"/usr/local/bin/memcore hook session-start"}, []string{"hook prompt"}, []string{"SessionStart"}, "SessionStart"},
 		{"an edited rule is a conflict", func(t *testing.T, s string) {
-			replaceT(t, s, `"Bash(memcore drop *)"`, `"Bash(memcore drop:*)"`)
-		}, []string{"Bash(memcore drop:*)"}, []string{"Bash(memcore recover *)"}, []string{"Bash(memcore drop *)"}, ""},
+			replaceT(t, s, `"Bash(memcore purge *)"`, `"Bash(memcore purge:*)"`)
+		}, []string{"Bash(memcore purge:*)"}, []string{"Bash(memcore accept *)"}, []string{"Bash(memcore purge *)"}, ""},
 		{"a changed matcher is a conflict", func(t *testing.T, s string) {
 			replaceT(t, s, `"matcher": "Bash|Read|Grep"`, `"matcher": "Bash"`)
 		}, []string{`"matcher": "Bash"`, "hook tool"}, []string{"hook prompt", "PostToolUseFailure", "Bash|Read|Grep"}, []string{"the PostToolUse hook"}, "PostToolUse"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			home, repo, _ := newMemory(t)
+			home := newHome(t)
+			repo := mkdirT(t, filepath.Join(home, ".memcore")) // the folder of the store, which holds the record
 			settings := filepath.Join(home, ".claude", "settings.json")
 			writeT(t, filepath.Dir(settings), "settings.json", original)
 			tree, err := readSettings(settings)
@@ -362,7 +408,7 @@ func TestUndoSettings(t *testing.T) {
 				t.Fatal(err)
 			}
 			var asked string
-			if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, &asked)}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, true)); err != nil {
+			if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, &asked)}, repo, settings, tree, claudeChanges(tree, "", denyRules(repo, home, "accept", "purge", "ui"), exe, true)); err != nil {
 				t.Fatal(err)
 			}
 			if tt.after != nil {
@@ -380,7 +426,7 @@ func TestUndoSettings(t *testing.T) {
 			}
 			var out strings.Builder
 			asked = ""
-			undone(undoSettings(Env{Dir: home, Out: &out, Confirm: answer(true, &asked)}, store.StateDir(repo), settings), out.String())
+			undone(undoSettings(Env{Dir: home, Out: &out, Confirm: answer(true, &asked)}, repo, settings), out.String())
 			got := readT(t, settings)
 			if tt.after == nil && got != original {
 				t.Errorf("settings =\n%s\nwant the original", got)
@@ -406,15 +452,16 @@ func TestUndoSettings(t *testing.T) {
 			// A second undo finds only the conflicts, and changes nothing.
 			before := readT(t, settings)
 			out.Reset()
-			undone(undoSettings(Env{Dir: home, Out: &out, Confirm: answer(true, &asked)}, store.StateDir(repo), settings), out.String())
+			undone(undoSettings(Env{Dir: home, Out: &out, Confirm: answer(true, &asked)}, repo, settings), out.String())
 			if readT(t, settings) != before {
 				t.Error("a second undo changed the settings")
 			}
 		})
 	}
 
-	t.Run("--undo removes the old rule of push with the other rules", func(t *testing.T) {
-		home, repo, _ := newMemory(t)
+	t.Run("--undo removes an old recorded rule with the other rules", func(t *testing.T) {
+		home := newHome(t)
+		repo := mkdirT(t, filepath.Join(home, ".memcore")) // the folder of the store, which holds the record
 		settings := filepath.Join(home, ".claude", "settings.json")
 		original := "{\n  \"theme\": \"dark\"\n}\n"
 		writeT(t, filepath.Dir(settings), "settings.json", original)
@@ -422,18 +469,18 @@ func TestUndoSettings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, true)); err != nil {
+		if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings, tree, claudeChanges(tree, "", denyRules(repo, home, "accept", "purge", "ui"), exe, true)); err != nil {
 			t.Fatal(err)
 		}
-		// Before this rule list, init denied push too, and recorded the rule.
+		// An earlier init denied another command too, and recorded the rule.
 		const old = "Bash(memcore push *)"
-		replaceT(t, settings, `"Bash(memcore drop *)",`, `"Bash(memcore drop *)",`+"\n      \""+old+"\",")
+		replaceT(t, settings, `"Bash(memcore purge *)",`, `"Bash(memcore purge *)",`+"\n      \""+old+"\",")
 		rec := readInitRecordT(t, repo)
 		rec.Deny = append(rec.Deny, old)
-		if err := writeInitRecord(store.StateDir(repo), rec); err != nil {
+		if err := writeInitRecord(repo, rec); err != nil {
 			t.Fatal(err)
 		}
-		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings); err != nil {
+		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings); err != nil {
 			t.Fatal(err)
 		}
 		if got := readT(t, settings); got != original {
@@ -442,7 +489,8 @@ func TestUndoSettings(t *testing.T) {
 	})
 
 	t.Run("a record from before M3 gains the tool hooks, and --undo removes all five", func(t *testing.T) {
-		home, repo, _ := newMemory(t)
+		home := newHome(t)
+		repo := mkdirT(t, filepath.Join(home, ".memcore")) // the folder of the store, which holds the record
 		settings := filepath.Join(home, ".claude", "settings.json")
 		original := "{\n  \"theme\": \"dark\"\n}\n"
 		writeT(t, filepath.Dir(settings), "settings.json", original)
@@ -452,7 +500,7 @@ func TestUndoSettings(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, true)); err != nil {
+			if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings, tree, claudeChanges(tree, "", denyRules(repo, home, "accept", "purge", "ui"), exe, true)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -471,7 +519,7 @@ func TestUndoSettings(t *testing.T) {
 		if len(rec.Hooks) != 5 || strings.Count(readT(t, settings), "hook tool") != 2 {
 			t.Errorf("record = %+v, settings =\n%s\nwant the two tool hooks added", rec, readT(t, settings))
 		}
-		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings); err != nil {
+		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings); err != nil {
 			t.Fatal(err)
 		}
 		if got := readT(t, settings); got != original {
@@ -480,19 +528,9 @@ func TestUndoSettings(t *testing.T) {
 	})
 }
 
-// replaceT replaces old with new once in a file, and fails the test when old is missing.
-func replaceT(t *testing.T, p, old, new string) {
-	t.Helper()
-	s := readT(t, p)
-	if !strings.Contains(s, old) {
-		t.Fatalf("%s holds no %q:\n%s", p, old, s)
-	}
-	if err := os.WriteFile(p, []byte(strings.Replace(s, old, new, 1)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
 func TestUndoSettingsSafety(t *testing.T) {
-	home, repo, _ := newMemory(t)
+	home := newHome(t)
+	repo := mkdirT(t, filepath.Join(home, ".memcore")) // the folder of the store, which holds the record
 	settings := filepath.Join(home, ".claude", "settings.json")
 	setup := func(t *testing.T, original string) {
 		writeT(t, filepath.Dir(settings), "settings.json", original)
@@ -500,7 +538,7 @@ func TestUndoSettingsSafety(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings, tree, repoChanges(tree, repo, home, exe, true)); err != nil {
+		if err := applySettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings, tree, claudeChanges(tree, "", denyRules(repo, home, "accept", "purge", "ui"), exe, true)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -508,7 +546,7 @@ func TestUndoSettingsSafety(t *testing.T) {
 	t.Run("containers that you had stay", func(t *testing.T) {
 		original := "{\n  \"hooks\": {},\n  \"permissions\": {\n    \"deny\": []\n  }\n}\n"
 		setup(t, original)
-		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, store.StateDir(repo), settings); err != nil {
+		if err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: answer(true, new(string))}, repo, settings); err != nil {
 			t.Fatal(err)
 		}
 		if got := readT(t, settings); got != original {
@@ -521,7 +559,7 @@ func TestUndoSettingsSafety(t *testing.T) {
 		err := undoSettings(Env{Dir: home, Out: &strings.Builder{}, Confirm: func(string) (bool, error) {
 			replaceT(t, settings, `"theme": "dark"`, `"theme": "light"`)
 			return true, nil
-		}}, store.StateDir(repo), settings)
+		}}, repo, settings)
 		if err == nil || !strings.Contains(err.Error(), "changed") {
 			t.Errorf("error = %v, want a refusal of settings that changed", err)
 		}
@@ -531,31 +569,11 @@ func TestUndoSettingsSafety(t *testing.T) {
 	})
 }
 
-func TestMemcoreHooks(t *testing.T) {
-	hook := func(command string) string {
-		b, _ := json.Marshal(command)
-		return `{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": ` + string(b) + `}]}]}}`
+// readSettings reads a settings file for a test, or an empty object when the file does not exist.
+func readSettings(p string) (*jsonNode, error) {
+	b, err := os.ReadFile(p)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
 	}
-	for _, tt := range []struct {
-		command string
-		runs    bool
-	}{
-		{"'/home/a/.local/bin/memcore' hook session-start", true},
-		{"memcore orient", true},
-		{"/usr/local/bin/memcore\thook tool", true},
-		{`"/opt/my tools/memcore" snapshot`, true},
-		{"memcore", true},
-		{"cd ~/dev && memcore inbox; true", true},
-		{"echo hello", false},
-		{"memcore-notes sync", false},
-		{"cat ~/notes/memcore.md", false},
-	} {
-		tree, err := parseSettings([]byte(hook(tt.command)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := len(memcoreHooks(tree)) == 1; got != tt.runs {
-			t.Errorf("memcoreHooks finds %q: %v, want %v", tt.command, got, tt.runs)
-		}
-	}
+	return parseSettings(b)
 }

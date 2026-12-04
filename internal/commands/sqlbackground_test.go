@@ -74,6 +74,7 @@ func TestACommandStartsASync(t *testing.T) {
 		{[]string{"import", tree}, ""},
 		{[]string{"export", filepath.Join(t.TempDir(), "export")}, ""},
 		{[]string{"ui", "--stop"}, ""},
+		{[]string{"version"}, ""},
 	}
 	t.Setenv("CLAUDECODE", "") // only the person runs ui
 	listed := map[string]bool{}
@@ -86,6 +87,7 @@ func TestACommandStartsASync(t *testing.T) {
 	delete(listed, "init")
 	delete(listed, "join")
 	delete(listed, "purge") // purge handles its own sync, after the person confirms
+	delete(listed, "help")  // help reads no store
 	if len(listed) != 0 {
 		t.Fatalf("the table misses the commands %v", listed)
 	}

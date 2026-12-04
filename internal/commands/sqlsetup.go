@@ -25,12 +25,15 @@ import (
 	"github.com/atmin/memcore/internal/store"
 )
 
+// voicePath is the path of the voice skill in the store and in memcore.Skills.
+const voicePath = "skills/voice/SKILL.md"
+
 // initLock is the lock of the setup of Claude Code, in the folder of the store. One init or join at a time reads
 // and writes the record init.json.
 const initLock = "init.lock"
 
 // initUsage is the usage of init of the store.
-const initUsage = "usage: memcore init [--dry-run] [" + bucketArgs + "] | --undo, with " + storeSwitch + "=sqlite"
+const initUsage = "usage: memcore init [--dry-run] [" + bucketArgs + "] | --undo"
 
 // runSQLInit sets up a machine: it creates the store, seeds the voice skill in a new store, and sets up Claude
 // Code. With a bucket, it seeds the voice skill once the bucket passes its checks, connects the bucket, and then
@@ -64,7 +67,7 @@ func runSQLInit(env Env, args []string) error {
 			return inputErrf("--dry-run sets up the store at MEMCORE_HOME, which is not set: set it to a scratch folder")
 		}
 		if len(rest) != 0 {
-			return usageErr("usage: memcore init --dry-run takes no bucket, since it connects none, with " + storeSwitch + "=sqlite")
+			return usageErr("usage: memcore init --dry-run takes no bucket, since it connects none")
 		}
 	} else if err := guards.Agent(); err != nil {
 		return err
@@ -277,13 +280,12 @@ func setupStoreClaude(env Env, dir string, dryRun bool) error {
 }
 
 // storeHookPrefix is the start of each hook command for the store dir. A hook runs without the environment of
-// init, so it sets the switch, and the folder of the store when it is not ~/.memcore.
+// init, so it sets the folder of the store when it is not ~/.memcore.
 func storeHookPrefix(dir, home string) string {
-	prefix := storeSwitch + "=sqlite "
-	if filepath.Clean(dir) != filepath.Join(home, ".memcore") {
-		prefix += "MEMCORE_HOME=" + shellQuote(dir) + " "
+	if filepath.Clean(dir) == filepath.Join(home, ".memcore") {
+		return ""
 	}
-	return prefix
+	return "MEMCORE_HOME=" + shellQuote(dir) + " "
 }
 
 // undoStoreSettings removes what init and join added to the settings of Claude Code, from the record in the folder

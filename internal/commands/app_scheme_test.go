@@ -137,27 +137,6 @@ func TestDesktopClaimsScheme(t *testing.T) {
 	}
 }
 
-// TestWindowClaimsNoScheme checks that the application of the window, without the switch, claims no scheme: the
-// window cannot open an address.
-func TestWindowClaimsNoScheme(t *testing.T) {
-	for _, system := range []string{"darwin", "linux"} {
-		home, _ := fakeApp(t, system, 0)
-		t.Setenv("CLAUDECODE", "")
-		t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-		t.Setenv(storeSwitch, "")
-		if out, err := run(t, home, "", "ui", "--install"); err != nil {
-			t.Fatalf("%s: ui --install: %v\n%s", system, err, out)
-		}
-		file := filepath.Join(home, "Applications", "memcore.app", "Contents", "Info.plist")
-		if system == "linux" {
-			file = filepath.Join(home, ".local", "share", "applications", "memcore.desktop")
-		}
-		if text := readT(t, file); strings.Contains(text, "memcore</string></array>") || strings.Contains(text, "MimeType") {
-			t.Errorf("%s: the application of the window claims the scheme:\n%s", system, text)
-		}
-	}
-}
-
 // keepsStore installs the application of the wiki with the variables of the store set, runs its launcher with an
 // address and a bare environment, and checks what the fake memcore got.
 func keepsStore(t *testing.T, system string, launcher func(home string) string) {
@@ -188,7 +167,7 @@ func keepsStore(t *testing.T, system string, launcher func(home string) string) 
 			}
 			path := launcher(home)
 			text := readT(t, path)
-			for name, want := range map[string]bool{"MEMCORE_STORE": true, "MEMCORE_HOME": tt.home, "MEMCORE_PORT": tt.port != ""} {
+			for name, want := range map[string]bool{"MEMCORE_STORE": false, "MEMCORE_HOME": tt.home, "MEMCORE_PORT": tt.port != ""} {
 				if strings.Contains(text, "export "+name+"=") != want {
 					t.Errorf("the launcher sets %s: %v, want %v\n%s", name, !want, want, text)
 				}
@@ -199,7 +178,7 @@ func keepsStore(t *testing.T, system string, launcher func(home string) string) 
 				t.Fatalf("run the launcher: %v\n%s", err, out)
 			}
 			ran := strings.Split(strings.TrimSuffix(readT(t, filepath.Join(home, "ran")), "\n"), "\n")
-			want := []string{"ui memcore:///dev/a b.md", "sqlite", wantHome, wantPort, os.Getenv("PATH")}
+			want := []string{"ui memcore:///dev/a b.md", "unset", wantHome, wantPort, os.Getenv("PATH")}
 			if strings.Join(ran, "\n") != strings.Join(want, "\n") {
 				t.Errorf("the launcher ran memcore with %q, want %q", ran, want)
 			}

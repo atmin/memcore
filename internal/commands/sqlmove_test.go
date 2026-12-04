@@ -11,60 +11,8 @@ import (
 )
 
 // moveCase is a parity case of move of arg to the target to.
-func moveCase(name, arg, to, want string) parityCase {
-	return parityCase{name: name, args: []string{"move", arg, to, "--reason", "A test."}, want: want}
-}
-
-func TestMoveEqualsTheGitStore(t *testing.T) {
-	base := parityBase(t)
-	app := func(home string) string { return filepath.Join(home, "dev", "app") }
-	reference := func(t *testing.T, home, repo string) {
-		t.Helper()
-		in := memoryText("chargebacks", "Read when a customer disputes a charge.", "See [[refunds]] first.")
-		if out, err := run(t, app(home), in, "remember", "--topic", "payments"); err != nil {
-			t.Fatalf("remember: %v\n%s", err, out)
-		}
-	}
-	links := func(t *testing.T, home, repo string) {
-		t.Helper()
-		dev := filepath.Join(home, "dev")
-		for _, c := range []struct{ name, text string }{
-			{"linker", "See [the search](slow-search.md)."},
-			{"slow-search", "An index helps. See [the linker](linker.md) and [the plan](../app/plans/checkout.md)."},
-		} {
-			if c.name == "linker" {
-				if out, err := run(t, dev, "", "draft", "note", "linker", "--description", "Read when you test a link."); err != nil {
-					t.Fatalf("draft note: %v\n%s", err, out)
-				}
-			}
-			description := map[string]string{"linker": "Read when you test a link.", "slow-search": "Read when search is slow."}[c.name]
-			text := "---\nname: " + c.name + "\ndescription: " + description + "\n---\n\n" + c.text + "\n"
-			if out, err := run(t, dev, text, "revise", "dev/notes/"+c.name+".md", "--reason", "Links."); err != nil {
-				t.Fatalf("revise: %v\n%s", err, out)
-			}
-		}
-	}
-	for _, c := range []parityCase{
-		moveCase("a new name", "tests-before-code", "tests-early", "Moved dev/app/memories/tests-before-code.md to dev/app/memories/tests-early.md."),
-		moveCase("into a topic folder", "refunds", "dev/app/memories/payments/cards/", "Moved dev/app/memories/payments/refunds.md to dev/app/memories/payments/cards/refunds.md."),
-		moveCase("to another level", "small-commits", "memories/", "Moved dev/memories/small-commits.md to memories/small-commits.md."),
-		moveCase("the last document of a topic", "card-limits", "dev/app/memories/", "Moved dev/app/memories/payments/cards/card-limits.md to dev/app/memories/card-limits.md."),
-		moveCase("a note into a topic", "dev/notes/slow-search.md", "dev/app/notes/incidents/", "Moved dev/notes/slow-search.md to dev/app/notes/incidents/slow-search.md."),
-		moveCase("a plan", "dev/app/plans/checkout.md", "cart", "Moved dev/app/plans/checkout.md to dev/app/plans/cart.md."),
-		moveCase("a taken name", "tests-before-code", "person", "the name person is taken by memories/person.md"),
-		moveCase("a target that exists", "dev/notes/slow-search.md", "dev/app/notes/incidents/outage.md", "a file exists at dev/app/notes/incidents/outage.md"),
-		moveCase("a skill", "dev/app/skills/deploy/SKILL.md", "ship", "is no memory, note or plan"),
-		moveCase("the same path", "person", "person", "are the same path"),
-		moveCase("a missing topic", "person", "memories/none/", "no topic folder memories/none"),
-		{name: "a memory with a reference to it", setup: reference, args: []string{"move", "refunds", "refund-policy", "--reason", "A test."},
-			want: "Moved dev/app/memories/payments/refunds.md to dev/app/memories/payments/refund-policy.md."},
-		{name: "a note with links to it and from it", setup: links, args: []string{"move", "dev/notes/slow-search.md", "notes/", "--reason", "A test."},
-			want: "Moved dev/notes/slow-search.md to notes/slow-search.md."},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			parity(t, base, c)
-		})
-	}
+func moveCase(name, arg, to, want string) storeCase {
+	return storeCase{name: name, args: []string{"move", arg, to, "--reason", "A test."}, want: want}
 }
 
 func TestMoveKeepsTheDocument(t *testing.T) {
@@ -313,5 +261,57 @@ func TestMoveByDocumentIDForgetsEveryEmptiedTopic(t *testing.T) {
 	}
 	if hs := headsOfDoc(t, s, v.Doc); len(hs) != 1 || hs[0].Name != "n" {
 		t.Errorf("the note has the heads %+v, want one at notes/n.md", hs)
+	}
+}
+
+func TestMoveCases(t *testing.T) {
+	base := caseBase(t)
+	app := func(home string) string { return filepath.Join(home, "dev", "app") }
+	reference := func(t *testing.T, home, repo string) {
+		t.Helper()
+		in := memoryText("chargebacks", "Read when a customer disputes a charge.", "See [[refunds]] first.")
+		if out, err := run(t, app(home), in, "remember", "--topic", "payments"); err != nil {
+			t.Fatalf("remember: %v\n%s", err, out)
+		}
+	}
+	links := func(t *testing.T, home, repo string) {
+		t.Helper()
+		dev := filepath.Join(home, "dev")
+		for _, c := range []struct{ name, text string }{
+			{"linker", "See [the search](slow-search.md)."},
+			{"slow-search", "An index helps. See [the linker](linker.md) and [the plan](../app/plans/checkout.md)."},
+		} {
+			if c.name == "linker" {
+				if out, err := run(t, dev, "", "draft", "note", "linker", "--description", "Read when you test a link."); err != nil {
+					t.Fatalf("draft note: %v\n%s", err, out)
+				}
+			}
+			description := map[string]string{"linker": "Read when you test a link.", "slow-search": "Read when search is slow."}[c.name]
+			text := "---\nname: " + c.name + "\ndescription: " + description + "\n---\n\n" + c.text + "\n"
+			if out, err := run(t, dev, text, "revise", "dev/notes/"+c.name+".md", "--reason", "Links."); err != nil {
+				t.Fatalf("revise: %v\n%s", err, out)
+			}
+		}
+	}
+	for _, c := range []storeCase{
+		moveCase("a new name", "tests-before-code", "tests-early", "Moved dev/app/memories/tests-before-code.md to dev/app/memories/tests-early.md."),
+		moveCase("into a topic folder", "refunds", "dev/app/memories/payments/cards/", "Moved dev/app/memories/payments/refunds.md to dev/app/memories/payments/cards/refunds.md."),
+		moveCase("to another level", "small-commits", "memories/", "Moved dev/memories/small-commits.md to memories/small-commits.md."),
+		moveCase("the last document of a topic", "card-limits", "dev/app/memories/", "Moved dev/app/memories/payments/cards/card-limits.md to dev/app/memories/card-limits.md."),
+		moveCase("a note into a topic", "dev/notes/slow-search.md", "dev/app/notes/incidents/", "Moved dev/notes/slow-search.md to dev/app/notes/incidents/slow-search.md."),
+		moveCase("a plan", "dev/app/plans/checkout.md", "cart", "Moved dev/app/plans/checkout.md to dev/app/plans/cart.md."),
+		moveCase("a taken name", "tests-before-code", "person", "the name person is taken by memories/person.md"),
+		moveCase("a target that exists", "dev/notes/slow-search.md", "dev/app/notes/incidents/outage.md", "a file exists at dev/app/notes/incidents/outage.md"),
+		moveCase("a skill", "dev/app/skills/deploy/SKILL.md", "ship", "is no memory, note or plan"),
+		moveCase("the same path", "person", "person", "are the same path"),
+		moveCase("a missing topic", "person", "memories/none/", "no topic folder memories/none"),
+		{name: "a memory with a reference to it", setup: reference, args: []string{"move", "refunds", "refund-policy", "--reason", "A test."},
+			want: "Moved dev/app/memories/payments/refunds.md to dev/app/memories/payments/refund-policy.md."},
+		{name: "a note with links to it and from it", setup: links, args: []string{"move", "dev/notes/slow-search.md", "notes/", "--reason", "A test."},
+			want: "Moved dev/notes/slow-search.md to notes/slow-search.md."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			runCase(t, base, c)
+		})
 	}
 }

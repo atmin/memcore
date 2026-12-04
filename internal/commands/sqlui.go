@@ -24,7 +24,7 @@ var openBrowser = ui.OpenExternal
 // memcore cannot listen, it prints the cause and the setting. With --stop, it stops the resident memcore, and
 // writes the mark, so no command starts it until the next memcore ui. Only the person runs it.
 func runSQLUI(env Env, args []string) error {
-	const usage = "usage: memcore ui [<address>] | --stop | --install | --uninstall, with " + storeSwitch + "=sqlite"
+	const usage = "usage: memcore ui [<address>] | --stop | --install | --uninstall"
 	flags := flag.NewFlagSet("ui", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	stop := flags.Bool("stop", false, "stop the resident memcore")
@@ -127,5 +127,5 @@ func ensureResident(dir string) (string, error) {
 			return "", errors.New(strings.TrimSpace(string(b)))
 		}
 	}
-	return "", fmt.Errorf("the wiki does not answer on the port %d after %s: run memcore serve with %s=sqlite at a terminal to see its error", port, residentWait, storeSwitch)
+	return "", fmt.Errorf("the wiki does not answer on the port %d after %s: run memcore serve at a terminal to see its error", port, residentWait)
 }

@@ -22,7 +22,7 @@ func runSQLPurge(env Env, args []string) error {
 	if err := guards.Agent(); err != nil {
 		return err
 	}
-	const usage = "usage: memcore purge <path>@<version> | doc:<id>@<version> | session:<id>, with " + storeSwitch + "=sqlite"
+	const usage = "usage: memcore purge <path>@<version> | doc:<id>@<version> | session:<id>"
 	if len(args) != 1 {
 		return usageErr(usage)
 	}

@@ -10,8 +10,6 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/atmin/memcore/internal/store"
 )
 
 // hookInput is the input that Claude Code gives a hook on standard input. See its docs, page hooks.
@@ -85,97 +83,6 @@ func hookPrompt(w io.Writer, e *Event, in hookInput) {
 			fmt.Fprintln(w, markLines[m])
 		}
 	}
-}
-
-// runHook runs a hook of Claude Code: session-start, prompt, session-end or tool. It reads the hook input on standard input.
-func runHook(env Env, args []string) error {
-	if err := checkHookArg(args); err != nil {
-		return err
-	}
-	if internal() {
-		return nil // a session of a reflect pass prints no orient, logs no mark and starts no snapshot
-	}
-	in, err := readHookInput(env, args[0])
-	if err != nil {
-		return err
-	}
-	e := env.event()
-	if args[0] == "tool" {
-		return hookTool(e, in)
-	}
-	if in.Cwd != "" {
-		env.Dir = in.Cwd
-		e.Dir = tilde(in.Cwd)
-		if h, err := home(); err == nil {
-			if level, err := store.Level(in.Cwd, h); err == nil {
-				e.Level = title(level)
-			}
-		}
-	}
-
-	switch args[0] {
-	case "session-start":
-		e.Source = in.Source
-		// The commands of the agent run without the environment of the hook. So a memory repo other than
-		// ~/memory reaches them through the environment file of the session.
-		if repo, f := os.Getenv("MEMCORE_REPO"), os.Getenv("CLAUDE_ENV_FILE"); repo != "" && f != "" {
-			if err := appendLine(f, "export MEMCORE_REPO="+shellQuote(repo)); err != nil {
-				return err
-			}
-		}
-		// Claude Code passes a longer output of a hook only as a file and a preview.
-		// So the hook prints orient in a form that fits hookBytes.
-		repo, err := openRepo()
-		if err != nil {
-			return err
-		}
-		o, err := orientation(repo, env.Dir)
-		if err != nil {
-			return err
-		}
-		text, words, short := o.fit(hookBytes)
-		_, _, lines := o.full()
-		e.Words, e.Lines, e.Short = words, lines, short
-		_, err = io.WriteString(env.Out, text)
-		return err
-	case "prompt":
-		hookPrompt(env.Out, e, in)
-		return nil
-	default: // session-end
-		repo, err := openRepo()
-		if err != nil {
-			return err
-		}
-		e.started = true
-		return startBackground(repo, "snapshot")
-	}
-}
-
-// hookTool logs the documents that a tool call read. A call that read none is quiet, so Run logs nothing
-// and starts no process for it. The level of cwd costs a git process. So only a call that read a document
-// looks it up.
-func hookTool(e *Event, in hookInput) error {
-	repo, err := memoryRepo()
-	if err != nil {
-		return err
-	}
-	h, _ := home() // without a home, ~ and $HOME name nothing
-	if ran(in) {
-		e.Paths = toolReads(in, repo, h)
-	}
-	if len(e.Paths) == 0 {
-		e.quiet = true
-		return nil
-	}
-	if in.Cwd != "" {
-		e.Dir = tilde(in.Cwd)
-	}
-	if in.Cwd != "" && h != "" {
-		if level, err := store.Level(in.Cwd, h); err == nil {
-			e.Level = title(level)
-		}
-	}
-	return nil
 }
 
 // ran reports whether a tool call ran, so that it read what it names. That is any call after PostToolUse,

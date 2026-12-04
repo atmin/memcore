@@ -35,12 +35,9 @@ func runSQLHook(env Env, args []string) error {
 	switch args[0] {
 	case "session-start":
 		e.Source = in.Source
-		// The commands of the agent run without the environment of the hook. So the switch and the folder of the
-		// store reach them through the environment file of the session.
+		// The commands of the agent run without the environment of the hook. So the folder of the store reaches
+		// them through the environment file of the session.
 		if f := os.Getenv("CLAUDE_ENV_FILE"); f != "" {
-			if err := appendLine(f, "export "+storeSwitch+"=sqlite"); err != nil {
-				return err
-			}
 			if d := os.Getenv("MEMCORE_HOME"); d != "" {
 				if err := appendLine(f, "export MEMCORE_HOME="+shellQuote(d)); err != nil {
 					return err

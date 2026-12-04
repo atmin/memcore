@@ -46,15 +46,6 @@ func parseSettings(b []byte) (*jsonNode, error) {
 	return n, nil
 }
 
-// readSettings reads a settings file, or an empty object when the file does not exist.
-func readSettings(p string) (*jsonNode, error) {
-	b, err := os.ReadFile(p)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("read the settings %s: %w", p, err)
-	}
-	return parseSettings(b)
-}
-
 func decodeNode(dec *json.Decoder) (*jsonNode, error) {
 	tok, err := dec.Token()
 	if err != nil {

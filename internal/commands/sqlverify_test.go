@@ -6,48 +6,9 @@ import (
 	"testing"
 )
 
-// verifyCase is a parity case of verify of arg, from the folder of the memory repo, where the git store reads arg
-// as a path in the repo.
-func verifyCase(name, arg, want string) parityCase {
-	return parityCase{name: name, dir: "memory", args: []string{"verify", arg}, want: want}
-}
-
-func TestVerifyEqualsTheGitStore(t *testing.T) {
-	base := parityBase(t)
-	// faults writes a note with a dead link, and a glossary entry whose forbidden word the note uses.
-	faults := func(t *testing.T, home, repo string) {
-		t.Helper()
-		glossary := "# Glossary of ~\n\n- **level**: a folder of memory. Not: tier.\n"
-		if out, err := run(t, home, glossary, "revise", "glossary.md", "--reason", "A test."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-		if out, err := run(t, filepath.Join(home, "dev"), "", "draft", "note", "broken", "--description", "Read when a link breaks."); err != nil {
-			t.Fatalf("draft: %v\n%s", err, out)
-		}
-		// The checks of revise refuse both faults, so the test writes them by hand.
-		writeT(t, repo, "dev/notes/broken.md", "---\nname: broken\ndescription: Read when a link breaks.\n---\n\nSee [the plan](none.md).\n")
-		writeT(t, repo, "dev/notes/slow-search.md", "---\nname: slow-search\ndescription: Read when search is slow.\n---\n\nEach tier is slow.\n")
-		gitT(t, repo, "add", "-A")
-		gitT(t, repo, "commit", "-q", "-m", "test: two faults")
-	}
-	for _, c := range []parityCase{
-		verifyCase("a clean document", "dev/app/memories/tests-before-code.md", "No faults, 0 warnings."),
-		verifyCase("a clean level folder", "dev/app", "No faults, "),
-		verifyCase("a kind folder", "dev/app/notes", "No faults, "),
-		verifyCase("a topic folder", "dev/app/memories/payments", "No faults, "),
-		verifyCase("a skill", "dev/app/skills/deploy/SKILL.md", "No faults, "),
-		verifyCase("the whole repo", ".", "No faults, "),
-		verifyCase("the whole repo with a slash", "./", "No faults, "),
-		{name: "a dead link", dir: "memory", setup: faults, args: []string{"verify", "dev/notes/broken.md"}, want: `dev/notes/broken.md:6: fault: dead link to "none.md"`},
-		{name: "a forbidden word of a glossary", dir: "memory", setup: faults, args: []string{"verify", "dev/notes/slow-search.md"}, want: `forbidden word "tier": glossary.md forbids it`},
-		{name: "a level folder with faults", dir: "memory", setup: faults, args: []string{"verify", "dev"}, want: "2 faults"},
-		{name: "a kind folder with faults", dir: "memory", setup: faults, args: []string{"verify", "dev/notes"}, want: "2 faults"},
-		{name: "no argument", dir: "memory", args: []string{"verify"}, want: "usage: memcore verify <path>"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			parity(t, base, c)
-		})
-	}
+// verifyCase is a store case of verify of arg, from home.
+func verifyCase(name, arg, want string) storeCase {
+	return storeCase{name: name, args: []string{"verify", arg}, want: want}
 }
 
 func TestVerifyRefusesAPathOnDisk(t *testing.T) {
@@ -102,4 +63,40 @@ func TestVerifyRunsNoGit(t *testing.T) {
 		}
 	}
 	wantNoGit(t, marker, tmp)
+}
+
+func TestVerifyCases(t *testing.T) {
+	base := caseBase(t)
+	// faults writes a note with a dead link, and a glossary entry whose forbidden word the note uses.
+	faults := func(t *testing.T, home, repo string) {
+		t.Helper()
+		glossary := "# Glossary of ~\n\n- **level**: a folder of memory. Not: tier.\n"
+		if out, err := run(t, home, glossary, "revise", "glossary.md", "--reason", "A test."); err != nil {
+			t.Fatalf("revise: %v\n%s", err, out)
+		}
+		if out, err := run(t, filepath.Join(home, "dev"), "", "draft", "note", "broken", "--description", "Read when a link breaks."); err != nil {
+			t.Fatalf("draft: %v\n%s", err, out)
+		}
+		// The checks of revise refuse both faults, so the test writes them by hand.
+		putT(t, repo, "dev/notes/broken.md", "---\nname: broken\ndescription: Read when a link breaks.\n---\n\nSee [the plan](none.md).\n")
+		putT(t, repo, "dev/notes/slow-search.md", "---\nname: slow-search\ndescription: Read when search is slow.\n---\n\nEach tier is slow.\n")
+	}
+	for _, c := range []storeCase{
+		verifyCase("a clean document", "dev/app/memories/tests-before-code.md", "No faults, 0 warnings."),
+		verifyCase("a clean level folder", "dev/app", "No faults, "),
+		verifyCase("a kind folder", "dev/app/notes", "No faults, "),
+		verifyCase("a topic folder", "dev/app/memories/payments", "No faults, "),
+		verifyCase("a skill", "dev/app/skills/deploy/SKILL.md", "No faults, "),
+		verifyCase("the whole repo", ".", "No faults, "),
+		verifyCase("the whole repo with a slash", "./", "No faults, "),
+		{name: "a dead link", setup: faults, args: []string{"verify", "dev/notes/broken.md"}, want: `dev/notes/broken.md:6: fault: dead link to "none.md"`},
+		{name: "a forbidden word of a glossary", setup: faults, args: []string{"verify", "dev/notes/slow-search.md"}, want: `forbidden word "tier": glossary.md forbids it`},
+		{name: "a level folder with faults", setup: faults, args: []string{"verify", "dev"}, want: "2 faults"},
+		{name: "a kind folder with faults", setup: faults, args: []string{"verify", "dev/notes"}, want: "2 faults"},
+		{name: "no argument", args: []string{"verify"}, want: "usage: memcore verify <path>"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			runCase(t, base, c)
+		})
+	}
 }

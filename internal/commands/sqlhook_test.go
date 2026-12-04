@@ -127,8 +127,8 @@ func TestStoreHookSessionStartWritesTheEnvironment(t *testing.T) {
 		home string
 		want string
 	}{
-		{"with MEMCORE_HOME", dir, "export MEMCORE_STORE=sqlite\nexport MEMCORE_HOME=" + shellQuote(dir) + "\n"},
-		{"without MEMCORE_HOME", "", "export MEMCORE_STORE=sqlite\n"},
+		{"with MEMCORE_HOME", dir, "export MEMCORE_HOME=" + shellQuote(dir) + "\n"},
+		{"without MEMCORE_HOME", "", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.home == "" {
@@ -139,7 +139,11 @@ func TestStoreHookSessionStartWritesTheEnvironment(t *testing.T) {
 			if out, err := run(t, home, startJSON(work), "hook", "session-start"); err != nil {
 				t.Fatalf("hook: %v\n%s", err, out)
 			}
-			if got := readT(t, envFile); got != c.want {
+			got, err := os.ReadFile(envFile)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if string(got) != c.want {
 				t.Errorf("the environment file holds %q, want %q", got, c.want)
 			}
 		})
@@ -262,7 +266,7 @@ func TestStoreHookToolLogsAReadOfAnAcceptedSkill(t *testing.T) {
 }
 
 func TestStoreHookToolIsQuietForAnotherFile(t *testing.T) {
-	home, repo, _ := newMemory(t)
+	home := newHome(t)
 	dir := sqlEnv(t) // a store folder that does not exist yet
 	mkdirT(t, filepath.Join(home, ".claude", "projects"))
 	starts := syncStarts(t, nil)
@@ -270,8 +274,6 @@ func TestStoreHookToolIsQuietForAnotherFile(t *testing.T) {
 	writeT(t, home, "notes.md", "# Notes\n")
 	for _, in := range []string{
 		toolJSON("PostToolUse", home, "Read", map[string]string{"file_path": other}, nil),
-		// A document of the memory repo is no file of the store.
-		toolJSON("PostToolUse", home, "Read", map[string]string{"file_path": filepath.Join(repo, "skills", "voice", "SKILL.md")}, nil),
 		toolJSON("PreToolUse", home, "Read", map[string]string{"file_path": other}, nil),
 	} {
 		if out, err := run(t, home, in, "hook", "tool"); err != nil || out != "" {
@@ -311,7 +313,6 @@ func TestStoreHookRunsNoGit(t *testing.T) {
 	home := newHome(t)
 	dir := sqlEnv(t)
 	file := acceptedSkill(t, home, dir)
-	t.Setenv("MEMCORE_REPO", filepath.Join(home, "no-repo")) // a hook that read the memory repo would fail
 	marker := markerGit(t)
 	tmp := emptyTmp(t)
 	envFile := filepath.Join(t.TempDir(), "env")

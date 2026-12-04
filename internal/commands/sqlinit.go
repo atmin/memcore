@@ -31,7 +31,7 @@ const bucketArgs = "<folder> | <https://endpoint/bucket[/prefix]> [--region <reg
 // --region and --path-style. The keys of an S3 bucket come from getenv. Its errors repeat no argument, since a URL
 // can hold a password.
 func parseBucketArgs(name string, args []string, getenv func(string) string) (bucketConfig, error) {
-	usage := usageErr(fmt.Sprintf("usage: memcore %s %s, with %s=sqlite", name, bucketArgs, storeSwitch))
+	usage := usageErr(fmt.Sprintf("usage: memcore %s %s", name, bucketArgs))
 	var target, region string
 	var regionSet, pathStyle bool
 	for i := 0; i < len(args); i++ {

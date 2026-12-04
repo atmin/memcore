@@ -41,10 +41,11 @@ func pipedExample(t *testing.T, help, command string) (string, []string) {
 
 func TestHelp(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
-	home, repo, _ := newMemory(t)
+	home := newHome(t)
+	sqlEnv(t)
 	dev := mkdirT(t, filepath.Join(home, "dev"))
 
-	t.Run("the example of remember commits", func(t *testing.T) {
+	t.Run("the example of remember stores", func(t *testing.T) {
 		help, err := run(t, home, "", "help", "remember")
 		if err != nil {
 			t.Fatalf("help remember: %v\n%s", err, help)
@@ -57,18 +58,8 @@ func TestHelp(t *testing.T) {
 		if out, err := run(t, dev, example(t, help), "remember"); err != nil {
 			t.Fatalf("remember of the example: %v\n%s", err, out)
 		}
-		if got := head(t, repo); !strings.HasPrefix(got, "remember: dev/memories/") {
-			t.Errorf("commit = %q", got)
-		}
-	})
-
-	t.Run("drop records the reason and promises nothing", func(t *testing.T) {
-		help, err := run(t, home, "", "help", "drop")
-		if err != nil {
-			t.Fatalf("help drop: %v\n%s", err, help)
-		}
-		if !strings.Contains(help, "and records the reason.\n") || strings.Contains(help, "reflect") {
-			t.Errorf("help drop = %q", help)
+		if out, err := run(t, home, "", "show", "dev/memories/tests-before-code.md"); err != nil {
+			t.Errorf("show of the stored example: %v\n%s", err, out)
 		}
 	})
 
@@ -82,7 +73,7 @@ func TestHelp(t *testing.T) {
 				t.Errorf("the help of reflect does not name the verdict %s:\n%s", verdict, help)
 			}
 		}
-		for _, want := range []string{"memcore reflect [--budget <dollars>] [--sessions <n>] | --list [--all] | --answer <id>[,<id>] [--with <path>] [--reason <text>]\n", "memcore reflect --answer 3f9c2ab --with "} {
+		for _, want := range []string{"memcore reflect [--budget <dollars>] [--model <model>] [--sessions <n>] | --list [--all] | --answer <id>[,<id>] [--with <path>] [--reason <text>]\n", "memcore reflect --answer 3f9c2ab --with "} {
 			if !strings.Contains(help, want) {
 				t.Errorf("the help of reflect lacks %q:\n%s", want, help)
 			}
@@ -132,8 +123,8 @@ func TestHelp(t *testing.T) {
 		if out, err := run(t, home, text, append([]string{"post"}, args...)...); err != nil {
 			t.Fatalf("post of the example: %v\n%s", err, out)
 		}
-		if got := head(t, repo); got != "fixup! draft: notes/api-review.md" {
-			t.Errorf("commit = %q", got)
+		if out, err := run(t, home, "", "show", "notes/api-review.md"); err != nil || !strings.Contains(out, "## 1 - fable - ") {
+			t.Errorf("show of the note: %v\n%s", err, out)
 		}
 	})
 
@@ -146,7 +137,7 @@ func TestHelp(t *testing.T) {
 			t.Errorf("the help of wait starts with no usage line:\n%s", help)
 		}
 		words := strings.Join(strings.Fields(help), " ")
-		for _, want := range []string{"timeout above the limit", "committed posts", "memcore post"} {
+		for _, want := range []string{"timeout above the limit", "the head of the note in the store", "memcore post"} {
 			if !strings.Contains(words, want) {
 				t.Errorf("the help of wait lacks %q:\n%s", want, help)
 			}
@@ -186,35 +177,10 @@ func TestHelp(t *testing.T) {
 		}
 	})
 
-	t.Run("push", func(t *testing.T) {
-		row := "  memcore push                 Fetches, folds and pushes the unpushed commits. The person confirms at the terminal. An agent runs it only when the person asks, and pushes only memories, notes, plans and indexes.\n"
-		if out, err := run(t, home, "", "help"); err != nil || !strings.Contains(out, row) {
-			t.Errorf("help: %v, output %q, want the row %q", err, out, row)
-		}
-		want := `memcore push [--expect <commit> | --auto]
-
-The person runs it at a terminal, and confirms. An agent runs it only when the person asks.
-It refuses uncommitted changes, fetches, and folds each fixup into the commit it corrects.
-Then it pushes the unpushed commits. An agent pushes only memories, notes, plans and
-indexes. For a skill, a script, a helper, a conventions file or a glossary, it names the
-commits, and the person pushes them. With --expect <commit>, it pushes nothing unless main
-is at that commit, so it pushes only the queue that the person reviewed.
-
-With --auto, it is the automatic push, which memcore starts itself. It asks nothing, and
-it pushes nothing unless the person set memcore.autopush in the git configuration of the
-memory repo, as git config memcore.autopush 24h. Then it pushes each commit of memories,
-notes and plans whose newest change is older than that delay, with its fixups folded in.
-Every other commit waits for the person. memcore inbox shows the state of each commit.
-`
-		if out, err := run(t, home, "", "help", "push"); err != nil || out != want {
-			t.Errorf("help push: %v, output\n%s\nwant\n%s", err, out, want)
-		}
-	})
-
 	t.Run("ui names the application", func(t *testing.T) {
 		out, err := run(t, home, "", "help", "ui")
-		if err != nil || !strings.HasPrefix(out, "memcore ui\nmemcore ui --install | --uninstall\n") ||
-			!strings.Contains(out, "--uninstall removes the application") || !strings.Contains(out, "work before init") {
+		if err != nil || !strings.HasPrefix(out, "memcore ui [<address>] | --stop | --install | --uninstall\n") ||
+			!strings.Contains(out, "--uninstall removes it") {
 			t.Errorf("help ui: %v, output\n%s", err, out)
 		}
 	})
@@ -229,8 +195,6 @@ Every other commit waits for the person. memcore inbox shows the state of each c
 			{home, "", []string{"show"}},
 			{home, "", []string{"orient", "extra"}},
 			{home, "", []string{"verify"}},
-			{home, "", []string{"inbox", "extra"}},
-			{home, "", []string{"push", "extra"}},
 			{home, "", []string{"stats", "extra"}},
 			{dev, memoryText("tests-before-code", "Read when the name is taken.", "A fact."), []string{"remember"}},
 			{dev, memoryText("code-tests-first", "Read before you write code: the tests of a step come first.", "A fact."), []string{"remember"}},
@@ -259,11 +223,9 @@ func TestTableDoes(t *testing.T) {
 
 func TestTableText(t *testing.T) {
 	want := map[string]string{
-		"show":     "Prints a document by its path in the memory repo. It prints a skill as the person accepted it.",
-		"remember": "Places, checks, indexes and commits a memory that it reads from standard input. It lists near-duplicates and writes nothing, unless --new.",
-		"stats":    "Measures whether memory helps, per week, from the use log and git history. With a path, it counts the reads of each document under it.",
-		"reflect":  "Finds the corrections in new transcripts, and judges each one against memory. Only the person runs a pass. --list prints the open corrections, and --answer records what happened to one.",
-		"push":     "Fetches, folds and pushes the unpushed commits. The person confirms at the terminal. An agent runs it only when the person asks, and pushes only memories, notes, plans and indexes.",
+		"remember": "Places, checks and stores a memory that it reads from standard input. It lists near-duplicates and writes nothing, unless --new.",
+		"stats":    "Measures whether memory helps, per week, from the use log of the store. With a path, it counts the reads of each document under it.",
+		"reflect":  "Finds the corrections in new transcripts of the archive, and judges each one against memory. Only the person runs a pass. --list prints the open corrections, and --answer records what happened to one.",
 	}
 	seen := map[string]bool{}
 	for _, c := range Table() {

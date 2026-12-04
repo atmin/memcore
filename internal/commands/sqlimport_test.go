@@ -1,7 +1,6 @@
 package commands
 
 import (
-	"bytes"
 	"errors"
 	"io/fs"
 	"os"
@@ -21,7 +20,6 @@ import (
 func sqlEnv(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "store")
-	t.Setenv("MEMCORE_STORE", "sqlite")
 	t.Setenv("MEMCORE_HOME", dir)
 	return dir
 }
@@ -153,59 +151,11 @@ func headT(t *testing.T, s *sqlstore.Store, level, kind, name string) sqlstore.V
 }
 
 // storeCommandNames are the commands of the SQLite store that orient lists, in its order.
-var storeCommandNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "verify", "review", "accept", "import", "export", "init", "join"}
+var storeCommandNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "verify", "review", "accept", "import", "export", "init", "join", "version"}
 
 // storeHelpNames are the commands of the SQLite store that help lists, in its order: those of orient, and the
 // rare ones after draft.
-var storeHelpNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "post", "wait", "stats", "reflect", "verify", "review", "ui", "accept", "import", "export", "init", "join"}
-
-func TestSwitchOffHidesTheCommands(t *testing.T) {
-	_, repo, _ := newMemory(t)
-	for _, c := range Table() {
-		if c.Name == "import" || c.Name == "export" {
-			t.Errorf("the command table holds %s", c.Name)
-		}
-	}
-	print := func(args ...string) string {
-		t.Helper()
-		out, err := run(t, repo, "", args...)
-		if err != nil {
-			t.Fatalf("%s: %v\n%s", args[0], err, out)
-		}
-		return out
-	}
-	for _, value := range []string{"", "git", "SQLite"} {
-		t.Setenv("MEMCORE_STORE", value)
-		t.Setenv("MEMCORE_HOME", filepath.Join(t.TempDir(), "store"))
-		for _, name := range []string{"import", "export"} {
-			err := Run(Env{Dir: repo, In: strings.NewReader(""), Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}, name, []string{repo})
-			if !errors.Is(err, ErrUnknown) {
-				t.Errorf("MEMCORE_STORE=%q: %s returns %v, want ErrUnknown", value, name, err)
-			}
-		}
-		if _, err := os.Stat(os.Getenv("MEMCORE_HOME")); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("MEMCORE_STORE=%q: the store folder exists, or the check failed: %v", value, err)
-		}
-	}
-	t.Setenv("MEMCORE_STORE", "")
-	help, orient := print("help"), print("orient")
-	sqlEnv(t)
-	for _, name := range []string{"help", "orient"} {
-		got := print(name)
-		for _, c := range storeCommandNames {
-			if !strings.Contains(got, "  memcore "+c) {
-				t.Errorf("%s with the switch does not list %s:\n%s", name, c, got)
-			}
-		}
-	}
-	for _, out := range []string{help, orient} {
-		for _, line := range strings.Split(out, "\n") {
-			if f := strings.Fields(line); len(f) > 0 && (f[0] == "import" || f[0] == "export" || strings.Contains(line, "memcore import") || strings.Contains(line, "memcore export")) {
-				t.Errorf("help or orient names a command of the SQLite store: %q", line)
-			}
-		}
-	}
-}
+var storeHelpNames = []string{"orient", "show", "history", "search", "remember", "revise", "forget", "purge", "move", "draft", "post", "wait", "stats", "reflect", "verify", "review", "ui", "accept", "import", "export", "init", "join", "help", "version"}
 
 // entry is the state of one path of a folder: its mode, and its bytes or the target of its link.
 type entry struct {
@@ -247,51 +197,6 @@ func snapshotOf(t *testing.T, dir string) map[string]entry {
 	return out
 }
 
-func TestImportLeavesAGitRepoUntouched(t *testing.T) {
-	_, repo, _ := newMemory(t)
-	writeT(t, repo, "memories/greet.md", eachKind[0].body)
-	writeT(t, repo, "dev/app/notes/spike.md", eachKind[2].body)
-	writeT(t, repo, ".DS_Store", "leftover")
-	writeT(t, repo, "notes.txt", "no document")
-	if _, err := os.Stat(filepath.Join(repo, ".git", "HEAD")); err != nil {
-		t.Fatalf("the memory repo is no git repo: %v", err)
-	}
-	// A git on the PATH that records each call, so a call of git by the import shows.
-	bin := t.TempDir()
-	calls := filepath.Join(t.TempDir(), "calls")
-	writeT(t, bin, "git", "#!/bin/sh\necho \"$@\" >> '"+calls+"'\nexit 1\n")
-	if err := os.Chmod(filepath.Join(bin, "git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	before := snapshotOf(t, repo)
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("MEMCORE_REPO", repo)
-	dir := sqlEnv(t)
-
-	out := importT(t, repo)
-
-	wantCounts(t, out, map[string]int{"first versions": 3, "skipped files": 2, "leftovers": 1})
-	if b, err := os.ReadFile(calls); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("the import ran git, or the check failed: %v\n%s", err, b)
-	}
-	after := snapshotOf(t, repo)
-	for p, e := range before {
-		if a, ok := after[p]; !ok {
-			t.Errorf("the import removed %s", p)
-		} else if a != e {
-			t.Errorf("the import changed %s", p)
-		}
-	}
-	for p := range after {
-		if _, ok := before[p]; !ok {
-			t.Errorf("the import added %s", p)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(dir, "memory.db")); err != nil {
-		t.Errorf("the import made no store in MEMCORE_HOME: %v", err)
-	}
-}
-
 func TestImportSkipsTheLeftovers(t *testing.T) {
 	sqlEnv(t)
 	tree := writeTree(t, eachKind[:1])
@@ -320,7 +225,6 @@ func TestImportSkipsTheLeftovers(t *testing.T) {
 
 func TestImportOfEachKind(t *testing.T) {
 	home := newHome(t)
-	t.Setenv("MEMCORE_STORE", "sqlite")
 	t.Setenv("MEMCORE_HOME", "")
 	tree := writeTree(t, eachKind)
 
@@ -482,7 +386,6 @@ func TestImportRefusesAStoreInsideItsTree(t *testing.T) {
 	if err := os.Symlink(tree, link); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("MEMCORE_STORE", "sqlite")
 	before := snapshotOf(t, tree)
 	for _, dir := range []string{tree, filepath.Join(tree, "store"), filepath.Join(link, "a", "store")} {
 		t.Setenv("MEMCORE_HOME", dir)
@@ -674,4 +577,17 @@ func TestImportRefusesReservedPath(t *testing.T) {
 			t.Errorf("the store holds %s %s at the level -", h.Kind, h.Name)
 		}
 	}
+}
+
+// plainTree writes a tree of documents into a new folder for an import: memories at two levels, a note, a plan
+// and the voice skill. It returns the folder.
+func plainTree(t *testing.T) string {
+	t.Helper()
+	tree := t.TempDir()
+	writeT(t, tree, "memories/a-fact.md", memoryText("a-fact", "Read when you need a fact about the person.", "A fact."))
+	writeT(t, tree, "dev/memories/small-commits.md", memoryText("small-commits", "Read before you commit: one change per commit.", "One change per commit."))
+	writeT(t, tree, "dev/notes/slow.md", noteText("slow", "Search is slow."))
+	writeT(t, tree, "dev/plans/release.md", "---\nname: release\ndescription: \"Read when you cut a release.\"\n---\n")
+	writeT(t, tree, voicePath, shortVoice)
+	return tree
 }

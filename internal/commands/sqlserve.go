@@ -48,7 +48,7 @@ var serveSignals = func() (<-chan os.Signal, func()) {
 // of the store, and ends with that error. It never takes another port by itself.
 func runSQLServe(env Env, args []string) error {
 	if len(args) != 0 {
-		return usageErr("usage: memcore serve, with " + storeSwitch + "=sqlite")
+		return usageErr("usage: memcore serve")
 	}
 	dir, err := storeDir()
 	if err != nil {

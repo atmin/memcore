@@ -64,7 +64,7 @@ const archiveLock = "archive.lock"
 // sync.ended. No command lists it: each command of the store starts it in the background.
 func runSQLSync(env Env, args []string) error {
 	if len(args) != 0 {
-		return usageErr("usage: memcore sync, with " + storeSwitch + "=sqlite")
+		return usageErr("usage: memcore sync")
 	}
 	dir, err := storeDir()
 	if err != nil {

@@ -11,52 +11,8 @@ import (
 )
 
 // forgetCase is a parity case of forget of arg.
-func forgetCase(name, arg, want string) parityCase {
-	return parityCase{name: name, args: []string{"forget", arg, "--reason", "A test."}, want: want}
-}
-
-func TestForgetEqualsTheGitStore(t *testing.T) {
-	base := parityBase(t)
-	emptyTopic := func(t *testing.T, home, repo string) {
-		t.Helper()
-		if out, err := run(t, filepath.Join(home, "dev", "app"), "", "draft", "topic", "notes/empty", "--description", "Read when it is empty."); err != nil {
-			t.Fatalf("draft topic: %v\n%s", err, out)
-		}
-	}
-	linker := func(t *testing.T, home, repo string) {
-		t.Helper()
-		dev := filepath.Join(home, "dev")
-		if out, err := run(t, dev, "", "draft", "note", "linker", "--description", "Read when you test a link."); err != nil {
-			t.Fatalf("draft note: %v\n%s", err, out)
-		}
-		text := "---\nname: linker\ndescription: Read when you test a link.\n---\n\nSee [the search](slow-search.md).\n"
-		if out, err := run(t, dev, text, "revise", "dev/notes/linker.md", "--reason", "A link."); err != nil {
-			t.Fatalf("revise: %v\n%s", err, out)
-		}
-	}
-	for _, c := range []parityCase{
-		forgetCase("a memory by name", "person", "Forgot memories/person.md."),
-		forgetCase("a note by path", "dev/notes/slow-search.md", "Forgot dev/notes/slow-search.md."),
-		forgetCase("a skill by its folder", "dev/app/skills/deploy", "Forgot dev/app/skills/deploy."),
-		forgetCase("a skill by its SKILL.md", "dev/app/skills/deploy/SKILL.md", "Forgot dev/app/skills/deploy."),
-		forgetCase("a script", "dev/bin/start-stack", "Forgot dev/bin/start-stack."),
-		forgetCase("a full topic index", "dev/app/memories/payments/README.md", "holds documents, so forget removed nothing"),
-		forgetCase("a folder", "dev/app/memories/payments", "is a folder"),
-		forgetCase("the last document of a topic", "dev/app/notes/incidents/outage.md", "Forgot dev/app/notes/incidents/outage.md."),
-		forgetCase("the last document of a nested topic", "card-limits", "Forgot dev/app/memories/payments/cards/card-limits.md."),
-		forgetCase("a memory beside a topic", "refunds", "Forgot dev/app/memories/payments/refunds.md."),
-		forgetCase("no document", "dev/notes/none.md", "no document at dev/notes/none.md"),
-		forgetCase("the conventions", "dev/app/conventions.md", "Forgot dev/app/conventions.md."),
-		{name: "an empty topic index", setup: emptyTopic, args: []string{"forget", "dev/app/notes/empty/README.md", "--reason", "A test."},
-			want: "Forgot dev/app/notes/empty/README.md."},
-		{name: "a document that another links to", setup: linker, args: []string{"forget", "dev/notes/slow-search.md", "--reason", "A test."},
-			want: "dev/notes/linker.md links to dev/notes/slow-search.md, so forget removed nothing"},
-		{name: "no reason", args: []string{"forget", "person"}, want: "usage: memcore forget"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			parity(t, base, c)
-		})
-	}
+func forgetCase(name, arg, want string) storeCase {
+	return storeCase{name: name, args: []string{"forget", arg, "--reason", "A test."}, want: want}
 }
 
 func TestVerifyAfterAForgetInATopic(t *testing.T) {
@@ -302,4 +258,48 @@ func topicSQL(t *testing.T, s *sqlstore.Store) (topic, note sqlstore.Version) {
 	topic = writeSQL(t, s, sqlstore.Change{Kind: "topic", Name: "notes/incidents",
 		Body: []byte("---\nname: incidents\ndescription: Read when you look into an incident.\n---\n")})
 	return topic, noteSQL(t, s, "incidents/outage", noteText("outage", "Down."))
+}
+
+func TestForgetCases(t *testing.T) {
+	base := caseBase(t)
+	emptyTopic := func(t *testing.T, home, repo string) {
+		t.Helper()
+		if out, err := run(t, filepath.Join(home, "dev", "app"), "", "draft", "topic", "notes/empty", "--description", "Read when it is empty."); err != nil {
+			t.Fatalf("draft topic: %v\n%s", err, out)
+		}
+	}
+	linker := func(t *testing.T, home, repo string) {
+		t.Helper()
+		dev := filepath.Join(home, "dev")
+		if out, err := run(t, dev, "", "draft", "note", "linker", "--description", "Read when you test a link."); err != nil {
+			t.Fatalf("draft note: %v\n%s", err, out)
+		}
+		text := "---\nname: linker\ndescription: Read when you test a link.\n---\n\nSee [the search](slow-search.md).\n"
+		if out, err := run(t, dev, text, "revise", "dev/notes/linker.md", "--reason", "A link."); err != nil {
+			t.Fatalf("revise: %v\n%s", err, out)
+		}
+	}
+	for _, c := range []storeCase{
+		forgetCase("a memory by name", "person", "Forgot memories/person.md."),
+		forgetCase("a note by path", "dev/notes/slow-search.md", "Forgot dev/notes/slow-search.md."),
+		forgetCase("a skill by its folder", "dev/app/skills/deploy", "Forgot dev/app/skills/deploy."),
+		forgetCase("a skill by its SKILL.md", "dev/app/skills/deploy/SKILL.md", "Forgot dev/app/skills/deploy."),
+		forgetCase("a script", "dev/bin/start-stack", "Forgot dev/bin/start-stack."),
+		forgetCase("a full topic index", "dev/app/memories/payments/README.md", "holds documents, so forget removed nothing"),
+		forgetCase("a folder", "dev/app/memories/payments", "is a folder"),
+		forgetCase("the last document of a topic", "dev/app/notes/incidents/outage.md", "Forgot dev/app/notes/incidents/outage.md."),
+		forgetCase("the last document of a nested topic", "card-limits", "Forgot dev/app/memories/payments/cards/card-limits.md."),
+		forgetCase("a memory beside a topic", "refunds", "Forgot dev/app/memories/payments/refunds.md."),
+		forgetCase("no document", "dev/notes/none.md", "no document at dev/notes/none.md"),
+		forgetCase("the conventions", "dev/app/conventions.md", "Forgot dev/app/conventions.md."),
+		{name: "an empty topic index", setup: emptyTopic, args: []string{"forget", "dev/app/notes/empty/README.md", "--reason", "A test."},
+			want: "Forgot dev/app/notes/empty/README.md."},
+		{name: "a document that another links to", setup: linker, args: []string{"forget", "dev/notes/slow-search.md", "--reason", "A test."},
+			want: "dev/notes/linker.md links to dev/notes/slow-search.md, so forget removed nothing"},
+		{name: "no reason", args: []string{"forget", "person"}, want: "usage: memcore forget"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			runCase(t, base, c)
+		})
+	}
 }

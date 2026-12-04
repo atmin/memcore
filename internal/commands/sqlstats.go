@@ -198,7 +198,7 @@ func noFollow([]logLine, time.Time) func(string, int) string {
 // of each document under that path instead. It runs no git.
 func runSQLStats(env Env, args []string) error {
 	if len(args) > 1 {
-		return usageErr("usage: memcore stats [<path>], with " + storeSwitch + "=sqlite")
+		return usageErr("usage: memcore stats [<path>]")
 	}
 	dir, err := storeDir()
 	if err != nil {

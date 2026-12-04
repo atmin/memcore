@@ -1642,7 +1642,6 @@ func TestALateTranscriptOfARemovedSessionIsDeleted(t *testing.T) {
 
 func TestAMachineThatJoinsAfterARemovalGetsNoTranscript(t *testing.T) {
 	newHome(t)
-	t.Setenv("MEMCORE_STORE", "sqlite")
 	first := machine{dir: filepath.Join(t.TempDir(), "first"), home: t.TempDir()}
 	second := machine{dir: filepath.Join(t.TempDir(), "second"), home: t.TempDir()}
 	folder := newFolderPath(t)

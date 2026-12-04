@@ -129,7 +129,7 @@ func TestStoreWaitKeepsOneMarkForEachNote(t *testing.T) {
 
 func TestStoreWaitKeepsItsMarkInTheStoreFolder(t *testing.T) {
 	shortPoll(t)
-	home, repo, _ := newMemory(t)
+	home := newHome(t)
 	dir := sqlEnv(t)
 	if out, err := run(t, home, "", "draft", "note", "talk", "--description", "Read when you talk about the API."); err != nil {
 		t.Fatalf("draft note: %v\n%s", err, out)
@@ -143,9 +143,6 @@ func TestStoreWaitKeepsItsMarkInTheStoreFolder(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Errorf("the mark has the mode %o, want 600", info.Mode().Perm())
-	}
-	if _, err := os.Stat(filepath.Join(store.StateDir(repo), "waits")); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("wait on the store wrote a mark into the memory repo, or the check failed: %v", err)
 	}
 }
 
@@ -213,7 +210,7 @@ func TestStoreWaitOfAMissingNote(t *testing.T) {
 	for _, c := range []struct{ arg, want string }{
 		{"notes/none.md", "no document at notes/none.md in the store"},
 		{"memories/fact.md", "memories/fact.md is no note"},
-		{"../x.md", "is not a path in the memory repo"},
+		{"../x.md", "is not a path in the store"},
 	} {
 		out, err := run(t, home, "", "wait", c.arg, "--as", "astra", "--limit", "1")
 		if err == nil || !strings.Contains(err.Error(), c.want) {
@@ -260,8 +257,8 @@ func TestStoreHelpListsWait(t *testing.T) {
 		t.Errorf("help does not list wait:\n%s", out)
 	}
 	wantStoreCommands(t, out, storeHelpNames)
-	if len(storeHelpNames) != 22 {
-		t.Errorf("help lists %d commands, want 22", len(storeHelpNames))
+	if len(storeHelpNames) != 24 {
+		t.Errorf("help lists %d commands, want 24", len(storeHelpNames))
 	}
 	orient, err := run(t, home, "", "orient")
 	if err != nil {

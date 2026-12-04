@@ -1,7 +1,6 @@
 package commands
 
 import (
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -205,16 +204,4 @@ func TestHistoryFindsADocument(t *testing.T) {
 			t.Errorf("history of the old path returned %v, want no document\n%s", err, out)
 		}
 	})
-}
-
-func TestHistoryIsUnknownWithoutTheSwitch(t *testing.T) {
-	home, _, _ := newMemory(t)
-	t.Setenv("MEMCORE_STORE", "")
-
-	var out strings.Builder
-	err := Run(Env{Dir: home, In: strings.NewReader(""), Out: &out, Err: &out}, "history", []string{"memories/fact.md"})
-
-	if !errors.Is(err, ErrUnknown) {
-		t.Errorf("history without the switch returned %v, want %v\n%s", err, ErrUnknown, out.String())
-	}
 }

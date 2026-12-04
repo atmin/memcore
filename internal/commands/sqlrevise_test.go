@@ -10,66 +10,8 @@ import (
 )
 
 // reviseCase is a parity case of revise of the document arg with stdin.
-func reviseCase(name, arg, stdin, want string) parityCase {
-	return parityCase{name: name, stdin: stdin, args: []string{"revise", arg, "--reason", "A test."}, want: want}
-}
-
-func TestReviseEqualsTheGitStore(t *testing.T) {
-	base := parityBase(t)
-	note := "---\nname: slow-search\ndescription: Read when search is slow.\n---\n\n# Slow search\n\nAn index helps.\n"
-	plan := "---\nname: checkout\ndescription: Read when you build the checkout.\n---\n\n# Checkout\n\nBuild the cart first.\n"
-	withSessions := func(text string) string {
-		return strings.Replace(text, "\n---\n\n", "\nsessions:\n  - claude:s0\n  - claude:s1\n---\n\n", 1)
-	}
-	rememberCard := func(t *testing.T, home string) {
-		t.Helper()
-		out, err := run(t, home+"/dev/app", memoryText("card-fees", "Read when a card fee looks wrong.", "A fee."), "remember", "--topic", "payments/cards")
-		if err != nil {
-			t.Fatalf("remember: %v\n%s", err, out)
-		}
-	}
-	for _, c := range []parityCase{
-		reviseCase("a memory", "dev/app/memories/tests-before-code.md",
-			memoryText("tests-before-code", "Read before you write code: the tests come first.", "The tests come first, always."),
-			"Revised dev/app/memories/tests-before-code.md."),
-		reviseCase("a memory by its name", "person",
-			memoryText("person", "Read when you need a fact about the person.", "Another fact."), "Revised memories/person.md."),
-		reviseCase("a memory in a topic", "card-limits",
-			memoryText("card-limits", "Read when a card payment fails.", "A higher limit."), "Revised dev/app/memories/payments/cards/card-limits.md."),
-		reviseCase("a note", "dev/notes/slow-search.md", note, "Revised dev/notes/slow-search.md."),
-		reviseCase("a plan", "dev/app/plans/checkout.md", plan, "Revised dev/app/plans/checkout.md."),
-		reviseCase("a skill file", "dev/app/skills/deploy/SKILL.md",
-			"---\nname: deploy\ndescription: Use when you deploy.\n---\n\n# Deploy\n\nRun the stack first.\n", "Revised dev/app/skills/deploy/SKILL.md."),
-		reviseCase("a script that keeps its mode", "dev/bin/start-stack", "#!/bin/sh\necho start\n", "Revised dev/bin/start-stack."),
-		reviseCase("a helper", "dev/bin/lib.sh", "# a helper\nhelp() { :; }\n", "Revised dev/bin/lib.sh."),
-		reviseCase("conventions", "dev/app/conventions.md", "# Conventions\n\nTest first.\n", "Revised dev/app/conventions.md."),
-		reviseCase("a new name in the frontmatter", "dev/app/memories/tests-before-code.md",
-			memoryText("tests-later", "Read before you write code: the tests come first.", "A fact."), "a new name is memcore move"),
-		reviseCase("a secret", "dev/notes/slow-search.md", strings.Replace(note, "An index helps.", "The key is "+"AKIA"+"IOSFODNN7EXAMPLE.", 1), "likely secret"),
-		reviseCase("a fault", "dev/notes/slow-search.md", strings.Replace(note, "An index helps.", "See [the plan](none.md).", 1), "faults, so revise wrote nothing"),
-		{name: "the same text", stdinOf: "dev/app/notes/incidents/outage.md", args: []string{"revise", "dev/app/notes/incidents/outage.md", "--reason", "A test."},
-			want: "Nothing to revise: dev/app/notes/incidents/outage.md already holds this text."},
-		{name: "the same memory", stdinOf: "dev/memories/small-commits.md", args: []string{"revise", "small-commits", "--reason", "A test."},
-			want: "Nothing to revise: dev/memories/small-commits.md already holds this text."},
-		reviseCase("a plan with a session list", "dev/app/plans/checkout.md", withSessions(plan), "Revised dev/app/plans/checkout.md."),
-		reviseCase("a note with a session list", "dev/notes/slow-search.md", withSessions(note), "Revised dev/notes/slow-search.md."),
-		{name: "a topic index as show prints it", before: rememberCard, stdinOf: "dev/app/memories/payments/cards/README.md",
-			args: []string{"revise", "dev/app/memories/payments/cards/README.md", "--reason", "A test."},
-			want: "Nothing to revise: dev/app/memories/payments/cards/README.md already holds this text."},
-		{name: "a topic index with a new description", before: rememberCard, stdinOf: "dev/app/memories/payments/cards/README.md",
-			replace: []string{"Read when you pay by card.", "Read when you pay with a card."},
-			args:    []string{"revise", "dev/app/memories/payments/cards/README.md", "--reason", "A test."},
-			want:    "Revised dev/app/memories/payments/cards/README.md."},
-		reviseCase("no document", "dev/notes/none.md", note, "none.md"),
-		reviseCase("no reason", "dev/notes/slow-search.md", note, "usage: memcore revise"),
-	} {
-		if c.name == "no reason" {
-			c.args = []string{"revise", "dev/notes/slow-search.md"}
-		}
-		t.Run(c.name, func(t *testing.T) {
-			parity(t, base, c)
-		})
-	}
+func reviseCase(name, arg, stdin, want string) storeCase {
+	return storeCase{name: name, stdin: stdin, args: []string{"revise", arg, "--reason", "A test."}, want: want}
 }
 
 // noteSQL writes the first version of the note name at the root, with body.
@@ -370,5 +312,68 @@ func TestReviseEndsAConflictOfForgets(t *testing.T) {
 	}
 	if got := sessionsOf(t, s, m.Doc); !reflect.DeepEqual(got, []string{"claude:s0", "claude:s1"}) {
 		t.Errorf("the memory has the sessions %v", got)
+	}
+}
+
+// noteText returns a note with its frontmatter.
+func noteText(name, body string) string {
+	return "---\nname: " + name + "\ndescription: \"Read when you test " + name + ".\"\n---\n\n" + body + "\n"
+}
+
+func TestReviseCases(t *testing.T) {
+	base := caseBase(t)
+	note := "---\nname: slow-search\ndescription: Read when search is slow.\n---\n\n# Slow search\n\nAn index helps.\n"
+	plan := "---\nname: checkout\ndescription: Read when you build the checkout.\n---\n\n# Checkout\n\nBuild the cart first.\n"
+	withSessions := func(text string) string {
+		return strings.Replace(text, "\n---\n\n", "\nsessions:\n  - claude:s0\n  - claude:s1\n---\n\n", 1)
+	}
+	rememberCard := func(t *testing.T, home string) {
+		t.Helper()
+		out, err := run(t, home+"/dev/app", memoryText("card-fees", "Read when a card fee looks wrong.", "A fee."), "remember", "--topic", "payments/cards")
+		if err != nil {
+			t.Fatalf("remember: %v\n%s", err, out)
+		}
+	}
+	for _, c := range []storeCase{
+		reviseCase("a memory", "dev/app/memories/tests-before-code.md",
+			memoryText("tests-before-code", "Read before you write code: the tests come first.", "The tests come first, always."),
+			"Revised dev/app/memories/tests-before-code.md."),
+		reviseCase("a memory by its name", "person",
+			memoryText("person", "Read when you need a fact about the person.", "Another fact."), "Revised memories/person.md."),
+		reviseCase("a memory in a topic", "card-limits",
+			memoryText("card-limits", "Read when a card payment fails.", "A higher limit."), "Revised dev/app/memories/payments/cards/card-limits.md."),
+		reviseCase("a note", "dev/notes/slow-search.md", note, "Revised dev/notes/slow-search.md."),
+		reviseCase("a plan", "dev/app/plans/checkout.md", plan, "Revised dev/app/plans/checkout.md."),
+		reviseCase("a skill file", "dev/app/skills/deploy/SKILL.md",
+			"---\nname: deploy\ndescription: Use when you deploy.\n---\n\n# Deploy\n\nRun the stack first.\n", "Revised dev/app/skills/deploy/SKILL.md."),
+		reviseCase("a script that keeps its mode", "dev/bin/start-stack", "#!/bin/sh\necho start\n", "Revised dev/bin/start-stack."),
+		reviseCase("a helper", "dev/bin/lib.sh", "# a helper\nhelp() { :; }\n", "Revised dev/bin/lib.sh."),
+		reviseCase("conventions", "dev/app/conventions.md", "# Conventions\n\nTest first.\n", "Revised dev/app/conventions.md."),
+		reviseCase("a new name in the frontmatter", "dev/app/memories/tests-before-code.md",
+			memoryText("tests-later", "Read before you write code: the tests come first.", "A fact."), "a new name is memcore move"),
+		reviseCase("a secret", "dev/notes/slow-search.md", strings.Replace(note, "An index helps.", "The key is "+"AKIA"+"IOSFODNN7EXAMPLE.", 1), "likely secret"),
+		reviseCase("a fault", "dev/notes/slow-search.md", strings.Replace(note, "An index helps.", "See [the plan](none.md).", 1), "faults, so revise wrote nothing"),
+		{name: "the same text", stdinOf: "dev/app/notes/incidents/outage.md", args: []string{"revise", "dev/app/notes/incidents/outage.md", "--reason", "A test."},
+			want: "Nothing to revise: dev/app/notes/incidents/outage.md already holds this text."},
+		{name: "the same memory", stdinOf: "dev/memories/small-commits.md", args: []string{"revise", "small-commits", "--reason", "A test."},
+			want: "Nothing to revise: dev/memories/small-commits.md already holds this text."},
+		reviseCase("a plan with a session list", "dev/app/plans/checkout.md", withSessions(plan), "Revised dev/app/plans/checkout.md."),
+		reviseCase("a note with a session list", "dev/notes/slow-search.md", withSessions(note), "Revised dev/notes/slow-search.md."),
+		{name: "a topic index as show prints it", before: rememberCard, stdinOf: "dev/app/memories/payments/cards/README.md",
+			args: []string{"revise", "dev/app/memories/payments/cards/README.md", "--reason", "A test."},
+			want: "Nothing to revise: dev/app/memories/payments/cards/README.md already holds this text."},
+		{name: "a topic index with a new description", before: rememberCard, stdinOf: "dev/app/memories/payments/cards/README.md",
+			replace: []string{"Read when you pay by card.", "Read when you pay with a card."},
+			args:    []string{"revise", "dev/app/memories/payments/cards/README.md", "--reason", "A test."},
+			want:    "Revised dev/app/memories/payments/cards/README.md."},
+		reviseCase("no document", "dev/notes/none.md", note, "none.md"),
+		reviseCase("no reason", "dev/notes/slow-search.md", note, "usage: memcore revise"),
+	} {
+		if c.name == "no reason" {
+			c.args = []string{"revise", "dev/notes/slow-search.md"}
+		}
+		t.Run(c.name, func(t *testing.T) {
+			runCase(t, base, c)
+		})
 	}
 }

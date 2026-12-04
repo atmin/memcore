@@ -14,7 +14,7 @@ import (
 // against its first parent. With a version, it prints the changed lines of that version in the unified format.
 func runSQLHistory(env Env, args []string) error {
 	if len(args) < 1 || len(args) > 2 {
-		return usageErr("usage: memcore history <path> [<version>] | doc:<id> [<version>], with " + storeSwitch + "=sqlite")
+		return usageErr("usage: memcore history <path> [<version>] | doc:<id> [<version>]")
 	}
 	a, err := parseDocArg(args[0])
 	if err != nil {

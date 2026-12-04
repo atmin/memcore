@@ -2,9 +2,7 @@ package commands
 
 import (
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -17,76 +15,6 @@ import (
 
 // waitPoll is the pause between two reads of the note. Tests shorten it.
 var waitPoll = time.Second
-
-// runWait blocks until a post of a note addresses the participant, then prints each unread post.
-// It takes no write lock and makes no commit. Its only write is the file of its mark.
-func runWait(env Env, args []string) error {
-	const usage = "usage: memcore wait <note> --as <participant> [--limit <seconds>]"
-	flags := flag.NewFlagSet("wait", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	as := flags.String("as", "", "the participant who waits")
-	limit := flags.Int("limit", 100, "the seconds to wait")
-	pos, err := parseInterleaved(flags, args)
-	if err != nil {
-		return usageErr(err.Error() + ": " + usage)
-	}
-	if len(pos) != 1 || *as == "" {
-		return usageErr(usage)
-	}
-	if *limit < 1 || *limit > 3600 {
-		return inputErrf("--limit is a number of seconds from 1 to 3600, not %d", *limit)
-	}
-	if err := checkParticipants(*as); err != nil {
-		return err
-	}
-	repo, err := openRepo()
-	if err != nil {
-		return err
-	}
-	// The note resolves on the tip of main, as each round reads it. A fold checks out older commits, so the
-	// working tree can lack a note that main holds.
-	rel, err := cleanPath(pos[0])
-	if err != nil {
-		return err
-	}
-	if err := checkNote(rel); err != nil {
-		return err
-	}
-	if _, err := store.Git(repo, "cat-file", "-e", "refs/heads/main:"+rel); err != nil {
-		return inputErrf("no document at %s on main: memcore orient lists the documents, and memcore draft note starts a note", pos[0])
-	}
-	env.event().Paths = []string{rel}
-	markFile := filepath.Join(store.StateDir(repo), "waits", *as, filepath.FromSlash(rel))
-
-	deadline := time.Now().Add(time.Duration(*limit) * time.Second)
-	for {
-		mark, err := readMark(markFile)
-		if err != nil {
-			return err
-		}
-		// The tip of main holds only committed posts, and a rebase moves it only at its end.
-		text, err := store.Git(repo, "show", "refs/heads/main:"+rel)
-		if err != nil {
-			text = ""
-		}
-		posts := store.Posts(text)
-		if first, ok := wakes(posts, *as, mark); ok {
-			out := strings.Join(strings.Split(text, "\n")[posts[first].Line:], "\n")
-			if !strings.HasSuffix(out, "\n") {
-				out += "\n"
-			}
-			if _, err := io.WriteString(env.Out, out); err != nil {
-				return fmt.Errorf("print the posts: %w", err)
-			}
-			return writeMark(markFile, posts[len(posts)-1].Heading())
-		}
-		if !time.Now().Before(deadline) {
-			fmt.Fprintf(env.Out, "No post for %s in %d seconds. Run the command again to keep waiting.\n", *as, *limit)
-			return nil
-		}
-		time.Sleep(waitPoll)
-	}
-}
 
 // wakes returns the index of the first unread post, and whether an unread post by another participant
 // addresses the participant. The unread posts come after the last post whose heading is the mark. Without

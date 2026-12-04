@@ -2,8 +2,6 @@ package commands
 
 import (
 	"context"
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -301,7 +299,7 @@ func TestInitStopsAtASecondKeyObject(t *testing.T) {
 }
 
 func TestInitFillsTheBucket(t *testing.T) {
-	_, repo := gitStoreTree(t)
+	repo := plainTree(t)
 	dir := sqlEnv(t)
 	importT(t, repo)
 	folder := newFolderPath(t)
@@ -388,23 +386,8 @@ func TestInitParsesTheBucketArgument(t *testing.T) {
 	}
 }
 
-func TestGitInitStaysWithTheSwitchOff(t *testing.T) {
-	home := newHome(t)
-	remote := bareRemote(t)
-	if out, err := run(t, home, "", "init", remote); err != nil {
-		t.Fatalf("init with the switch off: %v\n%s", err, out)
-	}
-	if _, err := os.Stat(filepath.Join(home, "memory", ".git")); err != nil {
-		t.Errorf("init with the switch off made no memory repo: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(home, ".memcore")); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("init with the switch off touched the folder of the SQLite store: %v", err)
-	}
-}
-
 func TestInitRefusesALinkToAMissingFolderInTheStore(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "store") // the store folder does not exist yet
-	t.Setenv("MEMCORE_STORE", "sqlite")
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(filepath.Join(dir, "bucket"), link); err != nil {
 		t.Fatal(err)

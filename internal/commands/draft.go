@@ -2,9 +2,7 @@ package commands
 
 import (
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -16,7 +14,6 @@ import (
 	"time"
 
 	"github.com/atmin/memcore"
-	"github.com/atmin/memcore/internal/guards"
 	"github.com/atmin/memcore/internal/store"
 )
 
@@ -25,115 +22,6 @@ var (
 	binNameRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 	filePartRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 )
-
-// runDraft starts a document of any kind from its template at its level, and commits it.
-func runDraft(env Env, args []string) error {
-	flags := flag.NewFlagSet("draft", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	description := flags.String("description", "", "the line that the index shows")
-	at := flags.String("at", "", "start the document at the level of this directory, on the path to home")
-	executable := flags.Bool("exec", false, "make a file inside a skill executable")
-	topic := flags.String("topic", "", "start a note in this topic folder of the notes folder")
-	pos, err := parseInterleaved(flags, args)
-	if err != nil {
-		return usageErr(err.Error())
-	}
-	if len(pos) < 1 || len(pos) > 2 {
-		return usageErr("usage: memcore draft <kind> [<name>] [--description <text>] [--at <dir>] [--topic <topic>]")
-	}
-	kind, name := pos[0], ""
-	if len(pos) == 2 {
-		name = pos[1]
-	}
-	repo, err := openRepo()
-	if err != nil {
-		return err
-	}
-	h, err := home()
-	if err != nil {
-		return err
-	}
-	level, err := placeAt(env.Dir, *at, h)
-	if err != nil {
-		return err
-	}
-	folder := store.Folder(level)
-	d, err := template(kind, name, strings.TrimSpace(*description), level, *executable)
-	if err != nil {
-		return err
-	}
-	if *topic != "" {
-		if kind != "note" {
-			return usageErr("--topic places only a note: memcore remember --topic places a memory")
-		}
-		if err := topicPath(*topic); err != nil {
-			return err
-		}
-		d.path = path.Join("notes", *topic, name+".md")
-	}
-	rel := path.Join(folder, d.path)
-
-	unlock, err := lockWrite(repo)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	if err := noSymlink(repo, rel); err != nil {
-		return err
-	}
-	if _, err := os.Lstat(filepath.Join(repo, filepath.FromSlash(rel))); err == nil {
-		return inputErrf("%s exists: memcore revise changes it", rel)
-	}
-	if *topic != "" {
-		if err := needTopic(repo, level, "notes", *topic); err != nil {
-			return err
-		}
-	}
-	if kind == "topic" {
-		if parent := path.Dir(name); strings.Contains(parent, "/") {
-			kindFolder, sub, _ := strings.Cut(parent, "/")
-			if err := needTopic(repo, level, kindFolder, sub); err != nil {
-				return err
-			}
-		}
-	}
-	t, err := store.OpenTree(repo)
-	if err != nil {
-		return err
-	}
-	if d.inSkill != "" {
-		if !t.Exists(path.Join(folder, "skills", d.inSkill, "SKILL.md")) {
-			return inputErrf("no skill %s at %s: memcore draft skill %s starts it", d.inSkill, title(level), d.inSkill)
-		}
-	}
-	if kind == "script" {
-		if err := freeScriptName(t, name); err != nil {
-			return err
-		}
-	}
-	if found := guards.Secrets(d.content); len(found) > 0 {
-		return inputErrf("the draft holds a likely secret, so draft wrote nothing: remove the secret from the description")
-	}
-	if strings.HasSuffix(rel, ".md") {
-		report, err := guards.VerifyContent(repo, rel, []byte(d.content))
-		if err != nil {
-			return err
-		}
-		for _, f := range report.Faults {
-			fmt.Fprintf(env.Out, "%s:%d: fault: %s\n", f.Path, f.Line, f.Message)
-		}
-		if len(report.Faults) > 0 {
-			return inputErrf("%d faults, so draft wrote nothing", len(report.Faults))
-		}
-	}
-	made, err := apply(repo, change{writes: []file{{path: rel, content: []byte(d.content), mode: d.mode}}, message: "draft: " + rel})
-	if err != nil {
-		return err
-	}
-	env.event().Paths, env.event().Made = []string{rel}, []string{made}
-	fmt.Fprintf(env.Out, "Drafted %s. Fill it with memcore revise %s --reason <text>.\n", rel, rel)
-	return nil
-}
 
 // draft is a new document: its path from the folder of its level, its content and its mode.
 type draft struct {
@@ -276,9 +164,8 @@ func heading(name string) string {
 	return strings.ToUpper(words[:1]) + words[1:]
 }
 
-// freeScriptName refuses a script name that another script of the memory repo or a command on PATH holds.
-// A command on PATH that is memcore's own link into the accepted checkout does not count. An ignored file is no
-// script.
+// freeScriptName refuses a script name that another script of the store or a command on PATH holds. A command on
+// PATH that is memcore's own link into the folder files of the store does not count. An ignored file is no script.
 func freeScriptName(t store.Tree, name string) error {
 	repo := t.Root()
 	var taken string
@@ -309,10 +196,14 @@ func freeScriptName(t store.Tree, name string) error {
 		return fmt.Errorf("look up the script name %s: %w", name, err)
 	}
 	if taken != "" {
-		return inputErrf("the script name %s is taken by %s: a script name is unique in the memory repo", name, taken)
+		return inputErrf("the script name %s is taken by %s: a script name is unique in the store", name, taken)
 	}
 	if found, err := exec.LookPath(name); err == nil || errors.Is(err, exec.ErrDot) {
-		if target, err := os.Readlink(found); err != nil || !ours(repo, target) {
+		dir, err := storeDir()
+		if err != nil {
+			return err
+		}
+		if target, err := os.Readlink(found); err != nil || !ownLink(filepath.Join(dir, filesFolder), target) {
 			return inputErrf("the command %s on PATH already holds the name %s: choose another name", found, name)
 		}
 	}

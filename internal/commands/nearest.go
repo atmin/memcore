@@ -86,12 +86,6 @@ func scoreMemories(query string, memories []thinking.Memory) []float64 {
 	return bm25(query, docs)
 }
 
-// rankMemories returns the indices of memories by their BM25 score for a query, over the description and the body
-// of each. Equal scores go by path.
-func rankMemories(query string, memories []thinking.Memory) []int {
-	return orderByScore(scoreMemories(query, memories), memories)
-}
-
 func orderByScore(scores []float64, memories []thinking.Memory) []int {
 	order := make([]int, len(memories))
 	for i := range order {

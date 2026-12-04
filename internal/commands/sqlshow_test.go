@@ -45,42 +45,6 @@ func forgetSQL(v sqlstore.Version) sqlstore.Change {
 	return sqlstore.Change{Parents: []string{v.ID}, Level: v.Level, Kind: v.Kind, Name: v.Name, Forgotten: true}
 }
 
-// gitStoreTree builds a memory repo with the commands of the git store: memories at three levels and in a topic
-// folder inside a topic folder, a plan, notes, a script, a helper, a skill, conventions and a glossary. It
-// returns the home and the repo. Each memory carries a session: without one, remember writes "sessions: []",
-// which the new store prints in its own form, as the plan sqlite-reads names.
-func gitStoreTree(t *testing.T) (home, repo string) {
-	t.Helper()
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "s1")
-	home, repo, _ = newMemory(t)
-	dev := mkdirT(t, filepath.Join(home, "dev"))
-	app := mkdirT(t, filepath.Join(dev, "app"))
-	gitT(t, app, "init", "-q", "-b", "main")
-	cmd := func(dir string, stdin string, args ...string) {
-		t.Helper()
-		if out, err := run(t, dir, stdin, args...); err != nil {
-			t.Fatalf("%s: %v\n%s", strings.Join(args, " "), err, out)
-		}
-	}
-	remember(t, home, "person", "Read when you need a fact about the person.")
-	remember(t, dev, "small-commits", "Read before you commit: one change per commit.")
-	remember(t, app, "tests-before-code", "Read before you write code: the tests come first.")
-	cmd(app, "", "draft", "topic", "memories/payments", "--description", "Read when you pay.")
-	cmd(app, "", "draft", "topic", "memories/payments/cards", "--description", "Read when you pay by card.")
-	cmd(app, memoryText("card-limits", "Read when a card payment fails.", "A limit."), "remember", "--topic", "payments/cards")
-	cmd(app, memoryText("refunds", "Read when you refund a payment.", "A refund."), "remember", "--topic", "payments")
-	cmd(app, "", "draft", "plan", "checkout", "--description", "Read when you build the checkout.")
-	cmd(app, "", "draft", "topic", "notes/incidents", "--description", "Read when you look into an incident.")
-	cmd(app, "", "draft", "note", "outage", "--description", "Read when the service is down.", "--topic", "incidents")
-	cmd(dev, "", "draft", "note", "slow-search", "--description", "Read when search is slow.")
-	cmd(dev, "", "draft", "script", "start-stack", "--description", "Run when you start the stack.")
-	cmd(dev, "", "draft", "helper", "lib.sh")
-	cmd(app, "", "draft", "skill", "deploy", "--description", "Use when you deploy.")
-	cmd(app, "", "draft", "conventions")
-	cmd(home, "", "draft", "glossary")
-	return home, repo
-}
-
 // treeDocuments returns the path of each document and each index of a tree, with the kind of the document, or
 // "index" for the index of a level.
 func treeDocuments(t *testing.T, repo string) map[string]string {
@@ -114,43 +78,6 @@ func treeDocuments(t *testing.T, repo string) map[string]string {
 		t.Fatal(err)
 	}
 	return out
-}
-
-func TestShowEqualsTheGitStore(t *testing.T) {
-	home, repo := gitStoreTree(t)
-	docs := treeDocuments(t, repo)
-	gitShow := map[string]string{}
-	for p, kind := range docs {
-		if kind == "skill" {
-			continue // the git store shows a skill only after a push, and the plan leaves skills out
-		}
-		out, err := run(t, home, "", "show", p)
-		if err != nil {
-			t.Fatalf("show %s with the git store: %v\n%s", p, err, out)
-		}
-		gitShow[p] = out
-	}
-	sqlEnv(t)
-	importT(t, repo)
-
-	kinds := map[string]int{}
-	for p, kind := range docs {
-		if kind == "skill" {
-			continue
-		}
-		kinds[kind]++
-		if got := showT(t, p); got != gitShow[p] {
-			t.Errorf("show %s prints\n%s\nwant the print of the git store\n%s", p, got, gitShow[p])
-		}
-	}
-	for _, kind := range []string{"index", "topic", "memory", "plan", "note", "script", "conventions", "glossary"} {
-		if kinds[kind] == 0 {
-			t.Errorf("the tree holds no document of the kind %s: %v", kind, kinds)
-		}
-	}
-	if kinds["index"] < 3 || kinds["topic"] < 3 {
-		t.Errorf("the tree holds %d level indexes and %d topic indexes, want 3 or more of each", kinds["index"], kinds["topic"])
-	}
 }
 
 func TestShowOfAVersion(t *testing.T) {
@@ -347,8 +274,8 @@ func TestShowOfNoDocumentAndOfAFolder(t *testing.T) {
 		{"skills/voice", "skills/voice is a folder: memcore show skills/voice/README.md prints its index"},
 		{"none/README.md", "no document at none/README.md"},
 		{"notes.txt", "no document at notes.txt"},
-		{"../x", "../x is not a path in the memory repo"},
-		{".git/HEAD", ".git/HEAD is not a path in the memory repo"},
+		{"../x", "../x is not a path in the store"},
+		{".git/HEAD", ".git/HEAD is not a path in the store"},
 	} {
 		out, err := run(t, t.TempDir(), "", "show", tt.arg)
 		if err == nil || !strings.Contains(err.Error(), tt.want) {

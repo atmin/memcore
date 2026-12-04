@@ -49,40 +49,6 @@ func noteHeads(t *testing.T, dir string) []sqlstore.Version {
 // postTime matches the time in the heading of a post.
 var postTime = regexp.MustCompile(`\d{4}-\d{2}-\d{2} \d{2}:\d{2}`)
 
-func TestStorePostEqualsTheGitStore(t *testing.T) {
-	home, repo, _ := newMemory(t)
-	if out, err := run(t, home, "", "draft", "note", "talk", "--description", "Read when you talk about the API."); err != nil {
-		t.Fatalf("draft note: %v\n%s", err, out)
-	}
-	sqlEnv(t)
-	importT(t, repo)
-	posts := []struct {
-		text string
-		args []string
-	}{
-		{"Is the API stable?", []string{"--as", "fable", "--to", "astra"}},
-		{"Yes, since the last release.", []string{"--as", "astra", "--to", "fable", "--re", "1"}},
-		{"Thanks.", []string{"--as", "fable"}},
-	}
-	var prints [2][]string
-	for i, value := range []string{"", "sqlite"} {
-		t.Setenv("MEMCORE_STORE", value)
-		for _, p := range posts {
-			prints[i] = append(prints[i], storePostT(t, home, "notes/talk.md", p.args[1], p.text, p.args[2:]...))
-		}
-	}
-	if !reflect.DeepEqual(prints[0], prints[1]) {
-		t.Errorf("post on the store prints %q, want the print of the git store %q", prints[1], prints[0])
-	}
-	want := postTime.ReplaceAllString(readT(t, filepath.Join(repo, "notes", "talk.md")), "TIME")
-	if got := postTime.ReplaceAllString(showT(t, "notes/talk.md"), "TIME"); got != want {
-		t.Errorf("the note of the store is\n%s\nwant the note of the git store\n%s", got, want)
-	}
-	if n := strings.Count(want, "\n## "); n != 3 {
-		t.Errorf("the note holds %d posts, want 3", n)
-	}
-}
-
 func TestStorePostWritesOneVersionAfterTheHead(t *testing.T) {
 	home, dir, note := postStore(t)
 	before := noteHeads(t, dir)

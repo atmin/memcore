@@ -1591,7 +1591,6 @@ func TestARefilledBucketGetsEveryTranscript(t *testing.T) {
 
 func TestJoinDeliversNoTranscriptThatTheBucketHolds(t *testing.T) {
 	newHome(t)
-	t.Setenv("MEMCORE_STORE", "sqlite")
 	first, second := filepath.Join(t.TempDir(), "first"), filepath.Join(t.TempDir(), "second")
 	folder := newFolderPath(t)
 	initT(t, first, folder)

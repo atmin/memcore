@@ -26,7 +26,7 @@ import (
 // so.
 func runSQLShow(env Env, args []string) error {
 	if len(args) != 1 {
-		return usageErr("usage: memcore show <path>[@<version>] | doc:<id>[@<version>] | session:<id>, with " + storeSwitch + "=sqlite")
+		return usageErr("usage: memcore show <path>[@<version>] | doc:<id>[@<version>] | session:<id>")
 	}
 	a, err := parseDocArg(args[0])
 	if err != nil {

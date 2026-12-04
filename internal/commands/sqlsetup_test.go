@@ -71,7 +71,7 @@ func TestStoreInitSetsUpClaudeCode(t *testing.T) {
 	got := readT(t, settings)
 	for _, want := range []string{
 		`"theme": "dark"`,
-		"MEMCORE_STORE=sqlite MEMCORE_HOME=" + shellQuote(dir) + " '" + exe + "' hook session-start",
+		"MEMCORE_HOME=" + shellQuote(dir) + " '" + exe + "' hook session-start",
 		"' hook prompt", "' hook session-end", "' hook tool",
 		"Edit(/" + filepath.ToSlash(dir) + "/**)",
 		"Bash(memcore accept *)", "Bash(memcore purge *)", "Bash(memcore ui *)",
@@ -80,7 +80,7 @@ func TestStoreInitSetsUpClaudeCode(t *testing.T) {
 			t.Errorf("settings =\n%s\nwant %q", got, want)
 		}
 	}
-	for _, unwanted := range []string{"memcore drop", "memcore recover", "MEMCORE_REPO"} {
+	for _, unwanted := range []string{"memcore drop", "memcore recover", "MEMCORE_REPO", "MEMCORE_STORE"} {
 		if strings.Contains(got, unwanted) {
 			t.Errorf("settings =\n%s\nwant no %q", got, unwanted)
 		}
@@ -331,13 +331,13 @@ func TestTheHookOfAnotherStoreNamesItsFolder(t *testing.T) {
 		edit   func(dir string) string
 	}{
 		{"the default folder", func(string) string { return "" },
-			func(string) string { return "MEMCORE_STORE=sqlite '" },
+			func(string) string { return "'" },
 			func(string) string { return "Edit(~/.memcore/**)" }},
 		{"the default folder by name", func(home string) string { return filepath.Join(home, ".memcore") },
-			func(string) string { return "MEMCORE_STORE=sqlite '" },
+			func(string) string { return "'" },
 			func(string) string { return "Edit(~/.memcore/**)" }},
 		{"a folder under home", func(home string) string { return filepath.Join(home, "stores", "work") },
-			func(dir string) string { return "MEMCORE_STORE=sqlite MEMCORE_HOME=" + shellQuote(dir) + " '" },
+			func(dir string) string { return "MEMCORE_HOME=" + shellQuote(dir) + " '" },
 			func(string) string { return "Edit(~/stores/work/**)" }},
 	}
 	for _, tt := range tests {
@@ -369,7 +369,7 @@ func TestAHookReachesTheStoreWithNoInheritedVariable(t *testing.T) {
 	home, settings := claudeHome(t)
 	bin := t.TempDir()
 	seen := filepath.Join(t.TempDir(), "seen")
-	writeT(t, bin, "memcore", "#!/bin/sh\nprintf '%s|%s|%s' \"$MEMCORE_STORE\" \"$MEMCORE_HOME\" \"$*\" > "+shellQuote(seen)+"\n")
+	writeT(t, bin, "memcore", "#!/bin/sh\nprintf '%s|%s' \"$MEMCORE_HOME\" \"$*\" > "+shellQuote(seen)+"\n")
 	if err := os.Chmod(filepath.Join(bin, "memcore"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestAHookReachesTheStoreWithNoInheritedVariable(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("the hook: %v\n%s", err, out)
 	}
-	if got, want := readT(t, seen), "sqlite|"+dir+"|hook session-start"; got != want {
+	if got, want := readT(t, seen), dir+"|hook session-start"; got != want {
 		t.Errorf("the hook ran memcore with %q, want %q", got, want)
 	}
 }
@@ -707,4 +707,65 @@ func TestStoreInitLeavesOutAFileWhoseBodyIsPurged(t *testing.T) {
 	if autoMemoryOff(t, settings) {
 		t.Error("auto-memory is off while a file is out")
 	}
+}
+
+// fakeMemcore puts an executable named memcore first on PATH, and returns its path.
+func fakeMemcore(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	writeT(t, bin, "memcore", "#!/bin/sh\n")
+	if err := os.Chmod(filepath.Join(bin, "memcore"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return filepath.Join(bin, "memcore")
+}
+
+// claudeHome makes a home with a Claude Code folder: settings, and one project with one memory.
+func claudeHome(t *testing.T) (home, settings string) {
+	t.Helper()
+	home = newHome(t)
+	settings = filepath.Join(home, ".claude", "settings.json")
+	writeT(t, filepath.Dir(settings), "settings.json", "{\n  \"theme\": \"dark\"\n}\n")
+	shop := mkdirT(t, filepath.Join(home, "dev", "shop"))
+	autoMemory(t, filepath.Join(home, ".claude"), shop, "fact.md", flat("shop-fact", "Read when you test the shop.", "user", "A fact."))
+	return home, settings
+}
+
+func answer(yes bool, asked *string) func(string) (bool, error) {
+	return func(prompt string) (bool, error) {
+		*asked = prompt
+		return yes, nil
+	}
+}
+
+// projectFolder names a directory the way Claude Code names its project folder.
+func projectFolder(dir string) string {
+	var b strings.Builder
+	for _, r := range dir {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
+}
+
+// autoMemory writes one file of auto-memory for the project of dir, under the Claude Code folder.
+func autoMemory(t *testing.T, claude, dir, file, content string) string {
+	t.Helper()
+	p := filepath.Join(claude, "projects", projectFolder(dir), "memory", file)
+	writeT(t, filepath.Dir(p), filepath.Base(p), content)
+	return p
+}
+
+// flat and nested write a file of auto-memory in the flat form and in the metadata: form.
+func flat(name, description, typ, body string) string {
+	return "---\nname: " + name + "\ndescription: " + description + "\ntype: " + typ + "\n---\n\n" + body + "\n"
+}
+
+func nested(name, description, typ, session, body string) string {
+	return "---\nname: " + name + "\ndescription: " + description + "\nmetadata:\n  node_type: memory\n  type: " + typ +
+		"\n  originSessionId: " + session + "\n---\n\n" + body + "\n"
 }

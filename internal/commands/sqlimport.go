@@ -16,20 +16,9 @@ import (
 	"github.com/atmin/memcore/internal/store"
 )
 
-// storeSwitch is the variable that turns on the commands of the SQLite store, when it is sqlite.
-const storeSwitch = "MEMCORE_STORE"
-
-// sqlCommand returns the command of the SQLite store with name, when the switch is on. Run calls it before
-// it locates the memory repo. So such a command runs no git, writes no line of the use log of the memory repo and
-// writes no ref. Its event goes to the use log of the store, and its only background work is the sync that
-// autoSync starts.
-func sqlCommand(name string) (func(Env, []string) error, bool) {
-	if os.Getenv(storeSwitch) != "sqlite" {
-		return nil, false
-	}
-	if name == "help" {
-		return runSQLHelp, true
-	}
+// storeCommand returns the command of the store with name. Its event goes to the use log of the store, and its
+// only background work is the sync that autoSync starts and the resident memcore.
+func storeCommand(name string) (func(Env, []string) error, bool) {
 	if name == "sync" {
 		return runSQLSync, true // no list names it: each command of the store starts it
 	}
@@ -65,7 +54,7 @@ func storeDir() (string, error) {
 // treeArg returns the folder that the one argument of import or export names, from the working directory.
 func treeArg(env Env, name string, args []string) (string, error) {
 	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
-		return "", usageErr(fmt.Sprintf("usage: memcore %s <dir>, with %s=sqlite", name, storeSwitch))
+		return "", usageErr(fmt.Sprintf("usage: memcore %s <dir>", name))
 	}
 	dir := args[0]
 	if !filepath.IsAbs(dir) {
@@ -74,13 +63,47 @@ func treeArg(env Env, name string, args []string) (string, error) {
 	return filepath.Clean(dir), nil
 }
 
+// ignoreText lists the files that an operating system or an editor leaves, in the form of a .gitignore. import
+// skips each of them.
+const ignoreText = `# Files that an operating system or an editor leaves.
+
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# Windows
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# Linux
+.directory
+.Trash-*
+
+# Editors
+*~
+*.swp
+*.swo
+.#*
+\#*#
+.idea/
+.vscode/
+
+# Leftovers of a merge or a patch
+*.orig
+*.rej
+`
+
 // leftover is a pattern of ignoreText: a file or a folder that an operating system or an editor leaves.
 type leftover struct {
 	glob string // a pattern of path.Match for the name of the file or the folder
 	dir  bool   // the pattern names only a folder
 }
 
-// leftovers are the patterns of ignoreText, the list that init writes into the .gitignore of a memory repo.
+// leftovers are the patterns of ignoreText.
 var leftovers = parseLeftovers(ignoreText)
 
 // parseLeftovers reads the patterns of a .gitignore whose every pattern names a file or a folder at any depth.
