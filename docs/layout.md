@@ -45,7 +45,9 @@ The root is a level like any other, so nothing sits there loose. The folder give
 | `conventions.md` | The rules of one repo, for an agent with no context. A repo that keeps its own `AGENTS.md` needs no conventions file. |
 | `glossary.md` | The agreed terms at this level, each with one meaning. Agents use these terms and no synonyms for them. An entry may end with the words it forbids. `verify` blocks a document that uses one of them. Such an ending reads `Not: notebook, vault.` Any level can have a glossary. |
 
-The indexes use the shown version of each document. A document that `forget` removed has no line in any index, except a skill, a script or a conventions file. Such a forget waits, so its accepted version keeps its line until you accept the forgotten version. A path that you name, as in `memcore show <path>`, is read as it is. `show <path>@<version>` prints an old version of a removed document.
+The indexes use the shown version of each document. A document that `forget` removed has no line in any index, except a skill, a script or a conventions file. Such a forget waits, so its accepted version keeps its line until you accept the forgotten version.
+
+A path that you name, as in `memcore show <path>`, starts at the root of the store. `show` also takes that path with a leading slash, or as a link `memcore:///<path>`. It decodes the escapes of a link once. See [Interface](interface.md). `show <path>@<version>` prints an old version of a removed document.
 
 **Topic folders.** A large level groups its memories or notes in topic folders:
 - A topic folder sits inside `memories/` or `notes/`, as `memories/payments/`. It can hold more topic folders.

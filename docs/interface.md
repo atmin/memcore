@@ -9,7 +9,7 @@ Each document has versions, and the head is the version that no other version re
 | | Command | Does |
 | --- | --- | --- |
 | read | `orient` | Shows the voice, then the indexes from the working directory up to the root. At each level it prints the memories, skills, scripts, conventions and glossary, and the plans and notes as counts. It prints no sibling level. Before the indexes, it lists the commands of memcore with one sentence each. With a bucket, it adds one line when the oldest undelivered version is over an hour old. |
-| | `show <path>` | Prints a document by its path, or an index. `show <path>@<version>` prints an old version, and `show doc:<id>` names a document by its id. It prints a skill as you accepted it. It prints each head of a document in conflict. `show session:<id>` prints a transcript of the archive. |
+| | `show <path>` | Prints a document by its path, or an index. `show <path>@<version>` prints an old version, and `show doc:<id>` names a document by its id. It prints a skill as you accepted it. It prints each head of a document in conflict. `show session:<id>` prints a transcript of the archive. A path also takes a leading slash or the scheme `memcore`. See **Addresses of show** below. |
 | | `history <path> [<version>]` | Lists the versions of a document, the newest first, with what each changed. With a version, it prints the changed lines of that version. |
 | | `search [--memory] <words>` | Prints the best 20 lines of the transcripts that hold every word, best first, each line once. With `--memory`, it prints each document that holds every word. See [Transcripts](transcripts.md). |
 | | `help [<command>]` | Shows the input of a command, with one valid example. `memcore <command> --help` does the same. |
@@ -37,6 +37,22 @@ Each document has versions, and the head is the version that no other version re
 `sync` and `serve` are two more hidden commands. Each command of the store starts them in the background, as [Sync](sync.md) and [Wiki](wiki.md) describe. Nobody needs to run them.
 
 Only you run `accept`, `import`, `purge`, `ui`, `init`, `join` and a reflect pass. Each of them refuses an agent, except `init --dry-run`. `purge` and `init` also ask at your terminal. See **Claude Code** below for the deny rules.
+
+**Addresses of show.** `show` takes a path of the store in three forms, which name one document:
+- `work/shop/notes/example.md`, a path from the root of the store;
+- `/work/shop/notes/example.md`, the path with a leading slash;
+- `memcore:///work/shop/notes/example.md`, a link of the scheme `memcore`.
+
+Each form starts at the root of the store, from any working directory. A leading slash never names a file on disk. A link takes no host, no query and no fragment. So a raw `?` or `#` in a link is an error. A plain path keeps `%`, `?` and `#` as they are.
+
+A link decodes its escapes once, as these examples show:
+- `%20` is a space, and `%25` is a literal `%`.
+- `%2F` is a slash, and `%40` is an `@`.
+- `%3F` is a literal `?`, and `%23` is a literal `#`.
+
+Each form takes a version, as `/work/shop/notes/example.md@<version>`. A name that ends in `@` and hex stays a name while a document holds that name. The root and a folder name no document. `show README.md` prints the index of the root. `show <level>/README.md` prints the index of a level, and `show <topic folder>/README.md` the index of a topic folder.
+
+An argument that starts with `memcore:` is always a link. So a path whose first folder starts with `memcore:` needs a leading slash. `doc:<id>` and `session:<id>` take no slash and no scheme. `history` and the write commands take only a path from the root, with no slash and no scheme. `ui` takes all three forms, as [Wiki](wiki.md) describes.
 
 **The wiki.** `memcore ui` opens the wiki, a local page that shows the store in the default browser. The resident memcore serves it. It only reads, so it changes no document. `ui --stop` stops the resident memcore, and `ui --install` registers the scheme `memcore`. See [Wiki](wiki.md).
 

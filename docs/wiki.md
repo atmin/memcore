@@ -96,6 +96,8 @@ An address of the scheme `memcore` is a second name for a page. It follows the f
 - `memcore://app/<path>` names a page of memcore itself. It maps to the HTTP path `/-/<path>`. `memcore://app` names the start page.
 - Every other host is an error. The error names the address with three slashes.
 
+`show` prints the document of a link, as `memcore show memcore:///work/shop/notes/example.md`. It takes no page of `app`, no root, no folder, no query and no fragment. For the root, a level or a topic folder, it takes the link of the index, as `memcore:///work/shop/README.md`. The wiki keeps its own queries and fragments, and opens the root and each folder.
+
 A top folder named `app` has the address `memcore:///app`, so no folder collides with the host `app`.
 
 A link of the scheme holds no port. So the setting for another port breaks no such link.
