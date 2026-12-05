@@ -74,7 +74,12 @@ func wikiPage(s *sqlstore.Store, p string) (wiki.Page, error) {
 		folder, topic, _ := strings.Cut(name, "/")
 		return topicPage(s, path.Dir(p), level, folder, topic)
 	}
-	return docPage(s, p, level)
+	page, err := docPage(s, p, level)
+	if errors.Is(err, wiki.ErrNotFound) && (kind == "skill" || kind == "script") {
+		// A folder inside a skill or below bin has the path of a document of its kind.
+		return folderPage(s, p)
+	}
+	return page, err
 }
 
 // notFound is the error of a path that holds nothing for the wiki.
@@ -237,7 +242,9 @@ func topicPage(s *sqlstore.Store, dir, level, folder, topic string) (wiki.Page, 
 	return wiki.Page{Path: dir, Kind: wiki.KindFolder, Title: dir, Lines: wikiLines(ix.Lines)}, nil
 }
 
-// folderPage returns the list of the folder p: a kind folder, a topic folder or a level.
+// folderPage returns the list of the folder p: a kind folder, a topic folder, a skill folder, a folder inside a
+// skill or below bin, or a level. A bin folder whose index gives no line, because it holds only helpers, lists each
+// script and helper of its level.
 func folderPage(s *sqlstore.Store, p string) (wiki.Page, error) {
 	parts := strings.Split(p, "/")
 	for i, part := range parts {
@@ -261,13 +268,21 @@ func folderPage(s *sqlstore.Store, p string) (wiki.Page, error) {
 					lines = append(lines, l)
 				}
 			}
-			if len(lines) == 0 {
-				return wiki.Page{}, notFound(p)
+			if len(lines) > 0 {
+				return wiki.Page{Path: p, Kind: wiki.KindFolder, Title: p, Lines: wikiLines(lines)}, nil
 			}
-			return wiki.Page{Path: p, Kind: wiki.KindFolder, Title: p, Lines: wikiLines(lines)}, nil
+			if part == "bin" {
+				return filePage(s, p, level, "script", "", store.KindScripts)
+			}
+			return wiki.Page{}, notFound(p)
 		}
-		if part == "memories" || part == "notes" {
+		switch {
+		case part == "memories" || part == "notes":
 			return topicPage(s, p, level, part, strings.Join(rest, "/"))
+		case part == "skills":
+			return filePage(s, p, level, "skill", strings.Join(rest, "/")+"/", store.KindSkills)
+		case part == "bin":
+			return filePage(s, p, level, "script", strings.Join(rest, "/")+"/", store.KindScripts)
 		}
 		return wiki.Page{}, notFound(p)
 	}
@@ -278,17 +293,48 @@ func folderPage(s *sqlstore.Store, p string) (wiki.Page, error) {
 	return levelPage(s, p, level)
 }
 
-// wikiLines returns the lines of an index for the wiki. A line of a folder names the folder, not its README.md.
+// filePage returns the folder p with the lines of fileLines, or wiki.ErrNotFound when it holds no shown document.
+func filePage(s *sqlstore.Store, p, level, kind, prefix, lineKind string) (wiki.Page, error) {
+	lines, err := fileLines(s, p, level, kind, prefix, lineKind)
+	if err != nil {
+		return wiki.Page{}, err
+	}
+	if len(lines) == 0 {
+		return wiki.Page{}, notFound(p)
+	}
+	return wiki.Page{Path: p, Kind: wiki.KindFolder, Title: p, Lines: lines}, nil
+}
+
+// wikiLines returns the lines of an index for the wiki. A line of a folder names the folder, not its README.md, and
+// carries the mark of a folder.
 func wikiLines(lines []store.Line) []wiki.Line {
 	out := make([]wiki.Line, 0, len(lines))
 	for _, l := range lines {
 		p := l.Path
-		if l.Kind == store.KindLevels || strings.HasSuffix(l.Name, "/") {
+		folder := l.Kind == store.KindLevels || strings.HasSuffix(l.Name, "/")
+		if folder {
 			p = strings.TrimSuffix(strings.TrimSuffix(p, indexFileName), "/")
 		}
-		out = append(out, wiki.Line{Kind: l.Kind, Name: l.Name, Path: p, Text: l.Text})
+		out = append(out, wiki.Line{Kind: l.Kind, Name: l.Name, Path: p, Text: l.Text, Folder: folder})
 	}
 	return out
+}
+
+// fileLines returns a line for each shown document of kind in level whose name starts with prefix, such as each
+// file of a skill. A line names the document by its path below the folder p, and has no description.
+func fileLines(s *sqlstore.Store, p, level, kind, prefix, lineKind string) ([]wiki.Line, error) {
+	shown, err := shownVersions(s)
+	if err != nil {
+		return nil, err
+	}
+	var out []wiki.Line
+	for _, d := range shown {
+		if d.Level != level || d.Kind != kind || !strings.HasPrefix(d.Name, prefix) {
+			continue
+		}
+		out = append(out, wiki.Line{Kind: lineKind, Name: strings.TrimPrefix(d.path, p+"/"), Path: d.path})
+	}
+	return out, nil
 }
 
 // indexFileName is the name of the index of a level or a topic folder.

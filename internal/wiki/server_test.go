@@ -223,7 +223,7 @@ func wantJSON(t *testing.T, w *httptest.ResponseRecorder) Page {
 
 var testPages = map[string]Page{
 	"":                           {Path: "", Kind: KindFolder, Title: "~", Lines: []Line{{Kind: "levels", Name: "work", Path: "work", Text: "Read when you work."}}},
-	"work":                       {Path: "work", Kind: KindFolder, Title: "~/work", Lines: []Line{{Kind: "memories", Name: "fact", Path: "work/memories/fact.md", Text: "Read when you need a fact."}}},
+	"work":                       {Path: "work", Kind: KindFolder, Title: "~/work", Lines: []Line{{Kind: "memories", Name: "fact", Path: "work/memories/fact.md", Text: "Read when you need a fact."}, {Kind: "notes", Name: "ideas/", Path: "work/notes/ideas", Folder: true}}},
 	"work/memories":              {Path: "work/memories", Kind: KindFolder, Title: "work/memories", Lines: []Line{{Kind: "memories", Name: "fact", Path: "work/memories/fact.md"}}},
 	"work/memories/fact.md":      {Path: "work/memories/fact.md", Kind: KindDocument, Text: "---\nname: fact\n---\n\nA fact.\n"},
 	"work/notes/a b/c d.md":      {Path: "work/notes/a b/c d.md", Kind: KindDocument, Text: "A note.\n"},
@@ -277,9 +277,14 @@ func TestFolder(t *testing.T) {
 	for _, target := range []string{"/work", "/work/", "/work/memories", "/work/notes/ideas/"} {
 		wantPage(t, get(t, s, target))
 	}
-	got := wantJSON(t, get(t, s, "/-/api/page?path=work"))
-	if got.Kind != KindFolder || got.Title != "~/work" || len(got.Lines) != 1 || got.Lines[0].Path != "work/memories/fact.md" {
-		t.Errorf("the content of work is %+v, want the folder with its line", got)
+	w := get(t, s, "/-/api/page?path=work")
+	got := wantJSON(t, w)
+	if got.Kind != KindFolder || got.Title != "~/work" || len(got.Lines) != 2 || got.Lines[0].Path != "work/memories/fact.md" {
+		t.Errorf("the content of work is %+v, want the folder with its lines", got)
+	}
+	// A line of a folder says so, and a line of a document leaves the mark out.
+	if body := w.Body.String(); strings.Count(body, `"folder":true`) != 1 || strings.Contains(body, `"folder":false`) {
+		t.Errorf("the JSON of work marks its folder lines wrong: %s", body)
 	}
 }
 

@@ -73,10 +73,11 @@ const (
 
 // Line is one line of the list of a folder: a document or a folder below it.
 type Line struct {
-	Kind string `json:"kind"` // the kind of the line in an index, such as memories or levels
-	Name string `json:"name"`
-	Path string `json:"path"` // the path of the document or the folder, with no leading slash
-	Text string `json:"text"` // the description
+	Kind   string `json:"kind"` // the kind of the line in an index, such as memories or levels
+	Name   string `json:"name"`
+	Path   string `json:"path"`             // the path of the document or the folder, with no leading slash
+	Text   string `json:"text"`             // the description
+	Folder bool   `json:"folder,omitempty"` // the line names a folder, not a document
 }
 
 // Server serves the wiki on loopback. It writes nothing.
