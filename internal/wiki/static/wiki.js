@@ -3,7 +3,7 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyRank } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyRank } from "./nav.js";
 
 (function () {
   const main = document.getElementById("main");
@@ -30,7 +30,7 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, r
   const PURIFY = {
     FORBID_TAGS: ["style", "form", "input", "button", "textarea", "select", "iframe", "object", "embed"],
     FORBID_ATTR: ["style", "class", "id"],
-    // The default rule of DOMPurify, with the scheme memcore, which fixLinks then writes as an HTTP link.
+    // The default rule of DOMPurify, with the scheme memcore.
     ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|memcore):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
   };
 
@@ -52,12 +52,16 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, r
     return el("table", { class: "frontmatter" }, rows.map(([k, v]) => el("tr", {}, el("th", {}, k), el("td", {}, v.replace(/^"(.*)"$/, "$1")))));
   }
 
-  // fixLinks writes each link of the scheme as an HTTP link, so a click stays in the tab, and drops each image of
-  // another origin.
+  // fixLinks writes each link to a page of the wiki as a link of the scheme, so a copy or a bookmark of it names no
+  // port, and drops each image of another origin. follow opens a link of the scheme over HTTP.
   function fixLinks(root) {
     for (const a of root.querySelectorAll("a[href]")) {
-      const mapped = httpHref(a.getAttribute("href"));
-      if (mapped !== null) a.setAttribute("href", mapped);
+      if (httpHref(a.getAttribute("href")) !== null) continue;
+      const canonical = schemeHref(a.getAttribute("href"), location.href);
+      if (canonical !== null) {
+        a.setAttribute("href", canonical);
+        continue;
+      }
       let url;
       try {
         url = new URL(a.getAttribute("href"), location.href);
@@ -123,7 +127,7 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, r
         list = el("ul", { class: "lines" });
         box.append(list);
       }
-      list.append(el("li", {}, el("a", { href: hrefOf(line.path) }, line.name), line.text ? " " + line.text : ""));
+      list.append(el("li", {}, el("a", { href: schemeOf(line.path) }, line.name), line.text ? " " + line.text : ""));
     }
     return box;
   }
@@ -230,7 +234,7 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, r
           toggle(node);
         });
       }
-      const name = node.error ? el("span", {}, node.name) : el("a", { href: hrefOf(node.path), tabindex: "-1" }, node.name);
+      const name = node.error ? el("span", {}, node.name) : el("a", { href: schemeOf(node.path), tabindex: "-1" }, node.name);
       const line = el("div", attrs, twisty, name);
       line.style.paddingLeft = 6 + depth * 16 + "px";
       if (node.folder && isOpen && node.loading) line.append(el("span", { class: "muted" }, " Loading."));
@@ -389,7 +393,7 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, r
       index = Math.min(index, Math.max(0, matches.length - 1));
       note.textContent = matches.length ? "" : "No match";
       list.append(...matches.map((m, i) => {
-        const a = el("a", { href: hrefOf(m.path), tabindex: "-1" }, markedPath(m.path, m.positions), m.folder ? "/" : "");
+        const a = el("a", { href: schemeOf(m.path), tabindex: "-1" }, markedPath(m.path, m.positions), m.folder ? "/" : "");
         return el("li", { id: "finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
       }));
       const sel = list.children[index];
@@ -464,15 +468,22 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, r
     a.textContent = href;
   }
 
-  // stayInTab opens the HTTP address of the link of the scheme on a plain click, in the same tab. The system would
-  // give the address of the scheme to memcore.app, which opens a new tab. The href keeps the scheme, so a drag or a
-  // copy still gives it, and a click with a modifier key still goes to the system.
-  function stayInTab(e) {
-    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    const to = httpHref(e.currentTarget.getAttribute("href"));
-    if (to === null) return;
-    e.preventDefault();
-    location.assign(to);
+  // follow opens the HTTP address of a link of the scheme memcore in this browser. A plain click opens it in the same
+  // tab, and a click with Cmd or Ctrl, or with the middle button, in a new tab. The system would give the address of
+  // the scheme to memcore.app, which opens the default browser. The href keeps the scheme, so a drag, a copy or a
+  // bookmark of the link gives it. A click with Shift or Alt goes to the browser as it is.
+  function follow(e) {
+    const a = e.target instanceof Element ? e.target.closest("a[href]") : null;
+    if (!a) return;
+    const to = httpHref(a.getAttribute("href"));
+    if (to === null || e.shiftKey || e.altKey) return;
+    if (e.button === 0 && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      location.assign(to);
+    } else if (e.button === 1 || (e.button === 0 && (e.metaKey || e.ctrlKey))) {
+      e.preventDefault();
+      window.open(to, "_blank", "noopener");
+    }
   }
 
   function fail(text) {
@@ -535,12 +546,13 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, r
     }
     results.replaceChildren(
       el("p", { class: "muted" }, hits.length === 1 ? "1 document" : `${hits.length} documents`),
-      el("ul", { class: "hits" }, hits.map((h) => el("li", {}, el("a", { class: "mono", href: hrefOf(h.path) }, h.path), el("div", { class: "muted" }, h.text))))
+      el("ul", { class: "hits" }, hits.map((h) => el("li", {}, el("a", { class: "mono", href: schemeOf(h.path) }, h.path), el("div", { class: "muted" }, h.text))))
     );
   };
 
   document.addEventListener("DOMContentLoaded", () => {
-    document.getElementById("scheme").addEventListener("click", stayInTab);
+    document.addEventListener("click", follow);
+    document.addEventListener("auxclick", follow);
     const p = pathOf(location.pathname);
     if (p === "-" || p.startsWith("-/")) {
       const name = p.slice(2);

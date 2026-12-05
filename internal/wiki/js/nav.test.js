@@ -1,7 +1,7 @@
 // The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank } from "../static/nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank } from "../static/nav.js";
 
 test("pathOf", () => {
   const cases = [
@@ -62,6 +62,32 @@ test("httpHref", () => {
     ["", null],
   ];
   for (const [input, want] of cases) assert.equal(httpHref(input), want, input);
+});
+
+test("schemeHref", () => {
+  const base = "http://localhost:6362/work/memories/hostile.md";
+  const cases = [
+    ["fact.md", "memcore:///work/memories/fact.md"],
+    ["../notes/a b.md", "memcore:///work/notes/a%20b.md"],
+    ["/work/memories/fact.md", "memcore:///work/memories/fact.md"],
+    ["/work/memories/fact.md#part", "memcore:///work/memories/fact.md"],
+    ["http://localhost:6362/work", "memcore:///work"],
+    ["/", "memcore:///"],
+    ["/-/search", "memcore://app/search"],
+    ["/-/", "memcore://app"],
+    ["/-/search?q=x", null],
+    ["#part", null],
+    ["http://localhost:6363/work", null],
+    ["https://example.com/", null],
+    ["memcore:///work", null],
+    ["mailto:a@example.com", null],
+  ];
+  for (const [input, want] of cases) assert.equal(schemeHref(input, base), want, input);
+});
+
+test("schemeHref and httpHref invert each other", () => {
+  const base = "http://localhost:6362/";
+  for (const p of ["/", "/work", "/a%20b/c%23.md", "/-/search"]) assert.equal(httpHref(schemeHref(p, base)), p, p);
 });
 
 test("isMarkdown", () => {

@@ -22,7 +22,12 @@ The server gives the page four answers under the prefix:
 
 ## The page
 
-A document whose path ends in `.md` is Markdown. The page renders it, and turns each `[[name]]` link into a path. It writes each link of a body as an HTTP link, so a click stays in the same tab.
+A document whose path ends in `.md` is Markdown. The page renders it, and turns each `[[name]]` link into a path.
+
+Each link to a page of the wiki holds an address of the scheme `memcore`. That covers the links of the header, of a body, of a folder, of a menu, of the search and of the box of Cmd+K. So a copy or a bookmark of a link names no port. A link of a body with a query, or to a place in the same page, keeps its HTTP address. A click on a link of the scheme opens its HTTP address in the same browser:
+- A plain click opens it in the same tab.
+- A click with Cmd on macOS, or Ctrl on another system, or with the middle button, opens it in a new tab.
+- A click with Shift or Alt goes to the browser as it is. The browser gives the address to the application of `ui --install`, which opens the default browser.
 
 Any other document, such as a script, shows as its plain text in one box. Its `[[name]]` patterns stay as they are.
 

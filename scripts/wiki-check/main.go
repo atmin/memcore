@@ -135,20 +135,24 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
    The page shows the tags script, img and iframe as text.
 2. The network panel shows no request to example.com, and the page shows no image.
 3. The link "a link with a script" does nothing, and the title stays.
-4. The link "a relative link" opens %[1]s/work/memories/fact.md in the same tab.
+4. The link "a relative link" opens %[1]s/work/memories/fact.md in the same tab. A hover on it shows
+   memcore:///work/memories/fact.md, and so does Copy Link from its menu. A click on it with Cmd on macOS, or
+   Ctrl on another system, opens it in a new tab of the same browser, and so does a click with the middle button.
 5. The name link "fact" opens %[1]s/work/memories/fact.md in the same tab.
 6. The link "a link of the scheme" opens %[1]s/work/memories/fact.md in the same tab.
 7. The link "the start page of the scheme" opens %[1]s/ in the same tab.
 8. The foot of the page shows memcore:///work/memories/hostile.md. A plain click on it reloads the page in the
-   same tab, and a drag of it to the bookmarks bar keeps memcore:///work/memories/hostile.md.
-9. %[1]s/work shows the folder, with the memories fact and hostile.
+   same tab, and a drag of it to the bookmarks bar keeps memcore:///work/memories/hostile.md. A click on the
+   bookmark opens the page.
+9. %[1]s/work shows the folder, with the memories fact and hostile. A hover on fact shows
+   memcore:///work/memories/fact.md.
 10. %[1]s/work/bin/run.sh shows the script as plain text, in one box, after two lines that say that it waits
     for an accept. The line #!/bin/sh is no heading, [[ -f x ]] && [[fact]] stays as it is with no link, and
     <b>not bold</b> shows its tags.
 11. Open %[1]s/work/notes/ideas/menus.md. The path at the top shows ~ / work / notes / ideas / menus.md, and
     menus.md is plain text. A click on ideas opens a menu under it: its first row ideas/ opens
     %[1]s/work/notes/ideas, and the row menus.md follows.
-12. A click on work opens its menu. A click on the triangle of ideas/ opens the folder in place, indented, and a
+12. A click on work opens its menu. A click on the chevron of ideas/ opens the folder in place, indented, and a
     second click closes it. A click outside the menu closes it.
 13. With a menu open, Down and Up move the selection, Right opens a folder and then moves into it, Left closes it
     and then moves to its parent, Enter opens the selected row, and Escape closes the menu and puts the focus back

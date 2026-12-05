@@ -73,23 +73,42 @@ func TestNoInlineScript(t *testing.T) {
 	}
 }
 
-// TestSchemeLinkStaysInTab checks that a plain click on the link of the scheme of a page opens its HTTP address in
-// the same tab. The system gives an address of the scheme to the applet, which opens a new tab. No test of Go runs
-// a browser, so the test reads the script, and scripts/wiki-check prints the check by hand.
-func TestSchemeLinkStaysInTab(t *testing.T) {
+// TestLinksKeepScheme checks that each link of the page to a page of the wiki holds an address of the scheme, so a
+// bookmark of it names no port, and that a click opens its HTTP address in this browser. The system gives an address
+// of the scheme to the applet, which opens the default browser. No test of Go runs a browser, so the test reads the
+// script, and scripts/wiki-check prints the check by hand.
+func TestLinksKeepScheme(t *testing.T) {
 	js, err := static.ReadFile("static/wiki.js")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`document.getElementById("scheme").addEventListener("click", stayInTab)`,
-		`const to = httpHref(e.currentTarget.getAttribute("href"));`,
-		`e.preventDefault();`,
+		`const canonical = schemeHref(a.getAttribute("href"), location.href);`,
+		`el("a", { href: schemeOf(line.path) }, line.name)`,
+		`el("a", { href: schemeOf(node.path), tabindex: "-1" }, node.name)`,
+		`el("a", { href: schemeOf(m.path), tabindex: "-1" }, markedPath`,
+		`el("a", { class: "mono", href: schemeOf(h.path) }, h.path)`,
+		`document.addEventListener("click", follow);`,
+		`document.addEventListener("auxclick", follow);`,
+		`const to = httpHref(a.getAttribute("href"));`,
 		`location.assign(to);`,
+		`window.open(to, "_blank", "noopener");`,
 	} {
 		if !strings.Contains(string(js), want) {
 			t.Errorf("wiki.js holds no %s", want)
 		}
+	}
+	page, err := static.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`<a class="brand" href="memcore:///">`, `<a class="search" href="memcore://app/search">`} {
+		if !strings.Contains(string(page), want) {
+			t.Errorf("index.html holds no %s", want)
+		}
+	}
+	if strings.Contains(string(js), "href: hrefOf(") {
+		t.Error("wiki.js writes a link with an HTTP address")
 	}
 }
 

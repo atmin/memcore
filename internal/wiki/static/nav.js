@@ -30,6 +30,24 @@ export function httpHref(href) {
   return null;
 }
 
+// schemeHref returns the address of the scheme memcore of a link of the page, resolved against the address base of
+// the page, so a copy or a bookmark of the link names no port. It returns null for a link of another origin, an
+// address of the scheme, a link within the page, and a link with a query. A fragment drops, as the scheme drops it.
+export function schemeHref(href, base) {
+  if (href.startsWith("#")) return null;
+  let url;
+  try {
+    url = new URL(href, base);
+  } catch (e) {
+    return null;
+  }
+  if (!/^https?:$/.test(url.protocol) || url.origin !== new URL(base).origin || url.search) return null;
+  const p = pathOf(url.pathname);
+  if (p === "-") return "memcore://app";
+  if (p.startsWith("-/")) return "memcore://app/" + p.slice(2).split("/").map(encodeURIComponent).join("/");
+  return schemeOf(p);
+}
+
 // isMarkdown reports whether the document at the path p is Markdown: its path ends in .md. The page shows any other
 // document, such as a script, as plain text.
 export const isMarkdown = (p) => p.endsWith(".md");
