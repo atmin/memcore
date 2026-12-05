@@ -1,6 +1,7 @@
 // Command wiki-check serves a store with a hostile document in the wiki, for a check by hand in a browser. No test
 // of Go runs a browser, so a person checks that the page runs no script of a document, loads no remote image, and
-// opens the right page for a relative link, a [[name]] link and a link of the scheme memcore.
+// opens the right page for a relative link, a [[name]] link and a link of the scheme memcore. The person also checks
+// a script as text, the menus of the crumbs and the box of Cmd+K.
 //
 //	go run ./scripts/wiki-check
 //
@@ -153,6 +154,12 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     and then moves to its parent, Enter opens the selected row, and Escape closes the menu and puts the focus back
     on its crumb. Tab to a crumb and press Enter or Down to open its menu from the keys.
 14. %[1]s/work ends its path with ›. A click on it opens a menu of the folders below work only: app and ideas/.
+15. Press Cmd+K on macOS, or Ctrl+K on another system, also in Firefox. A box opens with a hint. Type idm: the
+    first row is work/notes/ideas/menus.md, with i, d and m in bold. Down and Up move the selection.
+16. In the box, type wo, select work/notes/ideas/ with Down, and press Enter: the folder opens. Open the box again,
+    type menus, and press Enter: the note opens.
+17. Escape closes the box, and so does a click outside it. Tab keeps the focus in the box. Cmd+P on macOS, or
+    Ctrl+P on another system, still opens the print dialog of the browser.
 
 Ctrl-C ends the check.
 `, base)

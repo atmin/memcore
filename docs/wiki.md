@@ -14,9 +14,38 @@ A document has the address `http://localhost:6362/<path>`, with the path that `s
 
 The prefix `/-/` holds the pages of memcore itself, such as the search at `/-/search`. The store refuses a write to a path that starts with `-/`, so no document has an address under the prefix.
 
-The page renders the Markdown of a document, and turns each `[[name]]` link into a path. It writes each link of a body as an HTTP link, so a click stays in the same tab. A level, a kind folder and a topic folder show their index lines.
+The server gives the page four answers under the prefix:
+- `/-/api/page?path=<path>` gives the content of a path: the text of a document, or the lines of a folder. A line of a folder carries `"folder": true`.
+- `/-/api/search?q=<words>` gives each document that holds every word.
+- `/-/api/paths` gives the path of each document that has a page, of each level and of each topic folder. A folder carries `"folder": true`.
+- `/-/version` gives the version of memcore and the store that it serves.
+
+## The page
+
+A document whose path ends in `.md` is Markdown. The page renders it, and turns each `[[name]]` link into a path. It writes each link of a body as an HTTP link, so a click stays in the same tab.
+
+Any other document, such as a script, shows as its plain text in one box. Its `[[name]]` patterns stay as they are.
+
+A level, a kind folder and a topic folder show their index lines. A skill folder, a folder inside a skill and a folder `bin` with only helpers list their files. So every folder of the path of a shown document has a page.
 
 The page embeds two vendored files, pinned by SHA-256: marked and DOMPurify. memcore fetches no file at run time, so the wiki works offline.
+
+The page is plain JavaScript with no build step. `nav.js` is an ES module with the pure functions of the page: the paths, the rows of a tree, its keys and the fuzzy match. `node --test` checks it with the tests in `internal/wiki/js`, with no npm. `wiki.js` imports it, and builds the page.
+
+## Navigation
+
+The path at the top of each page is a row of crumbs, one for each folder above the page. The name of a document is plain text.
+- A click on a crumb opens a menu of its folder. The first row names the folder and opens its page. The lines of the folder follow, in the order of the server.
+- Each folder in the menu opens in place, as a tree. Its lines load on its first opening.
+- On the page of a folder that holds folders, a last crumb `›` opens a tree of those folders only.
+- A click outside the menu closes it.
+
+In a menu, these keys work:
+- Down and Up move the selection.
+- Right opens a folder, or moves into an open one. Left closes a folder, or moves to the parent of the row.
+- Enter opens the selected row. Escape closes the menu, and gives the focus back to its crumb.
+
+Cmd+K on macOS, and Ctrl+K on other systems, opens a box that goes to a document or a folder. The box matches the letters of the query, in order, against each path of `/-/api/paths`. It shows the best 20 paths, with the matched letters in bold. Enter opens the selected path, and Escape or a click outside closes the box. The page takes no other key, so Cmd+P still prints.
 
 ## The port
 
