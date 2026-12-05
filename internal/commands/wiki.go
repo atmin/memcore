@@ -352,13 +352,14 @@ func wikiHref(p string) string {
 
 // Search returns the best wikiSearchLimit shown documents of the store that hold every word, as search --memory ranks
 // them, with the cut of the text that matches. No level ranks higher, because the wiki has no working directory.
-func (wikiBackend) Search(_ context.Context, words []string) ([]wiki.Hit, error) {
+// With prefix, the last word also matches as a prefix.
+func (wikiBackend) Search(_ context.Context, words []string, prefix bool) ([]wiki.Hit, error) {
 	s, err := openStore()
 	if err != nil {
 		return nil, err
 	}
 	defer s.Close()
-	hits, err := memoryHits(s, words, memorySearch{limit: wikiSearchLimit})
+	hits, err := memoryHits(s, words, memorySearch{prefix: prefix, limit: wikiSearchLimit})
 	if err != nil {
 		return nil, err
 	}

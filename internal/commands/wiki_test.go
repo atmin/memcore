@@ -172,7 +172,7 @@ func TestWikiSearch(t *testing.T) {
 		{[]string{"nothing"}, nil, true},
 	}
 	for _, tt := range tests {
-		got, err := WikiBackend().Search(context.Background(), tt.words)
+		got, err := WikiBackend().Search(context.Background(), tt.words, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -195,12 +195,39 @@ func TestWikiSearch(t *testing.T) {
 	for i := range 60 {
 		writeDoc(t, dir, fmt.Sprintf("heap%d", i), "compost heap\n")
 	}
-	got, err := WikiBackend().Search(context.Background(), []string{"compost"})
+	got, err := WikiBackend().Search(context.Background(), []string{"compost"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 50 {
 		t.Errorf("the search of 60 matches gives %d hits, want 50", len(got))
+	}
+}
+
+func TestWikiSearchMatchesAPrefix(t *testing.T) {
+	wikiTree(t)
+	for _, tt := range []struct {
+		words  []string
+		prefix bool
+		hits   []string
+	}{
+		{[]string{"ide"}, false, nil},
+		{[]string{"ide"}, true, []string{"work/notes/ideas/README.md", "work/notes/ideas/wiki.md"}},
+		{[]string{"ide", "wiki"}, true, nil},
+		{[]string{"wiki", "ide"}, true, []string{"work/notes/ideas/wiki.md"}},
+	} {
+		got, err := WikiBackend().Search(context.Background(), tt.words, tt.prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var paths []string
+		for _, h := range got {
+			paths = append(paths, h.Path)
+		}
+		slices.Sort(paths)
+		if !slices.Equal(paths, tt.hits) {
+			t.Errorf("the search %q with the prefix %v found %v, want %v", tt.words, tt.prefix, paths, tt.hits)
+		}
 	}
 }
 
@@ -214,7 +241,7 @@ func TestWikiSearchBoostsNoLevel(t *testing.T) {
 	writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "filler", Body: []byte("nothing here\n")})
 	s.Close()
 	deep, top := "work/memories/deep.md", "memories/top.md"
-	got, err := WikiBackend().Search(context.Background(), []string{"compost"})
+	got, err := WikiBackend().Search(context.Background(), []string{"compost"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
