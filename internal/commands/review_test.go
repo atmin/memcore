@@ -117,12 +117,16 @@ func TestShowPrintsTheAcceptedVersionAndTheHead(t *testing.T) {
 	acceptVersionsT(t, s, v1)
 	v2 := nextCheck(t, s, v1)
 
-	if got, want := showT(t, "bin/check"), checkOne+notAcceptedLine("bin/check", v2)+checkTwo; got != want {
-		t.Errorf("show prints\n%s\nwant\n%s", got, want)
+	for _, arg := range addressForms("bin/check") {
+		if got, want := showT(t, arg), checkOne+notAcceptedLine("bin/check", v2)+checkTwo; got != want {
+			t.Errorf("show %s prints\n%s\nwant\n%s", arg, got, want)
+		}
 	}
 	acceptVersionsT(t, s, v2)
-	if got := showT(t, "bin/check"); got != checkTwo {
-		t.Errorf("show after the accept prints\n%s\nwant\n%s", got, checkTwo)
+	for _, arg := range addressForms("bin/check") {
+		if got := showT(t, arg); got != checkTwo {
+			t.Errorf("show %s after the accept prints\n%s\nwant\n%s", arg, got, checkTwo)
+		}
 	}
 }
 

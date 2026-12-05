@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/atmin/memcore/internal/archive"
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
+	"github.com/atmin/memcore/internal/wiki"
 )
 
 // runShow prints a document of the SQLite store, an index, or an old version of a document. It prints a
@@ -28,7 +30,7 @@ func runShow(env Env, args []string) error {
 	if len(args) != 1 {
 		return usageErr("usage: memcore show <path>[@<version>] | doc:<id>[@<version>] | session:<id>")
 	}
-	a, err := parseDocArg(args[0])
+	a, err := parseShowArg(args[0])
 	if err != nil {
 		return err
 	}
@@ -106,6 +108,64 @@ func runShow(env Env, args []string) error {
 	}
 	_, err = env.Out.Write(out.Bytes())
 	return err
+}
+
+// parseShowArg reads the argument of show as parseDocArg does, and also takes two more forms of a path: a path
+// with a leading slash, and a link of the scheme memcore. Both start at the root of the store. A link takes the
+// form memcore:///<path>, with no host, no query and no fragment, and its path is decoded once. An argument that
+// starts with memcore: is always a link. doc:<id> and session:<id> stay as they are, and a path of the new forms
+// that starts like one of them is an error.
+func parseShowArg(arg string) (docArg, error) {
+	if strings.HasPrefix(arg, docPrefix) || strings.HasPrefix(arg, sessionPrefix) {
+		return parseDocArg(arg)
+	}
+	var p string
+	switch {
+	case len(arg) >= len(wiki.Scheme)+1 && strings.EqualFold(arg[:len(wiki.Scheme)+1], wiki.Scheme+":"):
+		var err error
+		if p, err = linkPath(arg); err != nil {
+			return docArg{arg: arg}, err
+		}
+	case strings.HasPrefix(arg, "/"):
+		p = arg
+	default:
+		return parseDocArg(arg)
+	}
+	p = strings.TrimLeft(p, "/")
+	switch {
+	case p == "":
+		return docArg{arg: arg}, inputErrf("%s names the root of the store, which is no document: memcore show README.md prints the index of the root", arg)
+	case strings.HasPrefix(p, docPrefix) || strings.HasPrefix(p, sessionPrefix):
+		return docArg{arg: arg}, inputErrf("%s names the store path %s: an id goes without a leading slash and without the scheme, as doc:<id> or session:<id>", arg, p)
+	}
+	return parseDocArg(p)
+}
+
+// linkPath returns the path of the link of the scheme memcore in arg, decoded once and with its leading slashes.
+// It refuses a link with no three slashes, a host, a query, a fragment or a broken escape.
+func linkPath(arg string) (string, error) {
+	rest := arg[len(wiki.Scheme)+1:]
+	if !strings.HasPrefix(rest, "///") {
+		if host, ok := strings.CutPrefix(rest, "//"); ok && host != "" {
+			if end := strings.IndexAny(host, "/?#"); end >= 0 {
+				host = host[:end]
+			}
+			if host != "" {
+				return "", inputErrf("%s names the host %s, and show takes no host: a document goes with three slashes, as %s:///%s",
+					arg, host, wiki.Scheme, rest[len("//"):])
+			}
+		}
+		return "", inputErrf("%s is no link to a document: a document goes with three slashes, as %s:///%s", arg, wiki.Scheme, strings.TrimLeft(rest, "/"))
+	}
+	raw := rest[len("///"):]
+	if strings.ContainsAny(raw, "?#") {
+		return "", inputErrf("%s holds a query or a fragment, which show does not take: remove the query or the fragment, or encode a literal ? as %%3F and # as %%23", arg)
+	}
+	p, err := url.PathUnescape(raw)
+	if err != nil {
+		return "", inputErrf("%s holds a broken escape: %w; write each escape as %% and two hex digits, and a literal %% as %%25", arg, err)
+	}
+	return p, nil
 }
 
 // writeHeads writes each of heads after a line that names it, and a forget as that line alone.

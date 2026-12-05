@@ -57,6 +57,10 @@ func TestShowOfAVersion(t *testing.T) {
 		{"memories/fact.md@" + v2.ID[:7], "---\nname: fact\ndescription: Read when you need the fact.\n---\n\nTwo.\n"},
 		{"memories/fact.md@" + gone.ID[:6], "The version " + gone.ID + " forgets the document " + v1.Doc + ".\n"},
 		{"doc:" + v1.Doc[:6] + "@" + v1.ID[:6], "---\nname: fact\ndescription: Read when you need the fact.\n---\n\nOne.\n"},
+		{"/memories/fact.md@" + v1.ID[:6], "---\nname: fact\ndescription: Read when you need the fact.\n---\n\nOne.\n"},
+		{"memcore:///memories/fact.md@" + v2.ID[:7], "---\nname: fact\ndescription: Read when you need the fact.\n---\n\nTwo.\n"},
+		{"memcore:///memories/fact.md%40" + v1.ID[:6], "---\nname: fact\ndescription: Read when you need the fact.\n---\n\nOne.\n"},
+		{"memcore:///memories/fact.md@" + gone.ID[:6], "The version " + gone.ID + " forgets the document " + v1.Doc + ".\n"},
 	} {
 		if got := showT(t, tt.arg); got != tt.want {
 			t.Errorf("show %s prints %q, want %q", tt.arg, got, tt.want)
@@ -127,26 +131,28 @@ func TestShowOfAPathInConflict(t *testing.T) {
 	live := writeVersionT(t, s, nextChange(v1, "---\ndescription: Read when you need the fact.\n---\n\nTwo.\n"))
 	gone := writeVersionT(t, s, forgetChange(v1))
 
-	out, err := run(t, t.TempDir(), "", "show", "memories/fact.md")
+	for _, arg := range addressForms("memories/fact.md") {
+		out, err := run(t, t.TempDir(), "", "show", arg)
 
-	if err != nil {
-		t.Fatalf("show of a path in conflict: %v, want exit status 0\n%s", err, out)
-	}
-	lines := strings.Split(out, "\n")
-	if !strings.Contains(lines[0], "memories/fact.md is in conflict") || !strings.Contains(lines[0], "2 heads") {
-		t.Errorf("the first line is %q, want the conflict of memories/fact.md with 2 heads", lines[0])
-	}
-	for _, want := range []string{
-		"== " + headLine(live) + "\n---\nname: fact\ndescription: Read when you need the fact.\n---\n\nTwo.\n",
-		"== " + headLine(gone) + ": forgotten\n",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("show prints\n%s\nwant it to hold\n%s", out, want)
+		if err != nil {
+			t.Fatalf("show %s of a path in conflict: %v, want exit status 0\n%s", arg, err, out)
 		}
-	}
-	for _, v := range []sqlstore.Version{live, gone} {
-		if !strings.Contains(out, v.Machine) || !strings.Contains(out, versionTime(v.Time)) {
-			t.Errorf("show names neither the machine nor the time of %s:\n%s", v.ID, out)
+		lines := strings.Split(out, "\n")
+		if !strings.HasPrefix(lines[0], "memories/fact.md is in conflict") || !strings.Contains(lines[0], "2 heads") {
+			t.Errorf("show %s: the first line is %q, want the conflict of memories/fact.md with 2 heads", arg, lines[0])
+		}
+		for _, want := range []string{
+			"== " + headLine(live) + "\n---\nname: fact\ndescription: Read when you need the fact.\n---\n\nTwo.\n",
+			"== " + headLine(gone) + ": forgotten\n",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("show %s prints\n%s\nwant it to hold\n%s", arg, out, want)
+			}
+		}
+		for _, v := range []sqlstore.Version{live, gone} {
+			if !strings.Contains(out, v.Machine) || !strings.Contains(out, versionTime(v.Time)) {
+				t.Errorf("show %s names neither the machine nor the time of %s:\n%s", arg, v.ID, out)
+			}
 		}
 	}
 }
@@ -239,6 +245,12 @@ func TestShowOfNoDocumentAndOfAFolder(t *testing.T) {
 		{"notes.txt", "no document at notes.txt"},
 		{"../x", "../x is not a path in the store"},
 		{".git/HEAD", ".git/HEAD is not a path in the store"},
+		{"/memories/none.md", "no document at memories/none.md: memcore orient lists the documents"},
+		{"memcore:///memories/none.md", "no document at memories/none.md: memcore orient lists the documents"},
+		{"/dev/app/notes/payments", "dev/app/notes/payments is a folder: memcore show dev/app/notes/payments/README.md prints its index"},
+		{"memcore:///dev/app/notes/payments", "dev/app/notes/payments is a folder: memcore show dev/app/notes/payments/README.md prints its index"},
+		{"/dev", "dev is a folder: memcore show dev/README.md prints its index"},
+		{"memcore:///skills/voice", "skills/voice is a folder: memcore show skills/voice/README.md prints its index"},
 	} {
 		out, err := run(t, t.TempDir(), "", "show", tt.arg)
 		if err == nil || !strings.Contains(err.Error(), tt.want) {
@@ -277,19 +289,32 @@ func TestShowOfAPathThatEndsInHex(t *testing.T) {
 		{"bin/tool@2", "", "script", "tool@2", true, "#!/bin/sh\n# Run when you need tool 2.\n"},
 		{"bin/tool@abcdef", "", "script", "tool@abcdef", true, "#!/bin/sh\n# Run when you need tool abcdef.\n"},
 		{"bin/tool", "", "script", "tool", true, "#!/bin/sh\n# Run when you need the tool.\n"},
+		{"bin/tool@next", "", "script", "tool@next", true, "#!/bin/sh\n# Run when you need the next tool.\n"},
 	}
 	importT(t, writeTree(t, files))
 	for _, f := range files {
-		if got := showT(t, f.path); got != f.body {
-			t.Errorf("show %s prints %q, want %q", f.path, got, f.body)
+		for _, arg := range addressForms(f.path) {
+			if got := showT(t, arg); got != f.body {
+				t.Errorf("show %s prints %q, want %q", arg, got, f.body)
+			}
 		}
 	}
 	h, err := openStoreT(t, dir).Head("", "script", "tool")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := showT(t, "bin/tool@"+h.ID[:6]); got != files[2].body {
-		t.Errorf("show of a version of bin/tool prints %q, want %q", got, files[2].body)
+	for _, arg := range append(addressForms("bin/tool@"+h.ID[:6]), "memcore:///bin/tool%40"+h.ID[:6]) {
+		if got := showT(t, arg); got != files[2].body {
+			t.Errorf("show %s of a version of bin/tool prints %q, want %q", arg, got, files[2].body)
+		}
+	}
+	for arg, want := range map[string]string{
+		"memcore:///bin/tool%40abcdef": files[1].body,
+		"memcore:///bin/tool%40next":   files[3].body,
+	} {
+		if got := showT(t, arg); got != want {
+			t.Errorf("show %s prints %q, want the literal script %q", arg, got, want)
+		}
 	}
 	if out, err := run(t, t.TempDir(), "", "show", "bin/tool@abcde"); err == nil || !strings.Contains(err.Error(), "a reference is a version id") {
 		t.Errorf("show of a short reference returned %v, want the rule of a reference\n%s", err, out)
@@ -413,6 +438,14 @@ func TestShowOfADocumentIsUnchanged(t *testing.T) {
 	if out := showT(t, p); out != "A fact.\n" {
 		t.Errorf("show %s prints %q", p, out)
 	}
+	if out, err := run(t, t.TempDir(), "", "history", p); err != nil {
+		t.Errorf("history %s: %v\n%s", p, err, out)
+	}
+	for _, arg := range []string{"/" + p, "memcore:///" + p} {
+		if out, err := run(t, t.TempDir(), "", "history", arg); err == nil {
+			t.Errorf("history %s succeeded, want only show to take the new forms\n%s", arg, out)
+		}
+	}
 	if out := showT(t, "doc:"+v.Doc); out != "A fact.\n" {
 		t.Errorf("show doc:%s prints %q", v.Doc, out)
 	}
@@ -458,5 +491,154 @@ func TestStoreShowLogsItsDocument(t *testing.T) {
 	}
 	if v1.Doc == other.Doc {
 		t.Fatal("the two documents share an id")
+	}
+}
+
+// addressForms returns the three forms of the store path p that show takes: the path, the path with a leading
+// slash, and the link of the scheme memcore.
+func addressForms(p string) []string {
+	return []string{p, "/" + p, "memcore:///" + p}
+}
+
+func TestShowAcceptsAddressForms(t *testing.T) {
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	v := writeVersionT(t, s, sqlstore.Change{Level: "dev/memcore", Kind: "note", Name: "ideas/recall", Body: []byte("Recall the plan.\n")})
+	writeVersionT(t, s, sqlstore.Change{Kind: "memory", Name: "other", Body: []byte("Another fact.\n")})
+	const p = "dev/memcore/notes/ideas/recall.md"
+	for _, tt := range []struct {
+		name, path, want string
+		docs             []string
+	}{
+		{"a document", p, "Recall the plan.\n", []string{v.Doc}},
+		{"the root index", "README.md", showT(t, "README.md"), nil},
+		{"the index of a level", "dev/memcore/README.md", showT(t, "dev/memcore/README.md"), nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, arg := range addressForms(tt.path) {
+				if got := showT(t, arg); got != tt.want {
+					t.Errorf("show %s prints %q, want %q", arg, got, tt.want)
+				}
+				e := lastStoreEvent(t, dir)
+				if !slices.Equal(e.Paths, []string{tt.path}) || !slices.Equal(e.Docs, tt.docs) {
+					t.Errorf("show %s logs the paths %v and the documents %v, want %v and %v", arg, e.Paths, e.Docs, tt.path, tt.docs)
+				}
+			}
+		})
+	}
+	for _, arg := range []string{"MEMCORE:///" + p, "Memcore:///" + p, "//" + p, "memcore:////" + p} {
+		if got := showT(t, arg); got != "Recall the plan.\n" {
+			t.Errorf("show %s prints %q, want the note", arg, got)
+		}
+	}
+}
+
+func TestShowAddressEscapes(t *testing.T) {
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	for _, level := range []string{"dev/a b%c?#", "dev/café", "dev/a%20b", "dev/a b", "dev/app", `dev/a\b`, "memcore:notes"} {
+		writeVersionT(t, s, sqlstore.Change{Level: level, Kind: "note", Name: "x", Body: []byte("The note of " + level + ".\n")})
+	}
+	for _, tt := range []struct{ uri, path string }{
+		{"dev/a%20b%25c%3F%23/notes/x.md", "dev/a b%c?#/notes/x.md"},
+		{"dev/caf%C3%A9/notes/x.md", "dev/café/notes/x.md"},
+		{"dev/a%2520b/notes/x.md", "dev/a%20b/notes/x.md"},
+		{"dev%2Fapp/notes/x.md", "dev/app/notes/x.md"},
+		{"dev/a%5Cb/notes/x.md", `dev/a\b/notes/x.md`},
+	} {
+		want := "The note of " + strings.TrimSuffix(tt.path, "/notes/x.md") + ".\n"
+		for _, arg := range []string{"memcore:///" + tt.uri, "MEMCORE:///" + tt.uri, "memcore:////" + tt.uri, tt.path, "/" + tt.path, "//" + tt.path} {
+			if got := showT(t, arg); got != want {
+				t.Errorf("show %s prints %q, want %q", arg, got, want)
+			}
+			if e := lastStoreEvent(t, dir); !slices.Equal(e.Paths, []string{tt.path}) {
+				t.Errorf("show %s logs the paths %v, want %s", arg, e.Paths, tt.path)
+			}
+		}
+	}
+	const reserved = "memcore:notes/notes/x.md"
+	if got := showT(t, "/"+reserved); got != "The note of memcore:notes.\n" {
+		t.Errorf("show /%s prints %q, want the note of the level memcore:notes", reserved, got)
+	}
+	if out, err := run(t, t.TempDir(), "", "show", reserved); err == nil || !strings.Contains(err.Error(), "memcore:///notes/notes/x.md") {
+		t.Errorf("show %s returned %v, want the error of an opaque address\n%s", reserved, err, out)
+	}
+}
+
+func TestShowRejectsInvalidAddresses(t *testing.T) {
+	dir := storeEnv(t)
+	v := writeDoc(t, dir, "fact", "A fact.\n")
+	appendTranscript(t, dir, shopKey, shopHeader, "Use small commits.")
+	const repair = "a document goes with three slashes"
+	const extras = "remove the query or the fragment, or encode a literal ? as %3F and # as %23"
+	const root = "memcore show README.md prints the index of the root"
+	const id = "an id goes without a leading slash and without the scheme"
+	for _, tt := range []struct{ arg, want string }{
+		{"memcore://dev/memcore/notes/x.md", repair + ", as memcore:///dev/memcore/notes/x.md"},
+		{"memcore://app/plans", "memcore://app/plans names the host app"},
+		{"memcore://user:pass@/notes/x.md", "names the host user:pass@"},
+		{"memcore://:6362/notes/x.md", "names the host :6362"},
+		{"memcore://localhost/notes/x.md", "names the host localhost"},
+		{"memcore:/notes/x.md", repair + ", as memcore:///notes/x.md"},
+		{"memcore:notes/x.md", repair + ", as memcore:///notes/x.md"},
+		{"memcore:", repair + ", as memcore:///"},
+		{"memcore://", repair + ", as memcore:///"},
+		{"memcore:///notes/%zz.md", "memcore:///notes/%zz.md holds a broken escape"},
+		{"memcore:///notes/%zz.md", "write each escape as % and two hex digits, and a literal % as %25"},
+		{"memcore:///notes/x.md%", "holds a broken escape"},
+		{"memcore:///memories/fact.md?a=1", extras},
+		{"memcore:///memories/fact.md#top", extras},
+		{"memcore:///memories/fact.md?", extras},
+		{"memcore:///memories/fact.md#", extras},
+		{"memcore:///?x", extras},
+		{"/", "/ names the root of the store, which is no document: " + root},
+		{"//", root},
+		{"memcore:///", root},
+		{"memcore:////", root},
+		{"/../notes/x.md", "../notes/x.md is not a path in the store"},
+		{"/a/../../notes/x.md", "../notes/x.md is not a path in the store"},
+		{"memcore:///%2e%2e/notes/x.md", "../notes/x.md is not a path in the store"},
+		{"memcore:///..%2Fnotes/x.md", "../notes/x.md is not a path in the store"},
+		{"/.git/HEAD", ".git/HEAD is not a path in the store"},
+		{"memcore:///.git/HEAD", ".git/HEAD is not a path in the store"},
+		{"/session:s1", "/session:s1 names the store path session:s1: " + id},
+		{"/doc:" + v.Doc, id},
+		{"memcore:///session:s1", id},
+		{"memcore:///doc:" + v.Doc, id},
+		{"memcore:///doc%3A" + v.Doc, id},
+	} {
+		out, err := run(t, t.TempDir(), "", "show", tt.arg)
+		if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("show %s returned %v, want %q\n%s", tt.arg, err, tt.want, out)
+			continue
+		}
+		if !isInput(err) {
+			t.Errorf("show %s returned %v, want an input error", tt.arg, err)
+		}
+	}
+	if out, err := run(t, t.TempDir(), "", "show", ""); err == nil || !isInput(err) {
+		t.Errorf("show of an empty argument returned %v, want an input error\n%s", err, out)
+	}
+}
+
+func TestHelpOfShowNamesAddressForms(t *testing.T) {
+	newHome(t)
+	storeEnv(t)
+	for _, args := range [][]string{{"help", "show"}, {"show", "--help"}} {
+		out, err := run(t, t.TempDir(), "", args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		for _, want := range []string{
+			"work/shop/notes/example.md, /work/shop/notes/example.md and memcore:///work/shop/notes/example.md",
+			"A leading slash names the root of the store",
+			"decodes its escapes once",
+			"no host, no query and no fragment",
+			"starts with memcore: needs a leading slash",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v does not say %q:\n%s", args, want, out)
+			}
+		}
 	}
 }
