@@ -1,7 +1,7 @@
 // The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank } from "../static/nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows } from "../static/nav.js";
 
 test("pathOf", () => {
   const cases = [
@@ -198,4 +198,56 @@ test("fuzzyRank", () => {
   assert.deepEqual(order("  ", ["a.md"]), [], "a query of spaces");
   const [m] = fuzzyRank("work", [{ path: "work", folder: true }], 20);
   assert.deepEqual(m, { path: "work", folder: true, score: m.score, positions: [0, 1, 2, 3] }, "a folder keeps its mark");
+});
+
+test("fuzzyRank near", () => {
+  const order = (q, paths, near) => fuzzyRank(q, paths, 20, near).map((m) => m.path);
+  assert.deepEqual(order("x", ["a/x.md", "b/x.md"], "b/y.md"), ["b/x.md", "a/x.md"], "the folder of the open page wins a tie");
+  assert.deepEqual(order("x", ["a/x.md", "b/x.md"], ""), ["a/x.md", "b/x.md"], "no open page keeps the alphabet");
+  assert.deepEqual(order("x", ["work/a/x.md", "work/b/x.md"], "work/b/c/d.md"), ["work/b/x.md", "work/a/x.md"], "more shared folders win");
+  assert.deepEqual(order("x", ["b/x.md", "a/x.md"], "b"), ["b/x.md", "a/x.md"], "an open folder shares its own name");
+  assert.deepEqual(order("x", ["a/x.md", "work/notes/x.md"], "work/notes/y.md"), ["work/notes/x.md", "a/x.md"], "the shared folders decide before the length");
+  assert.deepEqual(order("fact", ["b/fact.md", "a/factory/x.md"], "a/y.md"), ["b/fact.md", "a/factory/x.md"], "the score decides before the folders");
+});
+
+test("strongPath", () => {
+  const cases = [
+    ["one word", "wiki", "notes/ideas/wiki-ux.md", true],
+    ["case", "WIKI", "notes/ideas/wiki-ux.md", true],
+    ["two words in another order", "ux wiki", "notes/ideas/wiki-ux.md", true],
+    ["a word that the path lacks", "wiki plan", "notes/ideas/wiki-ux.md", false],
+    ["letters apart", "wux", "notes/ideas/wiki-ux.md", false],
+    ["an empty query", "  ", "notes/ideas/wiki-ux.md", false],
+  ];
+  for (const [name, q, p, want] of cases) assert.equal(strongPath(q, p), want, name);
+});
+
+test("finderRows", () => {
+  const rows = (q, paths, hits, limit = 20, near = "") => finderRows(q, paths, hits, limit, near).map((r) => r.kind + " " + r.path);
+  const paths = ["notes/ideas/wiki-ux.md", "plans/mermaid.md", "notes/memo-rem-aid.md", "memories/recall.md"];
+  assert.deepEqual(
+    rows("mermaid", paths, [{ path: "notes/diagrams.md", text: "a mermaid chart" }]),
+    ["name plans/mermaid.md", "text notes/diagrams.md", "name notes/memo-rem-aid.md"],
+    "a strong path, then the hits, then the paths of letters apart",
+  );
+  assert.deepEqual(rows("ux wiki", paths, []), ["name notes/ideas/wiki-ux.md"], "a query with its words in another order");
+  assert.deepEqual(
+    rows("mermaid", paths, [{ path: "plans/mermaid.md", text: "x" }, { path: "notes/memo-rem-aid.md", text: "y" }]),
+    ["name plans/mermaid.md", "text notes/memo-rem-aid.md"],
+    "a hit that is a strong path, and a hit that is a weak match, each give one row",
+  );
+  const many = Array.from({ length: 30 }, (_, i) => `a${String(i).padStart(2, "0")}/x.md`).concat(["zzz/x/x/x/x/xmd/x.md"]);
+  assert.ok(!fuzzyRank("xmd", many, 20).some((m) => m.path === "zzz/x/x/x/x/xmd/x.md"), "fuzzyRank cuts the strong path");
+  assert.equal(rows("xmd", many, [], 20)[0], "name zzz/x/x/x/x/xmd/x.md", "a strong path below the limit of fuzzyRank comes first");
+  assert.deepEqual(rows("mermaid", paths, [{ path: "notes/diagrams.md", text: "a mermaid chart" }], 2), ["name plans/mermaid.md", "text notes/diagrams.md"], "the limit cuts last");
+  assert.deepEqual(rows("", paths, [{ path: "a.md", text: "x" }]), [], "an empty query");
+  const [hit] = finderRows("chart", [], [{ path: "notes/diagrams.md", text: "a mermaid chart" }], 20, "");
+  assert.deepEqual(hit, { kind: "text", path: "notes/diagrams.md", folder: false, positions: [], text: "a mermaid chart" }, "a row of text keeps the text");
+  const [name] = finderRows("work", [{ path: "work", folder: true }], [], 20, "");
+  assert.deepEqual(name, { kind: "name", path: "work", folder: true, positions: [0, 1, 2, 3], text: "" }, "a row of a name keeps the mark of a folder");
+  assert.deepEqual(
+    rows("x", ["a/x.md", "b/x.md"], [], 20, "b/y.md"),
+    ["name b/x.md", "name a/x.md"],
+    "the folder of the open page wins a tie of strong paths",
+  );
 });
