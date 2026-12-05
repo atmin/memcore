@@ -11,7 +11,7 @@ Each document has versions, and the head is the version that no other version re
 | read | `orient` | Shows the voice, then the indexes from the working directory up to the root. At each level it prints the memories, skills, scripts, conventions and glossary, and the plans and notes as counts. It prints no sibling level. Before the indexes, it lists the commands of memcore with one sentence each. With a bucket, it adds one line when the oldest undelivered version is over an hour old. |
 | | `show <path>` | Prints a document by its path, or an index. `show <path>@<version>` prints an old version, and `show doc:<id>` names a document by its id. It prints a skill as you accepted it. It prints each head of a document in conflict. `show session:<id>` prints a transcript of the archive. A path also takes a leading slash or the scheme `memcore`. See **Addresses of show** below. |
 | | `history <path> [<version>]` | Lists the versions of a document, the newest first, with what each changed. With a version, it prints the changed lines of that version. |
-| | `search [--memory] <words>` | Prints the best 20 lines of the transcripts that hold every word, best first, each line once. With `--memory`, it prints each document that holds every word. See [Transcripts](transcripts.md). |
+| | `search [--memory \| --transcripts] <words>` | Prints the best 20 documents that hold every word, then the best 20 lines of the transcripts. `--memory` prints only the documents, and `--transcripts` only the lines. See [Transcripts](transcripts.md) and [The search of the documents](#the-search-of-the-documents). |
 | | `help [<command>]` | Shows the input of a command, with one valid example. `memcore <command> --help` does the same. |
 | | `version` | Prints the version of memcore, and the commit that it was built from when the build records one. A build from source prints `dev` as its version. |
 | | `stats [<path>]` | Measures whether memory helps, per week, from the use log of the store. With a path, it counts the reads of each memory, note and plan under that path instead. It calls no agent, so an agent may run it. See **Stats** below. |
@@ -93,9 +93,12 @@ Then `stats` lists the memories with no logged read in 30 days, 20 at most:
 - the paths and the ids of the documents that the command read or wrote, and the ids of the versions that it made;
 - for a hook, its name, its directory and, for `session-start`, its source;
 - for `orient` and the `session-start` hook, the words of each part and the lines of each level;
-- for `prompt`, the marks of the prompt.
+- for `prompt`, the marks of the prompt;
+- for `search`, the ids of the documents that it printed, in the printed order.
 
-A line holds no standard input and no prompt. An error that quotes the input shows `[input]` in its place. `sync` and `serve` append no line. A `hook tool` call that reads no document appends none either. A session of a reflect pass appends none and starts no background work. `show`, `remember`, `revise` and `forget` log the id of their document, so `stats` counts by that id.
+A line holds no standard input, no prompt and no word of a search. An error that quotes the input shows `[input]` in its place. `sync` and `serve` append no line. A `hook tool` call that reads no document appends none either. A session of a reflect pass appends none and starts no background work.
+
+`show`, `remember`, `revise` and `forget` log the id of their document, so `stats` counts by that id. `stats` counts no document that a search printed as a read.
 
 **Reflect.** `memcore reflect` runs one reflect pass, in the foreground. A pass never starts by itself, proposes no change and writes no document. An agent in a session with you turns its corrections into changes, by the learn skill below. Only you run a pass, because it has two costs: it sends redacted transcripts to the provider of your agent, and it spends the limits of your plan.
 
@@ -240,6 +243,24 @@ Where the agent's permissions allow it, `init` also denies the agent direct edit
 **Building.** memcore also ships three skills for changes to code: [plan](../skills/plan/SKILL.md), [build](../skills/build/SKILL.md) and [review](../skills/review/SKILL.md). The plan skill turns a task into small steps that an agent with no context can build. After you approve the plan, the build skill builds every step in a worktree. Each step gets one commit and one review. The review skill prefers an agent from another provider as the reviewer.
 
 memcore ships as one static executable for each target, with SQLite inside. For a reflect pass it runs the agent that you already use. So you install nothing else. See [Architecture](architecture.md).
+
+## The search of the documents
+
+The search of the wiki, `search --memory <words>` and the first part of `search <words>` share one rank.
+
+Each search builds an FTS5 index of the shown documents in a database in memory. It drops the index at its end. No file holds the index, so a purge, a fetch and a sync have nothing to update.
+
+The index holds three columns of each document: its path, its description, and its body after the frontmatter. A document with no frontmatter has no description, and its whole text is its body.
+
+A word matches a whole word of a column, without regard to case. The tokenizer `unicode61` splits a path at each `/`, `.` and `-`, so `search` matches a word of a path. An argument with a space is a phrase, and no word is an operator. A document must hold every word.
+
+The score is `bm25` with the weight 10 for the path, 5 for the description and 1 for the body. `bm25` also counts how often a word occurs, and how long a document is. So a match in the path usually ranks above a match in the description. A match in the description usually ranks above a match in the body.
+
+`search` at the terminal doubles the score of a document at a level on the path of the working directory. Those levels are the root, the level of the directory, and each level between them. Outside home, no level gets the boost. The wiki has no working directory, so it boosts no level. A tie keeps the order in which the store lists the documents.
+
+The text of a hit is a cut of about 16 words around the match. It comes from the body when the body matches, and else from the description. A match in the path alone gives the start of the body. With no body, it gives the description, and with neither, the path.
+
+`search --memory` prints the best 20 documents, and the wiki gives the best 50.
 
 ## Sources
 

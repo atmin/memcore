@@ -16,7 +16,7 @@ The prefix `/-/` holds the pages of memcore itself, such as the search at `/-/se
 
 The server gives the page four answers under the prefix:
 - `/-/api/page?path=<path>` gives the content of a path: the text of a document, or the lines of a folder. A line of a folder carries `"folder": true`.
-- `/-/api/search?q=<words>` gives each document that holds every word.
+- `/-/api/search?q=<words>` gives the best 50 documents that hold every word, with the cut of the text that matches. [The search of the documents](interface.md#the-search-of-the-documents) states the rank. With `prefix=1`, the last word also matches as a prefix, so `wik` matches `wiki`.
 - `/-/api/paths` gives the path of each document that has a page, of each level and of each topic folder. A folder carries `"folder": true`.
 - `/-/version` gives the version of memcore and the store that it serves.
 
@@ -35,7 +35,7 @@ A level, a kind folder and a topic folder show their index lines. A skill folder
 
 The page embeds two vendored files, pinned by SHA-256: marked and DOMPurify. memcore fetches no file at run time, so the wiki works offline.
 
-The page is plain JavaScript with no build step. `nav.js` is an ES module with the pure functions of the page: the paths, the rows of a tree, its keys and the fuzzy match. `node --test` checks it with the tests in `internal/wiki/js`, with no npm. `wiki.js` imports it, and builds the page.
+The page is plain JavaScript with no build step. `nav.js` is an ES module with the pure functions of the page. They give the paths, the rows of a tree and its keys. They also give the fuzzy match and the rows of the box of Cmd+K. `node --test` checks it with the tests in `internal/wiki/js`, with no npm. `wiki.js` imports it, and builds the page.
 
 ## Navigation
 
@@ -50,7 +50,14 @@ In a menu, these keys work:
 - Right opens a folder, or moves into an open one. Left closes a folder, or moves to the parent of the row.
 - Enter opens the selected row. Escape closes the menu, and gives the focus back to its crumb.
 
-Cmd+K on macOS, and Ctrl+K on other systems, opens a box that goes to a document or a folder. The box matches the letters of the query, in order, against each path of `/-/api/paths`. It shows the best 20 paths, with the matched letters in bold. Enter opens the selected path, and Escape or a click outside closes the box. The page takes no other key, so Cmd+P still prints.
+Cmd+K on macOS, and Ctrl+K on other systems, opens a box that goes to a document or a folder. The box shows three groups of rows, in this order:
+1. each path of `/-/api/paths` that holds each word of the query, without regard to case;
+2. each document whose text matches, from `/-/api/search` with `prefix=1`, with the cut of its text below its path;
+3. each path that holds the letters of the query in order, but apart.
+
+A path gives one row, in its first group. The paths of the first and the third group rank by the match of their letters. Of two equal matches, the path that shares more leading folders with the open page comes first. Then the shorter path comes first, and then the order of the alphabet.
+
+The box shows the paths at each key. It asks for the text 150 ms after the last key. It drops an answer that is older than the last key. It shows the best 20 rows, with the matched letters in bold. Enter or a click opens the selected row, and Escape or a click outside closes the box. The page takes no other key, so Cmd+P still prints.
 
 ## The port
 
