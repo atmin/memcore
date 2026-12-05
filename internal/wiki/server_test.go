@@ -33,6 +33,17 @@ func (b fakeBackend) Search(_ context.Context, words []string) ([]Hit, error) {
 	return hits, nil
 }
 
+func (b fakeBackend) Paths(_ context.Context) ([]Path, error) {
+	var out []Path
+	for p, pg := range b.pages {
+		if p != "" {
+			out = append(out, Path{Path: p, Folder: pg.Kind == KindFolder})
+		}
+	}
+	slices.SortFunc(out, func(a, b Path) int { return strings.Compare(a.Path, b.Path) })
+	return out, nil
+}
+
 func (b fakeBackend) Page(_ context.Context, p string) (Page, error) {
 	pg, ok := b.pages[p]
 	if !ok {
@@ -372,5 +383,43 @@ func TestVersion(t *testing.T) {
 	want := `{"version":"memcore v1.2.3 (abcdef0)","store":"0123456789abcdef"}`
 	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != want {
 		t.Errorf("GET /-/version = %d %s, want 200 %s", w.Code, w.Body.String(), want)
+	}
+}
+
+func TestPaths(t *testing.T) {
+	s := testServer(fakeBackend{pages: testPages})
+	w := get(t, s, "/-/api/paths")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("the paths got %d %s", w.Code, w.Body)
+	}
+	var got Paths
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Paths) != len(testPages)-1 {
+		t.Errorf("the answer lists %d paths, want %d: %s", len(got.Paths), len(testPages)-1, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), `{"path":"work","folder":true}`) || !strings.Contains(w.Body.String(), `{"path":"work/memories/fact.md"}`) {
+		t.Errorf("the answer marks the folders wrong: %s", w.Body)
+	}
+	// An empty store lists no path, as an empty list.
+	if w := get(t, testServer(fakeBackend{}), "/-/api/paths"); !strings.Contains(w.Body.String(), `"paths":[]`) {
+		t.Errorf("an empty store got %s", w.Body)
+	}
+	// The rules of every answer hold for the paths too.
+	for _, tt := range []struct {
+		site string
+		want int
+	}{{"same-origin", 200}, {"cross-site", 403}, {"same-site", 403}} {
+		r := httptest.NewRequest("GET", "http://localhost:6362/-/api/paths", nil)
+		r.Host = "localhost:6362"
+		r.Header.Set("Sec-Fetch-Site", tt.site)
+		r.Header.Set("Sec-Fetch-Mode", "cors")
+		r.Header.Set("Sec-Fetch-Dest", "empty")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != tt.want || w.Header().Get("Content-Security-Policy") != CSP || w.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Errorf("a fetch of the paths from %s got %d, want %d, with the headers of the design", tt.site, w.Code, tt.want)
+		}
 	}
 }

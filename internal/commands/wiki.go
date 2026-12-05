@@ -368,3 +368,57 @@ func (wikiBackend) Search(_ context.Context, words []string) ([]wiki.Hit, error)
 	}
 	return out, nil
 }
+
+// Paths returns the path of each shown document of the store, of each level that holds one and each level above
+// it, and of each topic folder, sorted and each once. It skips what shownVersions skips, and a path that two
+// documents hold, so every document it lists has a page. A topic gives its folder, not its README.md, and the root
+// gives no path.
+func (wikiBackend) Paths(_ context.Context) ([]wiki.Path, error) {
+	s, err := openStore()
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	shown, err := shownVersions(s)
+	if err != nil {
+		return nil, err
+	}
+	// The page of a path that two documents hold names neither of them.
+	docs := map[string]string{}
+	twins := map[string]bool{}
+	for _, d := range shown {
+		if doc, ok := docs[d.path]; ok && doc != d.Doc {
+			twins[d.path] = true
+		}
+		docs[d.path] = d.Doc
+	}
+	seen := map[string]bool{}
+	var out []wiki.Path
+	add := func(p string, folder bool) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, wiki.Path{Path: p, Folder: folder})
+		}
+	}
+	for _, d := range shown {
+		switch {
+		case d.Kind == "topic":
+			add(strings.TrimSuffix(d.path, "/"+indexFileName), true)
+		case !twins[d.path]:
+			add(d.path, false)
+		}
+		for l := d.Level; l != ""; l = parentLevel(l) {
+			add(store.Folder(l), true)
+		}
+	}
+	slices.SortFunc(out, func(a, b wiki.Path) int { return strings.Compare(a.Path, b.Path) })
+	return out, nil
+}
+
+// parentLevel returns the level above level: "" above a level of one part.
+func parentLevel(level string) string {
+	if i := strings.LastIndex(level, "/"); i >= 0 {
+		return level[:i]
+	}
+	return ""
+}

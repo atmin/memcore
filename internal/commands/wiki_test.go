@@ -6,7 +6,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/wiki"
 )
 
@@ -184,5 +186,85 @@ func TestWikiSearch(t *testing.T) {
 		if !slices.Equal(paths, want) {
 			t.Errorf("the search %q found %v, want %v", tt.words, paths, want)
 		}
+	}
+}
+
+func TestWikiPaths(t *testing.T) {
+	dir := wikiTree(t)
+	want := []wiki.Path{
+		{Path: "memories/root.md"},
+		{Path: "skills/check/SKILL.md"},
+		{Path: "skills/check/run.py"},
+		{Path: "skills/check/scripts/lint.sh"},
+		{Path: "tools", Folder: true},
+		{Path: "tools/bin/helper.sh"},
+		{Path: "work", Folder: true},
+		{Path: "work/memories/fact.md"},
+		{Path: "work/notes/ideas", Folder: true},
+		{Path: "work/notes/ideas/wiki.md"},
+		{Path: "work/plans/build.md"},
+	}
+	got, err := WikiBackend().Paths(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("the paths are\n%v, want\n%v", got, want)
+	}
+	// A forgotten document and a purged body leave the list, as their pages fail.
+	if out, err := run(t, t.TempDir(), "", "forget", "work/memories/fact.md", "--reason", "A test."); err != nil {
+		t.Fatalf("forget: %v\n%s", err, out)
+	}
+	st, err := sqlstore.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Purge(headOf(t, dir, "work", "plan", "build").Body, time.Now().UnixNano()); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	st.Close()
+	got, err = WikiBackend().Paths(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range got {
+		if p.Path == "work/memories/fact.md" || p.Path == "work/plans/build.md" {
+			t.Errorf("the paths hold %s, which has no page", p.Path)
+		}
+	}
+	for _, p := range []string{"work/memories/fact.md", "work/plans/build.md"} {
+		if _, err := WikiBackend().Page(context.Background(), p); err == nil {
+			t.Errorf("the page of %s does not fail", p)
+		}
+	}
+}
+
+// TestWikiPathsSkipATwin checks that a path that two documents hold leaves the list, as its page names neither.
+func TestWikiPathsSkipATwin(t *testing.T) {
+	dir := wikiTree(t)
+	st, err := sqlstore.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "memory", Name: "fact", Body: []byte(memoryText("fact", "Read when you need a twin.", "A twin."))})
+	st.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WikiBackend().Page(context.Background(), "work/memories/fact.md"); !errors.Is(err, wiki.ErrNotFound) {
+		t.Fatalf("the page of a path of two documents gave %v, want wiki.ErrNotFound", err)
+	}
+	got, err := WikiBackend().Paths(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range got {
+		if p.Path == "work/memories/fact.md" {
+			t.Errorf("the paths hold work/memories/fact.md, which two documents hold")
+		}
+	}
+	if !slices.Contains(got, wiki.Path{Path: "work", Folder: true}) {
+		t.Errorf("the paths lack the level work: %v", got)
 	}
 }
