@@ -203,7 +203,7 @@ func get(t *testing.T, s *Server, target string) *httptest.ResponseRecorder {
 // wantPage checks that an answer is the page of the wiki.
 func wantPage(t *testing.T, w *httptest.ResponseRecorder) {
 	t.Helper()
-	if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") || !strings.Contains(w.Body.String(), `<script src="/-/static/wiki.js" defer></script>`) {
+	if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") || !strings.Contains(w.Body.String(), `<script type="module" src="/-/static/wiki.js"></script>`) {
 		t.Errorf("the answer is no page of the wiki: %d %s\n%s", w.Code, w.Header().Get("Content-Type"), w.Body)
 	}
 }
@@ -254,9 +254,15 @@ func TestDocument(t *testing.T) {
 		t.Errorf("a missing document got %d, want 404", w.Code)
 	}
 	// The page and its files come from the server itself, under the reserved prefix.
-	for _, f := range []string{"/-/static/wiki.js", "/-/static/wiki.css", "/-/static/icon.svg", "/-/static/vendor/marked.umd.js", "/-/static/vendor/purify.min.js"} {
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/wiki.css", "/-/static/icon.svg", "/-/static/vendor/marked.umd.js", "/-/static/vendor/purify.min.js"} {
 		if w := get(t, s, f); w.Code != 200 {
 			t.Errorf("%s got %d, want 200", f, w.Code)
+		}
+	}
+	// A browser runs a module script only with the type of JavaScript.
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js"} {
+		if ct := get(t, s, f).Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+			t.Errorf("%s has the type %q, want text/javascript", f, ct)
 		}
 	}
 	for _, f := range []string{"/-/", "/-", "/-/nothing", "/-/static/missing.js"} {

@@ -40,6 +40,7 @@ The step checks run while a step is built, and before its commit. They run only 
     gofmt -l .
     go vet ./...
     go test -run '<the tests of the step>' <their packages>
+    node --test 'internal/wiki/js/*.test.js'
     CGO_ENABLED=0 go build ./cmd/memcore
 
 The full checks run every test. They run in the background during the review of each commit, and on the final commit of a branch, before a merge or a push:
@@ -47,6 +48,7 @@ The full checks run every test. They run in the background during the review of 
     gofmt -l .
     go vet ./...
     go test ./...
+    node --test 'internal/wiki/js/*.test.js'
     CGO_ENABLED=0 go build ./cmd/memcore
 
 A step that changes a helper of many tests, such as `run`, runs the full checks as its step checks.

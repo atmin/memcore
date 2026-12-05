@@ -1,8 +1,9 @@
-"use strict";
-
 // The page of the wiki. It reads the path of its own address, asks the server for the content of that path, and
 // renders it. A document is Markdown: marked renders it, the renderer escapes raw HTML, and DOMPurify cleans the
-// result. The Content Security Policy of the server stops any script that passes the cleaning.
+// result. The Content Security Policy of the server stops any script that passes the cleaning. The page is a module
+// script: it runs after the vendored scripts with defer, and nav.js holds its pure functions.
+import { pathOf, hrefOf, schemeOf, httpHref } from "./nav.js";
+
 (function () {
   const main = document.getElementById("main");
 
@@ -15,35 +16,6 @@
   }
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-
-  // pathOf returns the path of the store in an address of the wiki: no leading or trailing slash, "" for the root.
-  function pathOf(pathname) {
-    let p = pathname;
-    try {
-      p = decodeURIComponent(p);
-    } catch (e) {
-      // a broken escape stays as it is
-    }
-    return p.replace(/^\/+/, "").replace(/\/+$/, "");
-  }
-
-  // hrefOf returns the HTTP address of a path of the store.
-  const hrefOf = (p) => "/" + p.split("/").map(encodeURIComponent).join("/");
-
-  // schemeOf returns the address of the scheme memcore of a path of the store.
-  const schemeOf = (p) => "memcore:///" + p.split("/").map(encodeURIComponent).join("/");
-
-  // httpHref returns the HTTP address of a link of the scheme memcore, or null for every other link. The empty host
-  // names a document, and the host app names memcore itself, under the reserved prefix /-/.
-  function httpHref(href) {
-    const m = /^memcore:\/\/([^/?#]*)(\/[^?#]*)?/i.exec(href);
-    if (!m) return null;
-    const host = m[1].toLowerCase();
-    const rest = (m[2] || "/").replace(/^\/+/, "");
-    if (host === "") return "/" + rest;
-    if (host === "app") return rest ? "/-/" + rest : "/";
-    return null;
-  }
 
   marked.use({
     gfm: true,

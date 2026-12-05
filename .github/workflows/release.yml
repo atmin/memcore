@@ -23,6 +23,7 @@ jobs:
           test -z "$(gofmt -l .)"
           go vet ./...
           go test ./...
+          node --test 'internal/wiki/js/*.test.js'
           CGO_ENABLED=0 go build -o /dev/null ./cmd/memcore
 
       - name: Build
