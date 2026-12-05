@@ -21,14 +21,23 @@ const archiveSearchLimit = 20
 // searchCut is the most characters of a text that search prints.
 const searchCut = 200
 
-// runSearch prints the best lines of the transcripts of the archive that hold every word, best first. With
-// --memory, it prints each shown document of the store whose body holds every word instead. An argument with a
-// space is a phrase, and no word is an operator.
+// runSearch prints the best documents of the store that hold every word, under the line Documents:, and then the
+// best lines of the transcripts of the archive that hold every word, under the line Transcripts:. With --memory, it
+// prints only the documents, and with --transcripts, only the lines of the transcripts, each with no such line. An
+// argument with a space is a phrase, and no word is an operator.
 func runSearch(env Env, args []string) error {
-	const usage = "usage: memcore search [--memory] <words>"
-	memory := len(args) > 0 && args[0] == "--memory"
-	if memory {
+	const usage = "usage: memcore search [--memory | --transcripts] <words>"
+	memory, transcripts := false, false
+	for len(args) > 0 && (args[0] == "--memory" || args[0] == "--transcripts") {
+		if args[0] == "--memory" {
+			memory = true
+		} else {
+			transcripts = true
+		}
 		args = args[1:]
+	}
+	if memory && transcripts {
+		return usageErr(usage)
 	}
 	var words []string
 	for _, w := range args {
@@ -40,8 +49,20 @@ func runSearch(env Env, args []string) error {
 		return usageErr(usage)
 	}
 	env.event().input(words...) // no line of the use log holds a word of a search
-	if memory {
+	switch {
+	case memory:
 		return searchMemory(env, words)
+	case transcripts:
+		return searchTranscripts(env, words)
+	}
+	if _, err := fmt.Fprintln(env.Out, "Documents:"); err != nil {
+		return err
+	}
+	if err := searchMemory(env, words); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprint(env.Out, "\nTranscripts:\n"); err != nil {
+		return err
 	}
 	return searchTranscripts(env, words)
 }

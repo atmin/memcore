@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,12 +44,12 @@ func searchT(t *testing.T, args ...string) string {
 func TestSearchPrintsTheLinesWithTheirSession(t *testing.T) {
 	dir := storeEnv(t)
 	archiveLines(t, dir, "Plant the tomatoes.", "Water the beans.")
-	out := searchT(t, "tomatoes")
+	out := searchT(t, "--transcripts", "tomatoes")
 	want := "session:s1  2026-11-04T10:00:00Z  /work/shop\n  you: Plant the tomatoes.\n"
 	if out != want {
 		t.Errorf("search prints\n%s\nwant\n%s", out, want)
 	}
-	if out := searchT(t, "plant the"); !strings.Contains(out, "Plant the tomatoes.") {
+	if out := searchT(t, "--transcripts", "plant the"); !strings.Contains(out, "Plant the tomatoes.") {
 		t.Errorf("a search of a phrase prints\n%s", out)
 	}
 	if _, err := run(t, t.TempDir(), "", "search"); err == nil {
@@ -69,7 +70,7 @@ func TestSearchPrintsASharedLineOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Close()
-	out := searchT(t, "tomatoes")
+	out := searchT(t, "--transcripts", "tomatoes")
 	want := "session:s1  2026-11-04T10:00:00Z  /work/shop\n  you: Plant the tomatoes.\n"
 	if out != want {
 		t.Errorf("search of a line that two transcripts of one session hold prints\n%s\nwant\n%s", out, want)
@@ -80,7 +81,7 @@ func TestSearchCutsALongText(t *testing.T) {
 	dir := storeEnv(t)
 	long := "compost " + strings.Repeat("é", 300) + "\nand more"
 	archiveLines(t, dir, long)
-	out := searchT(t, "compost")
+	out := searchT(t, "--transcripts", "compost")
 	_, text, ok := strings.Cut(out, "  you: ")
 	text = strings.TrimSuffix(text, "\n")
 	if !ok || text != "compost "+strings.Repeat("é", 192) {
@@ -95,7 +96,7 @@ func TestSearchPrintsAtMost20Lines(t *testing.T) {
 		texts = append(texts, fmt.Sprintf("compost heap number %d", i))
 	}
 	archiveLines(t, dir, texts...)
-	out := searchT(t, "compost")
+	out := searchT(t, "--transcripts", "compost")
 	if n := strings.Count(out, "  you: "); n != 20 {
 		t.Errorf("search prints %d lines, want 20\n%s", n, out)
 	}
@@ -104,7 +105,7 @@ func TestSearchPrintsAtMost20Lines(t *testing.T) {
 func TestSearchWithoutAnArchiveSaysSo(t *testing.T) {
 	dir := storeEnv(t)
 	writeDoc(t, dir, "fact", "fact\n")
-	out := searchT(t, "compost")
+	out := searchT(t, "--transcripts", "compost")
 	if !strings.Contains(out, "archive of transcripts is empty") || strings.Contains(out, "this machine") {
 		t.Errorf("search without an archive prints\n%s\nwant the empty archive, and no machine", out)
 	}
@@ -116,7 +117,7 @@ func TestSearchWithoutAnArchiveSaysSo(t *testing.T) {
 func TestSearchWithNoMatchSaysSo(t *testing.T) {
 	dir := storeEnv(t)
 	archiveLines(t, dir, "Plant the tomatoes.")
-	if out := searchT(t, "tomatoes", "beans"); out != "No line of a transcript holds every word.\n" {
+	if out := searchT(t, "--transcripts", "tomatoes", "beans"); out != "No line of a transcript holds every word.\n" {
 		t.Errorf("search with no match prints\n%s", out)
 	}
 }
@@ -273,6 +274,54 @@ func TestSearchMemoryWorksOutsideHome(t *testing.T) {
 	}
 }
 
+func TestSearchPrintsTheDocumentsThenTheTranscripts(t *testing.T) {
+	dir := storeEnv(t)
+	writeDoc(t, dir, "garden", "Plant the tomatoes in May.\n")
+	archiveLines(t, dir, "Plant the tomatoes.")
+	want := "Documents:\n" + pathT(t, "", "garden") + ": Plant the tomatoes in May.\n\nTranscripts:\nsession:s1  2026-11-04T10:00:00Z  /work/shop\n  you: Plant the tomatoes.\n"
+	if out := searchT(t, "tomatoes"); out != want {
+		t.Errorf("search prints\n%s\nwant\n%s", out, want)
+	}
+	want = "Documents:\nNo document holds every word.\n\nTranscripts:\nNo line of a transcript holds every word.\n"
+	if out := searchT(t, "beans"); out != want {
+		t.Errorf("search with no match prints\n%s\nwant\n%s", out, want)
+	}
+}
+
+func TestSearchPrintsTheDocumentsWithoutAnArchive(t *testing.T) {
+	dir := storeEnv(t)
+	writeDoc(t, dir, "garden", "Plant the tomatoes in May.\n")
+	out := searchT(t, "tomatoes")
+	if !strings.HasPrefix(out, "Documents:\n"+pathT(t, "", "garden")+": ") || !strings.Contains(out, "\n\nTranscripts:\nThe archive of transcripts is empty") {
+		t.Errorf("search without an archive prints\n%s\nwant the document, then the empty archive", out)
+	}
+}
+
+func TestSearchTranscriptsPrintsOnlyTheTranscripts(t *testing.T) {
+	dir := storeEnv(t)
+	writeDoc(t, dir, "garden", "Plant the tomatoes in May.\n")
+	archiveLines(t, dir, "Plant the tomatoes.")
+	want := "session:s1  2026-11-04T10:00:00Z  /work/shop\n  you: Plant the tomatoes.\n"
+	if out := searchT(t, "--transcripts", "tomatoes"); out != want {
+		t.Errorf("search --transcripts prints\n%s\nwant\n%s", out, want)
+	}
+	want = pathT(t, "", "garden") + ": Plant the tomatoes in May.\n"
+	if out := searchT(t, "--memory", "tomatoes"); out != want {
+		t.Errorf("search --memory prints\n%s\nwant\n%s", out, want)
+	}
+}
+
+func TestSearchRefusesBothFlags(t *testing.T) {
+	storeEnv(t)
+	for _, args := range [][]string{{"--memory", "--transcripts", "x"}, {"--transcripts", "--memory", "x"}} {
+		out, err := run(t, t.TempDir(), "", append([]string{"search"}, args...)...)
+		var ie *inputError
+		if !errors.As(err, &ie) || !strings.Contains(err.Error(), "usage: memcore search [--memory | --transcripts] <words>") {
+			t.Errorf("search %q gives %v\n%s\nwant an input error with the usage", args, err, out)
+		}
+	}
+}
+
 func TestHelpOfSearchNamesNoMachine(t *testing.T) {
 	storeEnv(t)
 	for _, c := range storeCommands() {
@@ -284,7 +333,7 @@ func TestHelpOfSearchNamesNoMachine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("help search: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "transcripts") || strings.Contains(out, "this machine") {
-		t.Errorf("help search prints\n%s\nwant the transcripts, and no machine", out)
+	if !strings.Contains(out, "--transcripts") || !strings.Contains(out, "documents") || strings.Contains(out, "this machine") {
+		t.Errorf("help search prints\n%s\nwant the documents and the transcripts, and no machine", out)
 	}
 }
