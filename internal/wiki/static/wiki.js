@@ -3,7 +3,7 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyRank } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, finderRows } from "./nav.js";
 
 (function () {
   const main = document.getElementById("main");
@@ -351,8 +351,10 @@ import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows
     return out;
   }
 
-  // openFinder opens the box that finds a document or a folder by a fuzzy match of its path. It asks for the paths
-  // once for each opening, and shows the best 20 matches as the person types.
+  // openFinder opens the box that finds a document or a folder by the words or the letters of its path, or a
+  // document by the words of its text. It asks for the paths once for each opening, and shows the rows of the names
+  // at each key. 150 ms after the last key, it asks for the documents whose text matches, and shows the best 20 rows
+  // of finderRows.
   async function openFinder() {
     if (finder) {
       finder.input.select();
@@ -372,7 +374,17 @@ import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows
     let failure = "";
     let matches = [];
     let index = 0;
+    // hits are the hits of the search of the text, for the query asked; asked counts the keys, so an older answer
+    // drops.
+    let hits = [];
+    let hitsFor = null;
+    let asked = 0;
+    let timer = 0;
+    const open = pathOf(location.pathname);
+    const near = open === "-" || open.startsWith("-/") ? "" : open;
     const show = () => {
+      // The selected row keeps its path when the rows change, such as when the hits of the text arrive.
+      const kept = matches[index] && matches[index].path;
       list.replaceChildren();
       matches = [];
       input.removeAttribute("aria-activedescendant");
@@ -382,18 +394,23 @@ import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows
         return;
       }
       if (!q.trim()) {
-        note.textContent = "Type letters of a path in order, such as wux for notes/ideas/wiki-ux.md.";
+        note.textContent = "Type words of a document, or letters of a path in order, such as wux for notes/ideas/wiki-ux.md.";
         return;
       }
       if (paths === null) {
         note.textContent = "Loading.";
         return;
       }
-      matches = fuzzyRank(q, paths, 20);
-      index = Math.min(index, Math.max(0, matches.length - 1));
+      matches = finderRows(q, paths, hitsFor === q ? hits : [], 20, near);
+      const at = kept ? matches.findIndex((m) => m.path === kept) : -1;
+      index = at >= 0 ? at : Math.min(index, Math.max(0, matches.length - 1));
       note.textContent = matches.length ? "" : "No match";
       list.append(...matches.map((m, i) => {
-        const a = el("a", { href: schemeOf(m.path), tabindex: "-1" }, markedPath(m.path, m.positions), m.folder ? "/" : "");
+        // A row of text shows the path, and the text of the hit below it.
+        const kids = m.kind === "text"
+          ? [el("span", { class: "finder-path" }, markedPath(m.path, m.positions)), el("span", { class: "finder-text muted" }, m.text)]
+          : [markedPath(m.path, m.positions), m.folder ? "/" : ""];
+        const a = el("a", { href: schemeOf(m.path), tabindex: "-1" }, ...kids);
         return el("li", { id: "finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
       }));
       const sel = list.children[index];
@@ -402,9 +419,31 @@ import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows
         sel.scrollIntoView({ block: "nearest" });
       }
     };
-    input.addEventListener("input", () => {
-      index = 0;
+    // search asks for the documents whose text matches the query, with the last word as a prefix. It drops an
+    // answer when a key came after its question.
+    const search = async (q) => {
+      const n = asked;
+      let found = [];
+      try {
+        const resp = await fetch("/-/api/search?q=" + encodeURIComponent(q) + "&prefix=1");
+        if (resp.ok) found = (await resp.json()).hits;
+      } catch (e) {
+        // the box keeps the names when the search fails
+      }
+      if (n !== asked || !finder || finder.back !== back) return;
+      hits = found;
+      hitsFor = q;
       show();
+    };
+    input.addEventListener("input", () => {
+      // A key starts a new query, so the selection goes back to the first row.
+      index = 0;
+      matches = [];
+      asked++;
+      clearTimeout(timer);
+      show();
+      const q = input.value;
+      if (q.trim()) timer = setTimeout(() => search(q), 150);
     });
     input.addEventListener("keydown", (e) => {
       switch (e.key) {

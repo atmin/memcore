@@ -41,8 +41,9 @@ type Backend interface {
 	// Page returns the content at the path p of the store, as the page shows it. p has no leading slash, and ""
 	// is the root.
 	Page(ctx context.Context, p string) (Page, error)
-	// Search returns each document that holds every word, without regard to case. A word may hold spaces.
-	Search(ctx context.Context, words []string) ([]Hit, error)
+	// Search returns the documents that hold every word, without regard to case, the best first. A word may hold
+	// spaces. With prefix, the last word also matches as a prefix.
+	Search(ctx context.Context, words []string, prefix bool) ([]Hit, error)
 	// Paths returns the path of each document that has a page, and of each level and topic folder, sorted.
 	Paths(ctx context.Context) ([]Path, error)
 }
@@ -66,7 +67,7 @@ type Hits struct {
 // Hit is a document that holds every word of a search.
 type Hit struct {
 	Path string `json:"path"` // the path of the document, with no leading slash
-	Text string `json:"text"` // the first line that matches
+	Text string `json:"text"` // the cut of the text that matches
 }
 
 // Page is the content of one path: a document, or the list of a folder.
@@ -230,7 +231,7 @@ func (s *Server) routes() http.Handler {
 			reply(w)(Hits{Hits: []Hit{}}, nil)
 			return
 		}
-		hits, err := s.Backend.Search(r.Context(), words)
+		hits, err := s.Backend.Search(r.Context(), words, r.URL.Query().Get("prefix") == "1")
 		if hits == nil {
 			hits = []Hit{}
 		}

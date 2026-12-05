@@ -163,16 +163,91 @@ export function fuzzyScore(query, path) {
 }
 
 // fuzzyRank returns the best limit matches of query among paths, each { path, folder, score, positions }, best
-// first. A path is a string, or { path, folder } as /-/api/paths gives it. A tie goes to the shorter path, and then
-// to the order of the alphabet. An empty query gives no match.
-export function fuzzyRank(query, paths, limit) {
+// first. A path is a string, or { path, folder } as /-/api/paths gives it. Of equal scores, the path that shares more
+// leading folders with near, the path of the open page, comes first. Then a tie goes to the shorter path, and then to
+// the order of the alphabet. An empty query gives no match.
+export function fuzzyRank(query, paths, limit, near = "") {
   if (query.replace(/\s+/g, "") === "") return [];
   const out = [];
   for (const item of paths) {
-    const path = typeof item === "string" ? item : item.path;
+    const { path, folder } = itemOf(item);
     const m = fuzzyScore(query, path);
-    if (m) out.push({ path, folder: typeof item === "string" ? false : !!item.folder, score: m.score, positions: m.positions });
+    if (m) out.push({ path, folder, score: m.score, positions: m.positions });
   }
-  out.sort((a, b) => b.score - a.score || a.path.length - b.path.length || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  out.sort((a, b) => b.score - a.score || tieOrder(a, b, near));
   return out.slice(0, limit);
+}
+
+// itemOf returns { path, folder } of a path, which is a string or { path, folder }.
+const itemOf = (item) => (typeof item === "string" ? { path: item, folder: false } : { path: item.path, folder: !!item.folder });
+
+// sharedFolders returns how many leading folders the path of item shares with near. The folders of a folder are its
+// parts, and the folders of a document are the parts before its name. Each part of near counts, so an open folder
+// shares its own name.
+function sharedFolders(item, near) {
+  if (!near) return 0;
+  const parts = item.path.split("/");
+  const folders = item.folder ? parts : parts.slice(0, -1);
+  const nearParts = near.split("/");
+  let n = 0;
+  while (n < folders.length && n < nearParts.length && folders[n] === nearParts[n]) n++;
+  return n;
+}
+
+// tieOrder orders two items of an equal score: more folders shared with near first, then the shorter path, then the
+// order of the alphabet.
+function tieOrder(a, b, near) {
+  return sharedFolders(b, near) - sharedFolders(a, near) || a.path.length - b.path.length || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+// queryWords returns the words of a query: its parts between spaces, in lower case.
+const queryWords = (query) => query.toLowerCase().split(/\s+/).filter(Boolean);
+
+// strongPath reports whether path holds each word of query as a substring, without regard to case. An empty query
+// gives false.
+export function strongPath(query, path) {
+  const words = queryWords(query);
+  const p = path.toLowerCase();
+  return words.length > 0 && words.every((w) => p.includes(w));
+}
+
+// finderRows returns the rows of the box of Cmd+K, each { kind, path, folder, positions, text }, at most limit of
+// them. paths are the paths of /-/api/paths, hits are the hits of /-/api/search, and near is the path of the open
+// page. The rows come in three groups. First come the paths that strongPath accepts, by the score of fuzzyScore, a
+// path with no score last, and then by the ties of fuzzyRank. Then come the hits, in their order. Last come the
+// matches of fuzzyRank. A path that an earlier row holds gives no second row. The kind of a row is name for a path
+// and text for a hit, and only a hit has a text.
+export function finderRows(query, paths, hits, limit, near = "") {
+  if (query.replace(/\s+/g, "") === "") return [];
+  const strong = [];
+  for (const item of paths) {
+    const it = itemOf(item);
+    if (!strongPath(query, it.path)) continue;
+    const m = fuzzyScore(query, it.path);
+    strong.push({ ...it, score: m ? m.score : -Infinity, positions: m ? m.positions : wordPositions(query, it.path) });
+  }
+  strong.sort((a, b) => (b.score === a.score ? 0 : b.score - a.score) || tieOrder(a, b, near));
+  const rows = [];
+  const seen = new Set();
+  const add = (row) => {
+    if (seen.has(row.path)) return;
+    seen.add(row.path);
+    rows.push(row);
+  };
+  for (const m of strong) add({ kind: "name", path: m.path, folder: m.folder, positions: m.positions, text: "" });
+  for (const h of hits) add({ kind: "text", path: h.path, folder: false, positions: [], text: h.text || "" });
+  for (const m of fuzzyRank(query, paths, Infinity, near)) add({ kind: "name", path: m.path, folder: m.folder, positions: m.positions, text: "" });
+  return rows.slice(0, limit);
+}
+
+// wordPositions returns the index in path of each letter of the first place of each word of query, sorted and each
+// once, without regard to case.
+function wordPositions(query, path) {
+  const p = path.toLowerCase();
+  const at = new Set();
+  for (const w of queryWords(query)) {
+    const i = p.indexOf(w);
+    for (let j = 0; j < w.length && i >= 0; j++) at.add(i + j);
+  }
+  return [...at].sort((a, b) => a - b);
 }

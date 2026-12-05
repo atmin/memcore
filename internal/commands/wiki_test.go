@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -158,18 +159,20 @@ func TestWikiNameLinks(t *testing.T) {
 }
 
 func TestWikiSearch(t *testing.T) {
-	wikiTree(t)
+	dir := wikiTree(t)
 	tests := []struct {
-		words []string
-		hits  []string
+		words   []string
+		hits    []string
+		ordered bool // the order of hits is the order of the search
 	}{
-		{[]string{"a fact."}, []string{"work/memories/fact.md"}},
-		{[]string{"WIKI", "an idea."}, []string{"work/notes/ideas/wiki.md"}},
-		{[]string{"read", "when"}, []string{"memories/root.md", "work/memories/fact.md", "work/plans/build.md", "work/notes/ideas/wiki.md", "work/notes/ideas/README.md"}},
-		{[]string{"nothing"}, nil},
+		{[]string{"a fact."}, []string{"work/memories/fact.md"}, true},
+		{[]string{"WIKI", "an idea."}, []string{"work/notes/ideas/wiki.md"}, true},
+		{[]string{"read", "when"}, []string{"memories/root.md", "work/memories/fact.md", "work/plans/build.md", "work/notes/ideas/wiki.md", "work/notes/ideas/README.md"}, false},
+		{[]string{"idea"}, []string{"work/notes/ideas/README.md", "work/notes/ideas/wiki.md"}, true},
+		{[]string{"nothing"}, nil, true},
 	}
 	for _, tt := range tests {
-		got, err := WikiBackend().Search(context.Background(), tt.words)
+		got, err := WikiBackend().Search(context.Background(), tt.words, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -177,15 +180,81 @@ func TestWikiSearch(t *testing.T) {
 		for _, h := range got {
 			paths = append(paths, h.Path)
 			if !slices.ContainsFunc(tt.words, func(w string) bool { return strings.Contains(strings.ToLower(h.Text), strings.ToLower(w)) }) {
-				t.Errorf("the hit %s of %q has the line %q, which holds no word", h.Path, tt.words, h.Text)
+				t.Errorf("the hit %s of %q has the text %q, which holds no word", h.Path, tt.words, h.Text)
 			}
 		}
-		slices.Sort(paths)
 		want := slices.Clone(tt.hits)
-		slices.Sort(want)
+		if !tt.ordered {
+			slices.Sort(paths)
+			slices.Sort(want)
+		}
 		if !slices.Equal(paths, want) {
 			t.Errorf("the search %q found %v, want %v", tt.words, paths, want)
 		}
+	}
+	for i := range 60 {
+		writeDoc(t, dir, fmt.Sprintf("heap%d", i), "compost heap\n")
+	}
+	got, err := WikiBackend().Search(context.Background(), []string{"compost"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 50 {
+		t.Errorf("the search of 60 matches gives %d hits, want 50", len(got))
+	}
+}
+
+func TestWikiSearchMatchesAPrefix(t *testing.T) {
+	wikiTree(t)
+	for _, tt := range []struct {
+		words  []string
+		prefix bool
+		hits   []string
+	}{
+		{[]string{"ide"}, false, nil},
+		{[]string{"ide"}, true, []string{"work/notes/ideas/README.md", "work/notes/ideas/wiki.md"}},
+		{[]string{"ide", "wiki"}, true, nil},
+		{[]string{"wiki", "ide"}, true, []string{"work/notes/ideas/wiki.md"}},
+	} {
+		got, err := WikiBackend().Search(context.Background(), tt.words, tt.prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var paths []string
+		for _, h := range got {
+			paths = append(paths, h.Path)
+		}
+		slices.Sort(paths)
+		if !slices.Equal(paths, tt.hits) {
+			t.Errorf("the search %q with the prefix %v found %v, want %v", tt.words, tt.prefix, paths, tt.hits)
+		}
+	}
+}
+
+func TestWikiSearchBoostsNoLevel(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	// The document of the level work holds the word twice, so it is the better match with no boost.
+	writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "memory", Name: "deep", Body: []byte("compost compost heap\n")})
+	writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "top", Body: []byte("compost garden heap\n")})
+	writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "filler", Body: []byte("nothing here\n")})
+	s.Close()
+	deep, top := "work/memories/deep.md", "memories/top.md"
+	got, err := WikiBackend().Search(context.Background(), []string{"compost"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, h := range got {
+		paths = append(paths, h.Path)
+	}
+	if !slices.Equal(paths, []string{deep, top}) {
+		t.Errorf("the search of the wiki found %v, want %v: no boost of the root", paths, []string{deep, top})
+	}
+	// search --memory in home boosts the root, so the same documents come in the other order.
+	if got := printedPaths(searchIn(t, home, "--memory", "compost")); !slices.Equal(got, []string{top, deep}) {
+		t.Errorf("search --memory in ~ prints %q, want %q", got, []string{top, deep})
 	}
 }
 

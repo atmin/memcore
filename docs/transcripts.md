@@ -77,15 +77,19 @@ Codex compresses a session about 7 days after its last write, into a `.jsonl.zst
 
 ## Search
 
-`search <words>` prints the best 20 lines of the transcripts that hold every word. The best line comes first. An argument with a space is a phrase, and no word is an operator.
+`search <words>` prints two parts, and each part says so when nothing matches:
+1. the line `Documents:`, then the best 20 documents that hold every word, as [The search of the documents](interface.md#the-search-of-the-documents) ranks them;
+2. an empty line, the line `Transcripts:`, then the best 20 lines of the transcripts that hold every word.
 
-Each hit shows the session, the time and the directory, then who spoke and the text. The text is cut to 200 characters.
+`--memory` prints only the documents, and `--transcripts` only the lines of the transcripts. Either part then has no line of its own. Both flags together are an input error. An argument with a space is a phrase, and no word is an operator. The best result comes first in each part.
+
+Each hit of the transcripts shows the session, the time and the directory, then who spoke and the text. The text is cut to 200 characters.
 
 The search prints each line once. A session that an agent resumes in a new file gives two transcripts that share lines. Two lines are equal when their agent, session, time, speaker and text are equal. Of equal lines, the search keeps the first in its order. That is the best rank, and of equal ranks the line stored first.
 
-The search reads only an archive that a sync made. It never creates one.
+The search leaves out the present session. It drops each line of that agent whose session or parent is that session. So it drops the lines of the session and of its subagents. memcore reads the session from `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. With neither, it leaves out nothing.
 
-`search --memory <words>` searches the documents of the store instead. It scans their bodies with no index.
+The search reads only an archive that a sync made. It never creates one.
 
 ## Show a transcript
 

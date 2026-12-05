@@ -14,15 +14,19 @@ import (
 	"testing"
 )
 
-// fakeBackend answers from fixed pages, and records the words of each search.
+// fakeBackend answers from fixed pages, and records the words and the prefix of each search.
 type fakeBackend struct {
 	pages    map[string]Page
 	searches *[][]string
+	prefixes *[]bool
 }
 
-func (b fakeBackend) Search(_ context.Context, words []string) ([]Hit, error) {
+func (b fakeBackend) Search(_ context.Context, words []string, prefix bool) ([]Hit, error) {
 	if b.searches != nil {
 		*b.searches = append(*b.searches, words)
+	}
+	if b.prefixes != nil {
+		*b.prefixes = append(*b.prefixes, prefix)
 	}
 	var hits []Hit
 	for _, p := range b.pages {
@@ -305,6 +309,30 @@ func TestRoot(t *testing.T) {
 	got := wantJSON(t, get(t, s, "/-/api/page?path="))
 	if got.Kind != KindFolder || got.Title != "~" || len(got.Lines) != 1 || got.Lines[0].Kind != "levels" {
 		t.Errorf("the content of the root is %+v, want the folder of the root", got)
+	}
+}
+
+func TestSearchPassesThePrefix(t *testing.T) {
+	var prefixes []bool
+	s := testServer(fakeBackend{pages: testPages, prefixes: &prefixes})
+	for _, tt := range []struct {
+		query  string
+		prefix bool
+	}{
+		{"q=fact", false},
+		{"q=fact&prefix=1", true},
+		{"prefix=1&q=fact", true},
+		{"q=fact&prefix=0", false},
+		{"q=fact&prefix=", false},
+		{"q=fact&prefix=true", false},
+	} {
+		prefixes = nil
+		if w := get(t, s, "/-/api/search?"+tt.query); w.Code != 200 {
+			t.Fatalf("the search %s got %d %s", tt.query, w.Code, w.Body)
+		}
+		if len(prefixes) != 1 || prefixes[0] != tt.prefix {
+			t.Errorf("the search %s asked the backend with the prefix %v, want %v", tt.query, prefixes, tt.prefix)
+		}
 	}
 }
 

@@ -86,7 +86,7 @@ func TestLinksKeepScheme(t *testing.T) {
 		`const canonical = schemeHref(a.getAttribute("href"), location.href);`,
 		`el("a", { href: schemeOf(line.path) }, line.name)`,
 		`el("a", { href: schemeOf(node.path), tabindex: "-1" }, node.name)`,
-		`el("a", { href: schemeOf(m.path), tabindex: "-1" }, markedPath`,
+		`el("a", { href: schemeOf(m.path), tabindex: "-1" }, ...kids)`,
 		`el("a", { class: "mono", href: schemeOf(h.path) }, h.path)`,
 		`document.addEventListener("click", follow);`,
 		`document.addEventListener("auxclick", follow);`,

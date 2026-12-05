@@ -114,7 +114,7 @@ Reads take no lock beyond the one that SQLite takes. A read prints what the matc
 - `show` prints one document, one index, or one old version with `<path>@<version>`.
 - A document in conflict of heads prints each head in turn. Each head follows a line with its version id, its time and its machine. A forgotten head prints that line and the word `forgotten`. The command exits with 0.
 - For a kind that waits, `orient`, the indexes and `show` print the accepted version. `show` then prints each head that is not accepted, after a line that says so.
-- `search --memory <words>` prints each document that holds every word. `search <words>` reads the archive.
+- `search --memory <words>` prints the best 20 documents that hold every word, as [The search of the documents](interface.md#the-search-of-the-documents) ranks them. `search <words>` prints those documents, and then the best lines of the transcripts.
 
 ### `history`
 

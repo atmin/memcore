@@ -694,6 +694,48 @@ func TestSearchLogsNoWord(t *testing.T) {
 	}
 }
 
+func TestSearchLogsTheFoundDocuments(t *testing.T) {
+	_, dir, work := logStore(t)
+	tree := t.TempDir()
+	writeT(t, tree, "memories/compost.md", memoryText("compost", "Read when you make compost.", "Turn it weekly."))
+	writeT(t, tree, "memories/garden.md", memoryText("garden", "Read when you plant.", "The soil wants compost."))
+	importT(t, tree)
+	ids := map[string]string{}
+	s := openStoreT(t, dir)
+	heads, err := s.Heads()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range heads {
+		if p, err := sqlstore.PathOf(v.Level, v.Kind, v.Name); err == nil {
+			ids[p] = v.Doc
+		}
+	}
+	s.Close()
+	for _, args := range [][]string{{"search", "--memory", "compost"}, {"search", "compost"}} {
+		out, err := run(t, work, "", args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		e := lastStoreEvent(t, dir)
+		want := []string{ids["memories/compost.md"], ids["memories/garden.md"]}
+		if !slices.Equal(e.Found, want) {
+			t.Errorf("%v logs the found documents %q, want %q in the printed order\n%s", args, e.Found, want, out)
+		}
+		if len(e.Docs) != 0 {
+			t.Errorf("%v logs the read documents %q, want none", args, e.Docs)
+		}
+	}
+	run(t, work, "", "search", "--memory", "nothing-matches-this")
+	if e := lastStoreEvent(t, dir); e.Found != nil {
+		t.Errorf("a search with no match logs the found documents %q, want none", e.Found)
+	}
+	run(t, work, "", "search", "--transcripts", "compost")
+	if e := lastStoreEvent(t, dir); e.Found != nil {
+		t.Errorf("search --transcripts logs the found documents %q, want none", e.Found)
+	}
+}
+
 func TestAStoreWriteLogsItsDocument(t *testing.T) {
 	for _, tt := range []struct {
 		args  []string

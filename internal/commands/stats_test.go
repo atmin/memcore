@@ -292,6 +292,22 @@ func TestStoreStatsCountsNoReadOfANote(t *testing.T) {
 	}
 }
 
+func TestStatsCountsAFoundDocumentAsNoRead(t *testing.T) {
+	home, dir := statsStore(t)
+	found := newDoc(t, dir, "memories/found.md", statsNow.Add(-5*day))
+	read := newDoc(t, dir, "memories/read.md", statsNow.Add(-5*day))
+	writeStoreLog(t, dir,
+		Event{Time: ago(3 * day), Session: "s1", Command: "search", Found: []string{found.Doc, read.Doc}, Outcome: "ok"},
+		readEvent(3*day, "s1", "memories/read.md", read.Doc))
+	out := statsT(t, home)
+	if got, want := topLines(out), []string{"1  memories/read.md"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the ranked reads are %q, want %q\n%s", got, want, out)
+	}
+	if !strings.Contains(out, "  Use: 1 session, 1 read, 1.0 per session, 0 of them around memcore.\n") {
+		t.Errorf("the count of the reads holds a found document:\n%s", out)
+	}
+}
+
 func TestStoreDocsNameTheDocumentOfAnEvent(t *testing.T) {
 	_, dir := statsStore(t)
 	moved := newDoc(t, dir, "memories/old-name.md", statsNow.Add(-5*day))
