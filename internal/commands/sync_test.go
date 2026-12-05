@@ -1298,11 +1298,20 @@ func TestTheTranscriptWorkAppendsNoEvent(t *testing.T) {
 }
 
 func TestALongFetchDeliversNoSessionThatWasActiveAtThePass(t *testing.T) {
-	_, dir, _, folder := transcriptStore(t, "Use small commits.")
+	home, dir, _, folder := transcriptStore(t, "Use small commits.")
 	old := transcriptRest
 	transcriptRest = 300 * time.Millisecond
 	t.Cleanup(func() { transcriptRest = old })
-	// The session changed just before the pass, and the fetch takes longer than the rest.
+	// The session changes at the pass, after the sync took its time of rest, and the fetch takes longer than the rest.
+	session := filepath.Join(home, ".claude", "projects", shopFolder, "s1.jsonl")
+	withSyncHook(t, func(point string) {
+		if point == "pass" {
+			now := time.Now()
+			if err := os.Chtimes(session, now, now); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	withBucket(t, &hookedBucket{Bucket: folder, list: func(prefix string) error {
 		if prefix == "session/" {
 			time.Sleep(500 * time.Millisecond)
