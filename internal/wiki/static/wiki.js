@@ -3,7 +3,7 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, reselect } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyRank } from "./nav.js";
 
 (function () {
   const main = document.getElementById("main");
@@ -310,6 +310,152 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, r
     b.addEventListener("click", () => openMenu(b, async () => folders));
     document.getElementById("crumbs").append(b);
   }
+
+  // isMac reports whether the page runs on macOS or iOS, where Cmd+K opens the box. Other systems use Ctrl+K.
+  function isMac() {
+    const p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+    return /mac|iphone|ipad/i.test(p);
+  }
+
+  // finder is the open box of Cmd+K: { back, input, before }, or null.
+  let finder = null;
+
+  // closeFinder closes the box, and gives the focus back to the element that had it, unless the focus moved on.
+  function closeFinder(focusBefore = true) {
+    if (!finder) return;
+    const { back, before } = finder;
+    finder = null;
+    back.remove();
+    if (focusBefore && before && before.isConnected) before.focus();
+  }
+
+  // marked returns the path as text, with the matched letters in bold.
+  function markedPath(path, positions) {
+    const out = [];
+    const at = new Set(positions);
+    let run = "";
+    let bold = false;
+    for (let i = 0; i <= path.length; i++) {
+      const b = at.has(i);
+      if (i === path.length || b !== bold) {
+        if (run) out.push(bold ? el("b", {}, run) : run);
+        run = "";
+        bold = b;
+      }
+      if (i < path.length) run += path[i];
+    }
+    return out;
+  }
+
+  // openFinder opens the box that finds a document or a folder by a fuzzy match of its path. It asks for the paths
+  // once for each opening, and shows the best 20 matches as the person types.
+  async function openFinder() {
+    if (finder) {
+      finder.input.select();
+      return;
+    }
+    closeMenu(false);
+    const input = el("input", { type: "text", class: "finder-input", placeholder: "Go to a document or a folder", "aria-label": "Go to a document or a folder", autocomplete: "off", spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "finder-list", "aria-autocomplete": "list" });
+    const list = el("ul", { id: "finder-list", class: "finder-list", role: "listbox", "aria-label": "Paths" });
+    const note = el("p", { class: "finder-note muted" });
+    const box = el("div", { class: "finder", role: "dialog", "aria-modal": "true", "aria-label": "Go to" }, input, note, list);
+    const back = el("div", { class: "finder-back" }, box);
+    finder = { back, input, before: document.activeElement };
+    document.body.append(back);
+    input.focus();
+
+    let paths = null;
+    let failure = "";
+    let matches = [];
+    let index = 0;
+    const show = () => {
+      list.replaceChildren();
+      matches = [];
+      input.removeAttribute("aria-activedescendant");
+      const q = input.value;
+      if (failure) {
+        note.textContent = failure;
+        return;
+      }
+      if (!q.trim()) {
+        note.textContent = "Type letters of a path in order, such as wux for notes/ideas/wiki-ux.md.";
+        return;
+      }
+      if (paths === null) {
+        note.textContent = "Loading.";
+        return;
+      }
+      matches = fuzzyRank(q, paths, 20);
+      index = Math.min(index, Math.max(0, matches.length - 1));
+      note.textContent = matches.length ? "" : "No match";
+      list.append(...matches.map((m, i) => {
+        const a = el("a", { href: hrefOf(m.path), tabindex: "-1" }, markedPath(m.path, m.positions), m.folder ? "/" : "");
+        return el("li", { id: "finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
+      }));
+      const sel = list.children[index];
+      if (sel) {
+        input.setAttribute("aria-activedescendant", sel.id);
+        sel.scrollIntoView({ block: "nearest" });
+      }
+    };
+    input.addEventListener("input", () => {
+      index = 0;
+      show();
+    });
+    input.addEventListener("keydown", (e) => {
+      switch (e.key) {
+        case "ArrowDown":
+          index = Math.min(index + 1, Math.max(0, matches.length - 1));
+          break;
+        case "ArrowUp":
+          index = Math.max(index - 1, 0);
+          break;
+        case "Enter":
+          if (matches[index]) location.assign(hrefOf(matches[index].path));
+          break;
+        case "Escape":
+          closeFinder();
+          break;
+        case "Tab":
+          // The box is modal, and its input holds the focus.
+          break;
+        default:
+          return;
+      }
+      e.preventDefault();
+      if (finder && finder.back === back && e.key !== "Enter") show();
+    });
+    // The focus never stays behind the box: when it moves to an element outside the box, the box closes. A blur of
+    // the window keeps the box.
+    input.addEventListener("focusout", (e) => {
+      if (finder && finder.back === back && e.relatedTarget && !box.contains(e.relatedTarget)) closeFinder(false);
+    });
+    back.addEventListener("mousedown", (e) => {
+      if (e.target === back) {
+        e.preventDefault();
+        closeFinder();
+      }
+    });
+    show();
+
+    let resp;
+    try {
+      resp = await fetch("/-/api/paths");
+      if (!resp.ok) failure = `The paths failed: ${await resp.text()}`;
+      else paths = (await resp.json()).paths;
+    } catch (e) {
+      failure = "The wiki does not answer: memcore ui starts it.";
+    }
+    if (finder && finder.back === back) show();
+  }
+
+  // Cmd+K on macOS, and Ctrl+K on other systems, opens the box. The page takes no other key, so Cmd+P still prints.
+  document.addEventListener("keydown", (e) => {
+    if (e.key.toLowerCase() !== "k" || e.altKey || e.shiftKey) return;
+    if (isMac() ? !e.metaKey || e.ctrlKey : !e.ctrlKey || e.metaKey) return;
+    e.preventDefault();
+    openFinder();
+  });
 
   // schemeLink shows the address of the scheme memcore of the page, to drag to the bookmarks or to copy.
   function schemeLink(href) {

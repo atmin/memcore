@@ -1,7 +1,7 @@
 // The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, reselect } from "../static/nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank } from "../static/nav.js";
 
 test("pathOf", () => {
   const cases = [
@@ -142,4 +142,34 @@ test("reselect", () => {
     ["no rows", before, 0, [], 0],
   ];
   for (const [name, old, index, rows, want] of cases) assert.equal(reselect(old, index, rows), want, name);
+});
+
+test("fuzzyScore", () => {
+  const cases = [
+    ["no match", "xyz", "work/memories/fact.md", null],
+    ["letters out of order", "tcaf", "fact.md", null],
+    ["a match in order", "fct", "fact.md", [0, 2, 3]],
+    ["case", "FACT", "work/Fact.md", [5, 6, 7, 8]],
+    ["a space in the query", "f act", "fact.md", [0, 1, 2, 3]],
+    ["the start of a part wins over an earlier letter", "wu", "awful/wiki-ux.md", [6, 11]],
+    ["letters that follow each other win", "ab", "a-xb/ab", [5, 6]],
+  ];
+  for (const [name, q, p, want] of cases) {
+    const got = fuzzyScore(q, p);
+    assert.deepEqual(got && got.positions, want, name);
+  }
+  assert.deepEqual(fuzzyScore("", "a.md"), { score: 0, positions: [] }, "an empty query");
+  assert.ok(fuzzyScore("fact", "memories/fact.md").score > fuzzyScore("fact", "memories/factory/a.md").score, "the last part");
+});
+
+test("fuzzyRank", () => {
+  const order = (q, paths, limit = 20) => fuzzyRank(q, paths, limit).map((m) => m.path);
+  assert.deepEqual(order("wux", ["wiki/ux-old/a.md", "notes/ideas/wiki-ux.md", "work/x.md"]), ["notes/ideas/wiki-ux.md", "wiki/ux-old/a.md"], "wux");
+  assert.deepEqual(order("fact", ["memories/factory/a.md", "memories/fact.md"]), ["memories/fact.md", "memories/factory/a.md"], "fact");
+  assert.deepEqual(order("a", ["a.md", "b/a.md", "c/a.md", "d/a.md"], 2), ["a.md", "b/a.md"], "the limit");
+  assert.deepEqual(order("x", ["b/x.md", "a/x.md", "aa/x.md"]), ["a/x.md", "b/x.md", "aa/x.md"], "a tie goes to the shorter path, then the alphabet");
+  assert.deepEqual(order("", ["a.md"]), [], "an empty query");
+  assert.deepEqual(order("  ", ["a.md"]), [], "a query of spaces");
+  const [m] = fuzzyRank("work", [{ path: "work", folder: true }], 20);
+  assert.deepEqual(m, { path: "work", folder: true, score: m.score, positions: [0, 1, 2, 3] }, "a folder keeps its mark");
 });

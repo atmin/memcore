@@ -83,3 +83,78 @@ export function reselect(old, index, rows) {
   }
   return Math.max(0, Math.min(index, rows.length - 1));
 }
+
+// The weights of fuzzyScore: each matched letter scores 1, with bonuses for a letter at the start of a part of the
+// path, a letter right after the letter before it, and a letter in the last part.
+const START = 8;
+const NEXT = 5;
+const LAST = 2;
+
+// fuzzyScore matches the letters of query, in order, against path, without regard to case or to the spaces of the
+// query. It returns { score, positions } for the best match, with the index in path of each matched letter, or null
+// when path does not hold the letters in order. An empty query matches every path with the score 0.
+export function fuzzyScore(query, path) {
+  const q = query.toLowerCase().replace(/\s+/g, "");
+  const p = path.toLowerCase();
+  if (q === "") return { score: 0, positions: [] };
+  const n = p.length;
+  const last = path.lastIndexOf("/") + 1;
+  const gain = (j) => 1 + (j === 0 || "/-_.".includes(p[j - 1]) ? START : 0) + (j >= last ? LAST : 0);
+  // best[i][j] is the best score of the first i+1 letters of q with letter i at j, and from[i][j] the place of
+  // letter i-1 in that match.
+  let prev = null;
+  const from = [];
+  for (let i = 0; i < q.length; i++) {
+    const row = new Array(n).fill(-Infinity);
+    const back = new Array(n).fill(-1);
+    let runMax = -Infinity;
+    let runAt = -1;
+    for (let j = 0; j < n; j++) {
+      // runMax is the best of prev before j-1: a match with a gap before j.
+      if (i > 0 && j >= 2 && prev[j - 2] > runMax) {
+        runMax = prev[j - 2];
+        runAt = j - 2;
+      }
+      if (p[j] !== q[i]) continue;
+      if (i === 0) {
+        row[j] = gain(j);
+        continue;
+      }
+      const gap = runMax;
+      const next = j >= 1 ? prev[j - 1] + NEXT : -Infinity;
+      if (next >= gap && next > -Infinity) {
+        row[j] = next + gain(j);
+        back[j] = j - 1;
+      } else if (gap > -Infinity) {
+        row[j] = gap + gain(j);
+        back[j] = runAt;
+      }
+    }
+    from.push(back);
+    prev = row;
+  }
+  let end = -1;
+  for (let j = 0; j < n; j++) if (prev[j] > -Infinity && (end < 0 || prev[j] > prev[end])) end = j;
+  if (end < 0) return null;
+  const positions = [];
+  for (let i = q.length - 1, j = end; i >= 0; i--) {
+    positions.unshift(j);
+    j = from[i][j];
+  }
+  return { score: prev[end], positions };
+}
+
+// fuzzyRank returns the best limit matches of query among paths, each { path, folder, score, positions }, best
+// first. A path is a string, or { path, folder } as /-/api/paths gives it. A tie goes to the shorter path, and then
+// to the order of the alphabet. An empty query gives no match.
+export function fuzzyRank(query, paths, limit) {
+  if (query.replace(/\s+/g, "") === "") return [];
+  const out = [];
+  for (const item of paths) {
+    const path = typeof item === "string" ? item : item.path;
+    const m = fuzzyScore(query, path);
+    if (m) out.push({ path, folder: typeof item === "string" ? false : !!item.folder, score: m.score, positions: m.positions });
+  }
+  out.sort((a, b) => b.score - a.score || a.path.length - b.path.length || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return out.slice(0, limit);
+}
