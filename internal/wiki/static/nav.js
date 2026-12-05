@@ -29,3 +29,7 @@ export function httpHref(href) {
   if (host === "app") return rest ? "/-/" + rest : "/";
   return null;
 }
+
+// isMarkdown reports whether the document at the path p is Markdown: its path ends in .md. The page shows any other
+// document, such as a script, as plain text.
+export const isMarkdown = (p) => p.endsWith(".md");

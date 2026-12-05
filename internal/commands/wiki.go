@@ -35,7 +35,8 @@ var wikiKindFolders = map[string]string{
 }
 
 // Page returns the content at the path p of the store. It answers four kinds of path:
-//   - a document gives its text, as show prints it, with each [[name]] turned into a link to its path;
+//   - a document gives its text, as show prints it; in a document that ends in .md, each [[name]] turns into a
+//     link to its path;
 //   - a level, or its README.md, gives the lines of its index;
 //   - a kind folder, such as dev/memcore/plans, gives the lines of that kind from the index of its level;
 //   - a topic folder, or its README.md, gives the lines of its index.
@@ -123,8 +124,12 @@ func docPage(s *sqlstore.Store, p, level string) (wiki.Page, error) {
 	return docText(s, p, level, out.String())
 }
 
-// docText returns the page of a document with the text, with each [[name]] turned into a link to its path.
+// docText returns the page of a document with the text. In a document whose path ends in .md, each [[name]] turns
+// into a link to its path. Any other document, such as a script, keeps its text as it is.
 func docText(s *sqlstore.Store, p, level, text string) (wiki.Page, error) {
+	if !strings.HasSuffix(p, ".md") {
+		return wiki.Page{Path: p, Kind: wiki.KindDocument, Text: text}, nil
+	}
 	names, err := memoryPaths(s)
 	if err != nil {
 		return wiki.Page{}, err

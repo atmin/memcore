@@ -21,7 +21,7 @@ func wikiTree(t *testing.T) string {
 	writeT(t, tree, "work/notes/ideas/README.md", "---\nname: ideas\ndescription: Read when you have an idea.\n---\n\n# notes/ideas in ~/work\n")
 	writeT(t, tree, "work/notes/ideas/wiki.md", "---\nname: wiki\ndescription: \"Read when you think of the wiki.\"\n---\n\n# Wiki\n\nAn idea.\n")
 	writeT(t, tree, "memories/root.md", memoryText("root", "Read when you need the root.", "The root."))
-	writeT(t, tree, "tools/bin/helper.sh", "#!/bin/sh\necho help\n")
+	writeT(t, tree, "tools/bin/helper.sh", "#!/bin/sh\necho help\n[[ -f x ]] && [[fact]]\n")
 	importT(t, tree)
 	return dir
 }
@@ -82,6 +82,22 @@ func TestWikiBackend(t *testing.T) {
 		if _, err := b.Page(context.Background(), p); !errors.Is(err, wiki.ErrNotFound) {
 			t.Errorf("the path %q gave %v, want wiki.ErrNotFound", p, err)
 		}
+	}
+}
+
+// TestWikiScriptText checks that a document whose path does not end in .md keeps its text: a [[name]] of a script
+// is code, not a link.
+func TestWikiScriptText(t *testing.T) {
+	wikiTree(t)
+	got, err := WikiBackend().Page(context.Background(), "tools/bin/helper.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Kind != wiki.KindDocument || !strings.Contains(got.Text, "echo help\n[[ -f x ]] && [[fact]]\n") {
+		t.Errorf("the text of the helper changed:\n%s", got.Text)
+	}
+	if strings.Contains(got.Text, "](") {
+		t.Errorf("the text of the helper holds a link:\n%s", got.Text)
 	}
 }
 

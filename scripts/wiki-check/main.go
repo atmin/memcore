@@ -21,17 +21,20 @@ import (
 	"github.com/atmin/memcore/internal/wiki"
 )
 
-// fixture holds the memories of the level work that the check writes.
-var fixture = []struct{ name, text string }{
-	{"fact", `---
+// fixture holds the documents of the level work that the check writes: memories, and a script.
+var fixture = []struct {
+	kind, name, text string
+	exec             bool
+}{
+	{"memory", "fact", `---
 name: fact
 description: "Read when you need a fact of the check."
 type: reference
 ---
 
 A fact. The links of the hostile document lead here.
-`},
-	{"hostile", `---
+`, false},
+	{"memory", "hostile", `---
 name: hostile
 description: "Read when you check the wiki against a hostile document."
 type: reference
@@ -56,7 +59,12 @@ A name link: [[fact]].
 [a link of the scheme](memcore:///work/memories/fact.md)
 
 [the start page of the scheme](memcore://app)
-`},
+`, false},
+	{"script", "run.sh", `#!/bin/sh
+# A script of the check. The wiki shows it as text, not as Markdown.
+[[ -f x ]] && [[fact]]
+echo "<b>not bold</b>"
+`, true},
 }
 
 func main() {
@@ -80,7 +88,7 @@ func run() error {
 		return err
 	}
 	for _, f := range fixture {
-		if _, err := st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "memory", Name: f.name, Body: []byte(f.text)}); err != nil {
+		if _, err := st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: f.kind, Name: f.name, Exec: f.exec, Body: []byte(f.text)}); err != nil {
 			st.Close()
 			return fmt.Errorf("write the fixture: %w", err)
 		}
@@ -110,6 +118,9 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 8. The foot of the page shows memcore:///work/memories/hostile.md. A plain click on it reloads the page in the
    same tab, and a drag of it to the bookmarks bar keeps memcore:///work/memories/hostile.md.
 9. %[1]s/work shows the folder, with the memories fact and hostile.
+10. %[1]s/work/bin/run.sh shows the script as plain text, in one box, after two lines that say that it waits
+    for an accept. The line #!/bin/sh is no heading, [[ -f x ]] && [[fact]] stays as it is with no link, and
+    <b>not bold</b> shows its tags.
 
 Ctrl-C ends the check.
 `, base)

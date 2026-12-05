@@ -1,7 +1,7 @@
 // The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathOf, hrefOf, schemeOf, httpHref } from "../static/nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown } from "../static/nav.js";
 
 test("pathOf", () => {
   const cases = [
@@ -62,4 +62,18 @@ test("httpHref", () => {
     ["", null],
   ];
   for (const [input, want] of cases) assert.equal(httpHref(input), want, input);
+});
+
+test("isMarkdown", () => {
+  const cases = [
+    ["a.md", true],
+    ["work/memories/fact.md", true],
+    ["skills/x/SKILL.md", true],
+    ["bin/run", false],
+    ["bin/run.sh", false],
+    ["skills/x/tool.py", false],
+    ["notes/a.md.txt", false],
+    ["", false],
+  ];
+  for (const [input, want] of cases) assert.equal(isMarkdown(input), want, input);
 });

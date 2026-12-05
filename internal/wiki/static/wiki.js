@@ -1,8 +1,9 @@
 // The page of the wiki. It reads the path of its own address, asks the server for the content of that path, and
-// renders it. A document is Markdown: marked renders it, the renderer escapes raw HTML, and DOMPurify cleans the
-// result. The Content Security Policy of the server stops any script that passes the cleaning. The page is a module
-// script: it runs after the vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref } from "./nav.js";
+// renders it. A document whose path ends in .md is Markdown: marked renders it, the renderer escapes raw HTML, and
+// DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
+// Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
+// vendored scripts with defer, and nav.js holds its pure functions.
+import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown } from "./nav.js";
 
 (function () {
   const main = document.getElementById("main");
@@ -179,7 +180,9 @@ import { pathOf, hrefOf, schemeOf, httpHref } from "./nav.js";
       return;
     }
     const page = await resp.json();
-    main.replaceChildren(page.kind === "folder" ? renderFolder(page) : renderDocument(page.text || ""));
+    if (page.kind === "folder") main.replaceChildren(renderFolder(page));
+    else if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
+    else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
   }
 
   // pages are the pages of memcore itself, under the reserved prefix: memcore://app/<name>.
