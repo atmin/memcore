@@ -29,6 +29,7 @@ Read [README.md](README.md) first. It indexes the design docs and the skills.
 - Write the tests of a step before its code. Use table-driven tests where cases repeat.
 - No test calls a real agent. Tests replace the headless agent, `thinking.Run`, with a fake.
 - Checks with a real agent live in `scripts/`, and run by hand. `go test` never runs them.
+- The tests of the page of the wiki live in `internal/wiki/js`. `node --test` runs them, with no npm and no `package.json`.
 - The tests of `internal/commands` set the process environment, so `t.Parallel()` cannot run them. `TestMain` runs each top-level test in its own process instead, `MEMCORE_TEST_PROCS` at a time. `MEMCORE_TEST_PROCS=1` runs them all in one process.
 
 ## Verification
@@ -40,6 +41,7 @@ The step checks run while a step is built, and before its commit. They run only 
     gofmt -l .
     go vet ./...
     go test -run '<the tests of the step>' <their packages>
+    node --test 'internal/wiki/js/*.test.js'
     CGO_ENABLED=0 go build ./cmd/memcore
 
 The full checks run every test. They run in the background during the review of each commit, and on the final commit of a branch, before a merge or a push:
@@ -47,6 +49,7 @@ The full checks run every test. They run in the background during the review of 
     gofmt -l .
     go vet ./...
     go test ./...
+    node --test 'internal/wiki/js/*.test.js'
     CGO_ENABLED=0 go build ./cmd/memcore
 
 A step that changes a helper of many tests, such as `run`, runs the full checks as its step checks.

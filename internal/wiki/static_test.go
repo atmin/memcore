@@ -38,7 +38,8 @@ func TestVendorHashes(t *testing.T) {
 }
 
 // TestNoInlineScript checks that the page holds no inline script, no handler and no inline style, which the
-// Content Security Policy would refuse. Each script loads from the server, with defer.
+// Content Security Policy would refuse. Each script loads from the server: a classic script with defer, or a module
+// script, which runs deferred by itself.
 func TestNoInlineScript(t *testing.T) {
 	data, err := static.ReadFile("static/index.html")
 	if err != nil {
@@ -49,8 +50,9 @@ func TestNoInlineScript(t *testing.T) {
 		if strings.TrimSpace(m[2]) != "" {
 			t.Errorf("index.html holds an inline script: %s", m[0])
 		}
-		if !regexp.MustCompile(`src="/-/static/[^"]+" defer`).MatchString(m[1]) {
-			t.Errorf("index.html loads a script that is not a file of the wiki with defer: %s", m[0])
+		attrs := strings.TrimSpace(m[1])
+		if !regexp.MustCompile(`^(src="/-/static/[^"]+" defer|type="module" src="/-/static/[^"]+")$`).MatchString(attrs) {
+			t.Errorf("index.html loads a script that is not a file of the wiki, with defer or as a module: %s", m[0])
 		}
 	}
 	for _, bad := range []*regexp.Regexp{regexp.MustCompile(`(?i)\son[a-z]+\s*=`), regexp.MustCompile(`(?i)\sstyle\s*=`), regexp.MustCompile(`(?i)<style`), regexp.MustCompile(`(?i)javascript:`), regexp.MustCompile(`(?i)(src|href)="(https?:)?//`)} {

@@ -43,6 +43,19 @@ type Backend interface {
 	Page(ctx context.Context, p string) (Page, error)
 	// Search returns each document that holds every word, without regard to case. A word may hold spaces.
 	Search(ctx context.Context, words []string) ([]Hit, error)
+	// Paths returns the path of each document that has a page, and of each level and topic folder, sorted.
+	Paths(ctx context.Context) ([]Path, error)
+}
+
+// Paths is the answer of /-/api/paths: every path that Cmd+K finds.
+type Paths struct {
+	Paths []Path `json:"paths"`
+}
+
+// Path is the path of a document or a folder, with no leading slash.
+type Path struct {
+	Path   string `json:"path"`
+	Folder bool   `json:"folder,omitempty"`
 }
 
 // Hits are the documents that a search found.
@@ -73,10 +86,11 @@ const (
 
 // Line is one line of the list of a folder: a document or a folder below it.
 type Line struct {
-	Kind string `json:"kind"` // the kind of the line in an index, such as memories or levels
-	Name string `json:"name"`
-	Path string `json:"path"` // the path of the document or the folder, with no leading slash
-	Text string `json:"text"` // the description
+	Kind   string `json:"kind"` // the kind of the line in an index, such as memories or levels
+	Name   string `json:"name"`
+	Path   string `json:"path"`             // the path of the document or the folder, with no leading slash
+	Text   string `json:"text"`             // the description
+	Folder bool   `json:"folder,omitempty"` // the line names a folder, not a document
 }
 
 // Server serves the wiki on loopback. It writes nothing.
@@ -221,6 +235,13 @@ func (s *Server) routes() http.Handler {
 			hits = []Hit{}
 		}
 		reply(w)(Hits{Hits: hits}, err)
+	})
+	mux.HandleFunc("GET "+Prefix+"api/paths", func(w http.ResponseWriter, r *http.Request) {
+		paths, err := s.Backend.Paths(r.Context())
+		if paths == nil {
+			paths = []Path{}
+		}
+		reply(w)(Paths{Paths: paths}, err)
 	})
 	mux.HandleFunc("GET "+Prefix+"version", func(w http.ResponseWriter, r *http.Request) {
 		reply(w)(Version{Version: s.Version, Store: s.Store}, nil)

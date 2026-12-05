@@ -6,7 +6,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/wiki"
 )
 
@@ -21,7 +23,10 @@ func wikiTree(t *testing.T) string {
 	writeT(t, tree, "work/notes/ideas/README.md", "---\nname: ideas\ndescription: Read when you have an idea.\n---\n\n# notes/ideas in ~/work\n")
 	writeT(t, tree, "work/notes/ideas/wiki.md", "---\nname: wiki\ndescription: \"Read when you think of the wiki.\"\n---\n\n# Wiki\n\nAn idea.\n")
 	writeT(t, tree, "memories/root.md", memoryText("root", "Read when you need the root.", "The root."))
-	writeT(t, tree, "tools/bin/helper.sh", "#!/bin/sh\necho help\n")
+	writeT(t, tree, "skills/check/SKILL.md", "---\nname: check\ndescription: \"Use when you check.\"\n---\n\n# Check\n")
+	writeT(t, tree, "skills/check/run.py", "print('check')\n")
+	writeT(t, tree, "skills/check/scripts/lint.sh", "#!/bin/sh\necho lint\n")
+	writeT(t, tree, "tools/bin/helper.sh", "#!/bin/sh\necho help\n[[ -f x ]] && [[fact]]\n")
 	importT(t, tree)
 	return dir
 }
@@ -29,24 +34,28 @@ func wikiTree(t *testing.T) string {
 func TestWikiBackend(t *testing.T) {
 	wikiTree(t)
 	tests := []struct {
-		name  string
-		path  string
-		kind  string
-		title string
-		text  string   // a text of the document
-		lines []string // the paths of the lines of the folder
+		name    string
+		path    string
+		kind    string
+		title   string
+		text    string   // a text of the document
+		lines   []string // the paths of the lines of the folder
+		folders []string // the paths of the lines that are folders
 	}{
-		{"a document", "work/memories/fact.md", wiki.KindDocument, "", "A fact.", nil},
-		{"a document in a topic folder", "work/notes/ideas/wiki.md", wiki.KindDocument, "", "An idea.", nil},
-		{"a level", "work", wiki.KindFolder, "~/work", "", []string{"work/memories/fact.md", "work/plans/build.md", "work/notes/ideas"}},
-		{"the index of a level", "work/README.md", wiki.KindFolder, "~/work", "", []string{"work/memories/fact.md", "work/plans/build.md", "work/notes/ideas"}},
-		{"a kind folder", "work/plans", wiki.KindFolder, "work/plans", "", []string{"work/plans/build.md"}},
-		{"a kind folder with a topic folder", "work/notes", wiki.KindFolder, "work/notes", "", []string{"work/notes/ideas"}},
-		{"a topic folder", "work/notes/ideas", wiki.KindFolder, "work/notes/ideas", "", []string{"work/notes/ideas/wiki.md"}},
-		{"the index of a topic folder", "work/notes/ideas/README.md", wiki.KindFolder, "work/notes/ideas", "", []string{"work/notes/ideas/wiki.md"}},
-		{"the root", "", wiki.KindFolder, "~", "", []string{"memories/root.md", "tools", "work"}},
-		{"a level with only a helper", "tools", wiki.KindFolder, "~/tools", "", nil},
-		{"a kind folder of the root", "memories", wiki.KindFolder, "memories", "", []string{"memories/root.md"}},
+		{"a document", "work/memories/fact.md", wiki.KindDocument, "", "A fact.", nil, nil},
+		{"a document in a topic folder", "work/notes/ideas/wiki.md", wiki.KindDocument, "", "An idea.", nil, nil},
+		{"a level", "work", wiki.KindFolder, "~/work", "", []string{"work/memories/fact.md", "work/plans/build.md", "work/notes/ideas"}, []string{"work/notes/ideas"}},
+		{"the index of a level", "work/README.md", wiki.KindFolder, "~/work", "", []string{"work/memories/fact.md", "work/plans/build.md", "work/notes/ideas"}, []string{"work/notes/ideas"}},
+		{"a kind folder", "work/plans", wiki.KindFolder, "work/plans", "", []string{"work/plans/build.md"}, nil},
+		{"a kind folder with a topic folder", "work/notes", wiki.KindFolder, "work/notes", "", []string{"work/notes/ideas"}, []string{"work/notes/ideas"}},
+		{"a topic folder", "work/notes/ideas", wiki.KindFolder, "work/notes/ideas", "", []string{"work/notes/ideas/wiki.md"}, nil},
+		{"the index of a topic folder", "work/notes/ideas/README.md", wiki.KindFolder, "work/notes/ideas", "", []string{"work/notes/ideas/wiki.md"}, nil},
+		{"the root", "", wiki.KindFolder, "~", "", []string{"memories/root.md", "skills/check/SKILL.md", "tools", "work"}, []string{"tools", "work"}},
+		{"a level with only a helper", "tools", wiki.KindFolder, "~/tools", "", nil, nil},
+		{"a kind folder of the root", "memories", wiki.KindFolder, "memories", "", []string{"memories/root.md"}, nil},
+		{"a bin folder with only a helper", "tools/bin", wiki.KindFolder, "tools/bin", "", []string{"tools/bin/helper.sh"}, nil},
+		{"a skill folder", "skills/check", wiki.KindFolder, "skills/check", "", []string{"skills/check/SKILL.md", "skills/check/run.py", "skills/check/scripts/lint.sh"}, nil},
+		{"a folder inside a skill folder", "skills/check/scripts", wiki.KindFolder, "skills/check/scripts", "", []string{"skills/check/scripts/lint.sh"}, nil},
 	}
 	b := WikiBackend()
 	for _, tt := range tests {
@@ -76,12 +85,33 @@ func TestWikiBackend(t *testing.T) {
 			if len(paths) != len(tt.lines) {
 				t.Errorf("the lines are %v, want %v", paths, tt.lines)
 			}
+			for _, l := range got.Lines {
+				if want := slices.Contains(tt.folders, l.Path); l.Folder != want {
+					t.Errorf("the line %s has folder %v, want %v", l.Path, l.Folder, want)
+				}
+			}
 		})
 	}
-	for _, p := range []string{"work/memories/missing.md", "missing", "work/plans/missing", "work/skills", "work/notes/missing", "../work", "/work", "work/", "-/x"} {
+	for _, p := range []string{"work/memories/missing.md", "missing", "work/plans/missing", "work/skills", "work/skills/missing", "skills/missing", "skills/check/missing", "skills/check/run.py/x", "work/bin", "work/notes/missing", "../work", "/work", "work/", "-/x"} {
 		if _, err := b.Page(context.Background(), p); !errors.Is(err, wiki.ErrNotFound) {
 			t.Errorf("the path %q gave %v, want wiki.ErrNotFound", p, err)
 		}
+	}
+}
+
+// TestWikiScriptText checks that a document whose path does not end in .md keeps its text: a [[name]] of a script
+// is code, not a link.
+func TestWikiScriptText(t *testing.T) {
+	wikiTree(t)
+	got, err := WikiBackend().Page(context.Background(), "tools/bin/helper.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Kind != wiki.KindDocument || !strings.Contains(got.Text, "echo help\n[[ -f x ]] && [[fact]]\n") {
+		t.Errorf("the text of the helper changed:\n%s", got.Text)
+	}
+	if strings.Contains(got.Text, "](") {
+		t.Errorf("the text of the helper holds a link:\n%s", got.Text)
 	}
 }
 
@@ -156,5 +186,85 @@ func TestWikiSearch(t *testing.T) {
 		if !slices.Equal(paths, want) {
 			t.Errorf("the search %q found %v, want %v", tt.words, paths, want)
 		}
+	}
+}
+
+func TestWikiPaths(t *testing.T) {
+	dir := wikiTree(t)
+	want := []wiki.Path{
+		{Path: "memories/root.md"},
+		{Path: "skills/check/SKILL.md"},
+		{Path: "skills/check/run.py"},
+		{Path: "skills/check/scripts/lint.sh"},
+		{Path: "tools", Folder: true},
+		{Path: "tools/bin/helper.sh"},
+		{Path: "work", Folder: true},
+		{Path: "work/memories/fact.md"},
+		{Path: "work/notes/ideas", Folder: true},
+		{Path: "work/notes/ideas/wiki.md"},
+		{Path: "work/plans/build.md"},
+	}
+	got, err := WikiBackend().Paths(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("the paths are\n%v, want\n%v", got, want)
+	}
+	// A forgotten document and a purged body leave the list, as their pages fail.
+	if out, err := run(t, t.TempDir(), "", "forget", "work/memories/fact.md", "--reason", "A test."); err != nil {
+		t.Fatalf("forget: %v\n%s", err, out)
+	}
+	st, err := sqlstore.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Purge(headOf(t, dir, "work", "plan", "build").Body, time.Now().UnixNano()); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	st.Close()
+	got, err = WikiBackend().Paths(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range got {
+		if p.Path == "work/memories/fact.md" || p.Path == "work/plans/build.md" {
+			t.Errorf("the paths hold %s, which has no page", p.Path)
+		}
+	}
+	for _, p := range []string{"work/memories/fact.md", "work/plans/build.md"} {
+		if _, err := WikiBackend().Page(context.Background(), p); err == nil {
+			t.Errorf("the page of %s does not fail", p)
+		}
+	}
+}
+
+// TestWikiPathsSkipATwin checks that a path that two documents hold leaves the list, as its page names neither.
+func TestWikiPathsSkipATwin(t *testing.T) {
+	dir := wikiTree(t)
+	st, err := sqlstore.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "memory", Name: "fact", Body: []byte(memoryText("fact", "Read when you need a twin.", "A twin."))})
+	st.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WikiBackend().Page(context.Background(), "work/memories/fact.md"); !errors.Is(err, wiki.ErrNotFound) {
+		t.Fatalf("the page of a path of two documents gave %v, want wiki.ErrNotFound", err)
+	}
+	got, err := WikiBackend().Paths(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range got {
+		if p.Path == "work/memories/fact.md" {
+			t.Errorf("the paths hold work/memories/fact.md, which two documents hold")
+		}
+	}
+	if !slices.Contains(got, wiki.Path{Path: "work", Folder: true}) {
+		t.Errorf("the paths lack the level work: %v", got)
 	}
 }

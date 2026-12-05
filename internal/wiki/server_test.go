@@ -33,6 +33,17 @@ func (b fakeBackend) Search(_ context.Context, words []string) ([]Hit, error) {
 	return hits, nil
 }
 
+func (b fakeBackend) Paths(_ context.Context) ([]Path, error) {
+	var out []Path
+	for p, pg := range b.pages {
+		if p != "" {
+			out = append(out, Path{Path: p, Folder: pg.Kind == KindFolder})
+		}
+	}
+	slices.SortFunc(out, func(a, b Path) int { return strings.Compare(a.Path, b.Path) })
+	return out, nil
+}
+
 func (b fakeBackend) Page(_ context.Context, p string) (Page, error) {
 	pg, ok := b.pages[p]
 	if !ok {
@@ -203,7 +214,7 @@ func get(t *testing.T, s *Server, target string) *httptest.ResponseRecorder {
 // wantPage checks that an answer is the page of the wiki.
 func wantPage(t *testing.T, w *httptest.ResponseRecorder) {
 	t.Helper()
-	if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") || !strings.Contains(w.Body.String(), `<script src="/-/static/wiki.js" defer></script>`) {
+	if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") || !strings.Contains(w.Body.String(), `<script type="module" src="/-/static/wiki.js"></script>`) {
 		t.Errorf("the answer is no page of the wiki: %d %s\n%s", w.Code, w.Header().Get("Content-Type"), w.Body)
 	}
 }
@@ -223,7 +234,7 @@ func wantJSON(t *testing.T, w *httptest.ResponseRecorder) Page {
 
 var testPages = map[string]Page{
 	"":                           {Path: "", Kind: KindFolder, Title: "~", Lines: []Line{{Kind: "levels", Name: "work", Path: "work", Text: "Read when you work."}}},
-	"work":                       {Path: "work", Kind: KindFolder, Title: "~/work", Lines: []Line{{Kind: "memories", Name: "fact", Path: "work/memories/fact.md", Text: "Read when you need a fact."}}},
+	"work":                       {Path: "work", Kind: KindFolder, Title: "~/work", Lines: []Line{{Kind: "memories", Name: "fact", Path: "work/memories/fact.md", Text: "Read when you need a fact."}, {Kind: "notes", Name: "ideas/", Path: "work/notes/ideas", Folder: true}}},
 	"work/memories":              {Path: "work/memories", Kind: KindFolder, Title: "work/memories", Lines: []Line{{Kind: "memories", Name: "fact", Path: "work/memories/fact.md"}}},
 	"work/memories/fact.md":      {Path: "work/memories/fact.md", Kind: KindDocument, Text: "---\nname: fact\n---\n\nA fact.\n"},
 	"work/notes/a b/c d.md":      {Path: "work/notes/a b/c d.md", Kind: KindDocument, Text: "A note.\n"},
@@ -254,9 +265,15 @@ func TestDocument(t *testing.T) {
 		t.Errorf("a missing document got %d, want 404", w.Code)
 	}
 	// The page and its files come from the server itself, under the reserved prefix.
-	for _, f := range []string{"/-/static/wiki.js", "/-/static/wiki.css", "/-/static/icon.svg", "/-/static/vendor/marked.umd.js", "/-/static/vendor/purify.min.js"} {
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/wiki.css", "/-/static/icon.svg", "/-/static/vendor/marked.umd.js", "/-/static/vendor/purify.min.js"} {
 		if w := get(t, s, f); w.Code != 200 {
 			t.Errorf("%s got %d, want 200", f, w.Code)
+		}
+	}
+	// A browser runs a module script only with the type of JavaScript.
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js"} {
+		if ct := get(t, s, f).Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+			t.Errorf("%s has the type %q, want text/javascript", f, ct)
 		}
 	}
 	for _, f := range []string{"/-/", "/-", "/-/nothing", "/-/static/missing.js"} {
@@ -271,9 +288,14 @@ func TestFolder(t *testing.T) {
 	for _, target := range []string{"/work", "/work/", "/work/memories", "/work/notes/ideas/"} {
 		wantPage(t, get(t, s, target))
 	}
-	got := wantJSON(t, get(t, s, "/-/api/page?path=work"))
-	if got.Kind != KindFolder || got.Title != "~/work" || len(got.Lines) != 1 || got.Lines[0].Path != "work/memories/fact.md" {
-		t.Errorf("the content of work is %+v, want the folder with its line", got)
+	w := get(t, s, "/-/api/page?path=work")
+	got := wantJSON(t, w)
+	if got.Kind != KindFolder || got.Title != "~/work" || len(got.Lines) != 2 || got.Lines[0].Path != "work/memories/fact.md" {
+		t.Errorf("the content of work is %+v, want the folder with its lines", got)
+	}
+	// A line of a folder says so, and a line of a document leaves the mark out.
+	if body := w.Body.String(); strings.Count(body, `"folder":true`) != 1 || strings.Contains(body, `"folder":false`) {
+		t.Errorf("the JSON of work marks its folder lines wrong: %s", body)
 	}
 }
 
@@ -361,5 +383,43 @@ func TestVersion(t *testing.T) {
 	want := `{"version":"memcore v1.2.3 (abcdef0)","store":"0123456789abcdef"}`
 	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != want {
 		t.Errorf("GET /-/version = %d %s, want 200 %s", w.Code, w.Body.String(), want)
+	}
+}
+
+func TestPaths(t *testing.T) {
+	s := testServer(fakeBackend{pages: testPages})
+	w := get(t, s, "/-/api/paths")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("the paths got %d %s", w.Code, w.Body)
+	}
+	var got Paths
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Paths) != len(testPages)-1 {
+		t.Errorf("the answer lists %d paths, want %d: %s", len(got.Paths), len(testPages)-1, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), `{"path":"work","folder":true}`) || !strings.Contains(w.Body.String(), `{"path":"work/memories/fact.md"}`) {
+		t.Errorf("the answer marks the folders wrong: %s", w.Body)
+	}
+	// An empty store lists no path, as an empty list.
+	if w := get(t, testServer(fakeBackend{}), "/-/api/paths"); !strings.Contains(w.Body.String(), `"paths":[]`) {
+		t.Errorf("an empty store got %s", w.Body)
+	}
+	// The rules of every answer hold for the paths too.
+	for _, tt := range []struct {
+		site string
+		want int
+	}{{"same-origin", 200}, {"cross-site", 403}, {"same-site", 403}} {
+		r := httptest.NewRequest("GET", "http://localhost:6362/-/api/paths", nil)
+		r.Host = "localhost:6362"
+		r.Header.Set("Sec-Fetch-Site", tt.site)
+		r.Header.Set("Sec-Fetch-Mode", "cors")
+		r.Header.Set("Sec-Fetch-Dest", "empty")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != tt.want || w.Header().Get("Content-Security-Policy") != CSP || w.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Errorf("a fetch of the paths from %s got %d, want %d, with the headers of the design", tt.site, w.Code, tt.want)
+		}
 	}
 }

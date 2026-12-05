@@ -1,6 +1,7 @@
 // Command wiki-check serves a store with a hostile document in the wiki, for a check by hand in a browser. No test
 // of Go runs a browser, so a person checks that the page runs no script of a document, loads no remote image, and
-// opens the right page for a relative link, a [[name]] link and a link of the scheme memcore.
+// opens the right page for a relative link, a [[name]] link and a link of the scheme memcore. The person also checks
+// a script as text, the menus of the crumbs and the box of Cmd+K.
 //
 //	go run ./scripts/wiki-check
 //
@@ -21,17 +22,21 @@ import (
 	"github.com/atmin/memcore/internal/wiki"
 )
 
-// fixture holds the memories of the level work that the check writes.
-var fixture = []struct{ name, text string }{
-	{"fact", `---
+// fixture holds the documents that the check writes: memories, a script, a topic folder of notes with a note, and
+// a memory of a second level below work.
+var fixture = []struct {
+	level, kind, name, text string
+	exec                    bool
+}{
+	{"work", "memory", "fact", `---
 name: fact
 description: "Read when you need a fact of the check."
 type: reference
 ---
 
 A fact. The links of the hostile document lead here.
-`},
-	{"hostile", `---
+`, false},
+	{"work", "memory", "hostile", `---
 name: hostile
 description: "Read when you check the wiki against a hostile document."
 type: reference
@@ -56,7 +61,34 @@ A name link: [[fact]].
 [a link of the scheme](memcore:///work/memories/fact.md)
 
 [the start page of the scheme](memcore://app)
-`},
+`, false},
+	{"work", "script", "run.sh", `#!/bin/sh
+# A script of the check. The wiki shows it as text, not as Markdown.
+[[ -f x ]] && [[fact]]
+echo "<b>not bold</b>"
+`, true},
+	{"work", "topic", "notes/ideas", `---
+name: ideas
+description: "Read when you have an idea for the check."
+---
+
+# notes/ideas in ~/work
+`, false},
+	{"work", "note", "ideas/menus", `---
+name: menus
+description: "Read when you check the menus of the crumbs."
+---
+
+A note in a topic folder.
+`, false},
+	{"work/app", "memory", "user", `---
+name: user
+description: "Read when you need the user of the app."
+type: user
+---
+
+A memory of a second level.
+`, false},
 }
 
 func main() {
@@ -80,7 +112,7 @@ func run() error {
 		return err
 	}
 	for _, f := range fixture {
-		if _, err := st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "memory", Name: f.name, Body: []byte(f.text)}); err != nil {
+		if _, err := st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: f.level, Kind: f.kind, Name: f.name, Exec: f.exec, Body: []byte(f.text)}); err != nil {
 			st.Close()
 			return fmt.Errorf("write the fixture: %w", err)
 		}
@@ -110,6 +142,24 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 8. The foot of the page shows memcore:///work/memories/hostile.md. A plain click on it reloads the page in the
    same tab, and a drag of it to the bookmarks bar keeps memcore:///work/memories/hostile.md.
 9. %[1]s/work shows the folder, with the memories fact and hostile.
+10. %[1]s/work/bin/run.sh shows the script as plain text, in one box, after two lines that say that it waits
+    for an accept. The line #!/bin/sh is no heading, [[ -f x ]] && [[fact]] stays as it is with no link, and
+    <b>not bold</b> shows its tags.
+11. Open %[1]s/work/notes/ideas/menus.md. The path at the top shows ~ / work / notes / ideas / menus.md, and
+    menus.md is plain text. A click on ideas opens a menu under it: its first row ideas/ opens
+    %[1]s/work/notes/ideas, and the row menus.md follows.
+12. A click on work opens its menu. A click on the triangle of ideas/ opens the folder in place, indented, and a
+    second click closes it. A click outside the menu closes it.
+13. With a menu open, Down and Up move the selection, Right opens a folder and then moves into it, Left closes it
+    and then moves to its parent, Enter opens the selected row, and Escape closes the menu and puts the focus back
+    on its crumb. Tab to a crumb and press Enter or Down to open its menu from the keys.
+14. %[1]s/work ends its path with ›. A click on it opens a menu of the folders below work only: app and ideas/.
+15. Press Cmd+K on macOS, or Ctrl+K on another system, also in Firefox. A box opens with a hint. Type idm: the
+    first row is work/notes/ideas/menus.md, with i, d and m in bold. Down and Up move the selection.
+16. In the box, type wo, select work/notes/ideas/ with Down, and press Enter: the folder opens. Open the box again,
+    type menus, and press Enter: the note opens.
+17. Escape closes the box, and so does a click outside it. Tab keeps the focus in the box. Cmd+P on macOS, or
+    Ctrl+P on another system, still opens the print dialog of the browser.
 
 Ctrl-C ends the check.
 `, base)

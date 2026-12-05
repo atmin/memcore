@@ -1,0 +1,175 @@
+// The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank } from "../static/nav.js";
+
+test("pathOf", () => {
+  const cases = [
+    ["/", ""],
+    ["", ""],
+    ["/work/memories/fact.md", "work/memories/fact.md"],
+    ["//work/", "work"],
+    ["/work/notes/ideas/", "work/notes/ideas"],
+    ["/a%20b/c%20d.md", "a b/c d.md"],
+    ["/c%23%3F%25/memories/sharp.md", "c#?%/memories/sharp.md"],
+    ["/broken%E0%A4%A", "broken%E0%A4%A"],
+    ["/100%/x", "100%/x"],
+  ];
+  for (const [input, want] of cases) assert.equal(pathOf(input), want, input);
+});
+
+test("hrefOf", () => {
+  const cases = [
+    ["", "/"],
+    ["work/memories/fact.md", "/work/memories/fact.md"],
+    ["a b/c d.md", "/a%20b/c%20d.md"],
+    ["c#/memories/x.md", "/c%23/memories/x.md"],
+    ["100%/x", "/100%25/x"],
+    ["what?/x", "/what%3F/x"],
+  ];
+  for (const [input, want] of cases) assert.equal(hrefOf(input), want, input);
+});
+
+test("schemeOf", () => {
+  const cases = [
+    ["", "memcore:///"],
+    ["work/memories/fact.md", "memcore:///work/memories/fact.md"],
+    ["a b/c#.md", "memcore:///a%20b/c%23.md"],
+  ];
+  for (const [input, want] of cases) assert.equal(schemeOf(input), want, input);
+});
+
+test("hrefOf and pathOf invert each other", () => {
+  for (const p of ["", "work", "a b/c d.md", "c#?%/memories/sharp.md"]) assert.equal(pathOf(hrefOf(p)), p, p);
+});
+
+test("httpHref", () => {
+  const cases = [
+    ["memcore:///work/memories/fact.md", "/work/memories/fact.md"],
+    ["memcore:///", "/"],
+    ["memcore://", "/"],
+    ["MEMCORE:///x.md", "/x.md"],
+    ["memcore:///x.md?a=b#c", "/x.md"],
+    ["memcore://app", "/"],
+    ["memcore://app/", "/"],
+    ["memcore://APP/search", "/-/search"],
+    ["memcore://app/search", "/-/search"],
+    ["memcore://evil.example/x", null],
+    ["memcore://localhost/x", null],
+    ["https://example.com/", null],
+    ["/work/memories/fact.md", null],
+    ["fact.md", null],
+    ["", null],
+  ];
+  for (const [input, want] of cases) assert.equal(httpHref(input), want, input);
+});
+
+test("isMarkdown", () => {
+  const cases = [
+    ["a.md", true],
+    ["work/memories/fact.md", true],
+    ["skills/x/SKILL.md", true],
+    ["bin/run", false],
+    ["bin/run.sh", false],
+    ["skills/x/tool.py", false],
+    ["notes/a.md.txt", false],
+    ["", false],
+  ];
+  for (const [input, want] of cases) assert.equal(isMarkdown(input), want, input);
+});
+
+// A tree for the tests: the folder a holds the folder a/b and the document a/x.md, and a/b holds a/b/y.md.
+function sampleTree() {
+  const y = { path: "a/b/y.md", name: "y.md", folder: false };
+  const b = { path: "a/b", name: "b/", folder: true, children: [y] };
+  const x = { path: "a/x.md", name: "x.md", folder: false };
+  const a = { path: "a", name: "a", folder: true, children: [b, x] };
+  const z = { path: "z.md", name: "z.md", folder: false };
+  const lazy = { path: "c", name: "c", folder: true };
+  return [a, z, lazy];
+}
+
+const shape = (rows) => rows.map((r) => `${r.depth}:${r.node.path}`);
+
+test("visibleRows", () => {
+  const cases = [
+    ["a closed folder", [], ["0:a", "0:z.md", "0:c"]],
+    ["an open folder", ["a"], ["0:a", "1:a/b", "1:a/x.md", "0:z.md", "0:c"]],
+    ["a folder inside an open folder", ["a", "a/b"], ["0:a", "1:a/b", "2:a/b/y.md", "1:a/x.md", "0:z.md", "0:c"]],
+    ["an open folder inside a closed one", ["a/b"], ["0:a", "0:z.md", "0:c"]],
+    ["an open folder that has not loaded", ["c"], ["0:a", "0:z.md", "0:c"]],
+  ];
+  for (const [name, open, want] of cases) assert.deepEqual(shape(visibleRows(sampleTree(), new Set(open))), want, name);
+});
+
+test("treeKey", () => {
+  // The rows with a and a/b open: 0:a 1:a/b 2:a/b/y.md 1:a/x.md 0:z.md 0:c
+  const open = new Set(["a", "a/b"]);
+  const rows = visibleRows(sampleTree(), open);
+  const closed = new Set();
+  const rowsClosed = visibleRows(sampleTree(), closed);
+  const cases = [
+    ["Down at the first row", rows, open, 0, "ArrowDown", { index: 1 }],
+    ["Down at the last row", rows, open, 5, "ArrowDown", { index: 5 }],
+    ["Up at the first row", rows, open, 0, "ArrowUp", { index: 0 }],
+    ["Up at the last row", rows, open, 5, "ArrowUp", { index: 4 }],
+    ["Right on a closed folder", rowsClosed, closed, 0, "ArrowRight", { index: 0, open: "a" }],
+    ["Right on an open folder", rows, open, 0, "ArrowRight", { index: 1 }],
+    ["Right on a folder that has not loaded", rows, open, 5, "ArrowRight", { index: 5, open: "c" }],
+    ["Right on a document", rows, open, 4, "ArrowRight", { index: 4 }],
+    ["Left on an open folder", rows, open, 1, "ArrowLeft", { index: 1, close: "a/b" }],
+    ["Left on a closed folder at the top", rowsClosed, closed, 0, "ArrowLeft", { index: 0 }],
+    ["Left on a document", rows, open, 2, "ArrowLeft", { index: 1 }],
+    ["Left on a document at the top", rows, open, 4, "ArrowLeft", { index: 4 }],
+    ["Enter on a folder", rows, open, 1, "Enter", { index: 1, activate: true }],
+    ["Enter on a document", rows, open, 3, "Enter", { index: 3, activate: true }],
+    ["another key", rows, open, 0, "a", null],
+  ];
+  for (const [name, rs, op, index, key, want] of cases) assert.deepEqual(treeKey(rs, index, key, op), want, name);
+  assert.equal(treeKey([], 0, "ArrowDown", open), null, "no rows");
+});
+
+test("reselect", () => {
+  const tree = sampleTree();
+  const before = visibleRows(tree, new Set(["a"])); // 0:a 1:a/b 1:a/x.md 0:z.md 0:c
+  const after = visibleRows(tree, new Set(["a", "a/b"])); // 0:a 1:a/b 2:a/b/y.md 1:a/x.md 0:z.md 0:c
+  const cases = [
+    ["a row below a folder that loads", before, 2, after, 3],
+    ["a row above it", before, 0, after, 0],
+    ["the folder itself", before, 1, after, 1],
+    ["a row that left", after, 2, before, 1],
+    ["a row that left at the end", after, 5, after.slice(0, 2), 1],
+    ["no rows", before, 0, [], 0],
+  ];
+  for (const [name, old, index, rows, want] of cases) assert.equal(reselect(old, index, rows), want, name);
+});
+
+test("fuzzyScore", () => {
+  const cases = [
+    ["no match", "xyz", "work/memories/fact.md", null],
+    ["letters out of order", "tcaf", "fact.md", null],
+    ["a match in order", "fct", "fact.md", [0, 2, 3]],
+    ["case", "FACT", "work/Fact.md", [5, 6, 7, 8]],
+    ["a space in the query", "f act", "fact.md", [0, 1, 2, 3]],
+    ["the start of a part wins over an earlier letter", "wu", "awful/wiki-ux.md", [6, 11]],
+    ["letters that follow each other win", "ab", "a-xb/ab", [5, 6]],
+  ];
+  for (const [name, q, p, want] of cases) {
+    const got = fuzzyScore(q, p);
+    assert.deepEqual(got && got.positions, want, name);
+  }
+  assert.deepEqual(fuzzyScore("", "a.md"), { score: 0, positions: [] }, "an empty query");
+  assert.ok(fuzzyScore("fact", "memories/fact.md").score > fuzzyScore("fact", "memories/factory/a.md").score, "the last part");
+});
+
+test("fuzzyRank", () => {
+  const order = (q, paths, limit = 20) => fuzzyRank(q, paths, limit).map((m) => m.path);
+  assert.deepEqual(order("wux", ["wiki/ux-old/a.md", "notes/ideas/wiki-ux.md", "work/x.md"]), ["notes/ideas/wiki-ux.md", "wiki/ux-old/a.md"], "wux");
+  assert.deepEqual(order("fact", ["memories/factory/a.md", "memories/fact.md"]), ["memories/fact.md", "memories/factory/a.md"], "fact");
+  assert.deepEqual(order("a", ["a.md", "b/a.md", "c/a.md", "d/a.md"], 2), ["a.md", "b/a.md"], "the limit");
+  assert.deepEqual(order("x", ["b/x.md", "a/x.md", "aa/x.md"]), ["a/x.md", "b/x.md", "aa/x.md"], "a tie goes to the shorter path, then the alphabet");
+  assert.deepEqual(order("", ["a.md"]), [], "an empty query");
+  assert.deepEqual(order("  ", ["a.md"]), [], "a query of spaces");
+  const [m] = fuzzyRank("work", [{ path: "work", folder: true }], 20);
+  assert.deepEqual(m, { path: "work", folder: true, score: m.score, positions: [0, 1, 2, 3] }, "a folder keeps its mark");
+});

@@ -1,8 +1,10 @@
-"use strict";
-
 // The page of the wiki. It reads the path of its own address, asks the server for the content of that path, and
-// renders it. A document is Markdown: marked renders it, the renderer escapes raw HTML, and DOMPurify cleans the
-// result. The Content Security Policy of the server stops any script that passes the cleaning.
+// renders it. A document whose path ends in .md is Markdown: marked renders it, the renderer escapes raw HTML, and
+// DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
+// Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
+// vendored scripts with defer, and nav.js holds its pure functions.
+import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyRank } from "./nav.js";
+
 (function () {
   const main = document.getElementById("main");
 
@@ -15,35 +17,6 @@
   }
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-
-  // pathOf returns the path of the store in an address of the wiki: no leading or trailing slash, "" for the root.
-  function pathOf(pathname) {
-    let p = pathname;
-    try {
-      p = decodeURIComponent(p);
-    } catch (e) {
-      // a broken escape stays as it is
-    }
-    return p.replace(/^\/+/, "").replace(/\/+$/, "");
-  }
-
-  // hrefOf returns the HTTP address of a path of the store.
-  const hrefOf = (p) => "/" + p.split("/").map(encodeURIComponent).join("/");
-
-  // schemeOf returns the address of the scheme memcore of a path of the store.
-  const schemeOf = (p) => "memcore:///" + p.split("/").map(encodeURIComponent).join("/");
-
-  // httpHref returns the HTTP address of a link of the scheme memcore, or null for every other link. The empty host
-  // names a document, and the host app names memcore itself, under the reserved prefix /-/.
-  function httpHref(href) {
-    const m = /^memcore:\/\/([^/?#]*)(\/[^?#]*)?/i.exec(href);
-    if (!m) return null;
-    const host = m[1].toLowerCase();
-    const rest = (m[2] || "/").replace(/^\/+/, "");
-    if (host === "") return "/" + rest;
-    if (host === "app") return rest ? "/-/" + rest : "/";
-    return null;
-  }
 
   marked.use({
     gfm: true,
@@ -155,15 +128,334 @@
     return box;
   }
 
-  // crumbs shows the path as links to each folder above it.
-  function crumbs(p) {
+  // loadPage asks the server for the content at the path p. It returns { page }, or { error } with the cause as
+  // the page shows it.
+  async function loadPage(p) {
+    let resp;
+    try {
+      resp = await fetch("/-/api/page?path=" + encodeURIComponent(p));
+    } catch (e) {
+      return { error: "The wiki does not answer: memcore ui starts it." };
+    }
+    if (resp.status === 404) return { error: `No document and no folder at ${p}.` };
+    if (!resp.ok) return { error: `The wiki failed: ${await resp.text()}` };
+    return { page: await resp.json() };
+  }
+
+  // nodesOf returns the nodes of a tree for the lines of a folder.
+  const nodesOf = (lines) => (lines || []).map((l) => ({ path: l.path, name: l.name, folder: !!l.folder }));
+
+  // loadChildren loads the lines of the folder of node once. A folder whose page fails gets one row with the cause.
+  async function loadChildren(node) {
+    if (node.children || node.loading) return;
+    node.loading = true;
+    const { page, error } = await loadPage(node.path);
+    node.loading = false;
+    node.children = error ? [{ path: node.path + "/", name: error, error: true }] : nodesOf(page.lines);
+  }
+
+  // menu is the open menu of a crumb: { box, anchor }, or null.
+  let menu = null;
+  let rowIds = 0;
+
+  function closeMenu(focusAnchor) {
+    if (!menu) return;
+    const { box, anchor } = menu;
+    menu = null;
+    box.remove();
+    anchor.setAttribute("aria-expanded", "false");
+    document.removeEventListener("mousedown", outside, true);
+    if (focusAnchor) anchor.focus();
+  }
+
+  function outside(e) {
+    if (menu && !menu.box.contains(e.target) && !menu.anchor.contains(e.target)) closeMenu(false);
+  }
+
+  // openMenu opens a tree under the crumb anchor, with the nodes that load gives. A click on the crumb of an open
+  // menu closes it.
+  async function openMenu(anchor, load) {
+    if (menu && menu.anchor === anchor) {
+      closeMenu(true);
+      return;
+    }
+    closeMenu(false);
+    const box = el("div", { class: "menu", role: "tree", tabindex: "-1", "aria-label": anchor.textContent });
+    const r = anchor.getBoundingClientRect();
+    box.style.left = Math.max(0, Math.min(r.left, window.innerWidth - 320)) + "px";
+    box.style.top = r.bottom + 4 + "px";
+    const state = { tree: [], open: new Set(), index: 0, rows: [] };
+    menu = { box, anchor };
+    anchor.setAttribute("aria-expanded", "true");
+    document.body.append(box);
+    document.addEventListener("mousedown", outside, true);
+    box.append(el("div", { class: "row muted" }, "Loading."));
+    box.focus();
+
+    const render = () => {
+      const old = state.rows;
+      state.rows = visibleRows(state.tree, state.open);
+      state.index = reselect(old, state.index, state.rows);
+      box.replaceChildren(...state.rows.map((row, i) => rowOf(row, i)));
+      const sel = box.children[state.index];
+      if (sel) {
+        box.setAttribute("aria-activedescendant", sel.id);
+        sel.scrollIntoView({ block: "nearest" });
+      }
+    };
+    const toggle = async (node) => {
+      if (state.open.has(node.path)) {
+        state.open.delete(node.path);
+        render();
+        return;
+      }
+      state.open.add(node.path);
+      if (!node.children) {
+        render();
+        await loadChildren(node);
+      }
+      if (menu && menu.box === box) render();
+    };
+    const rowOf = (row, i) => {
+      const { node, depth } = row;
+      const isOpen = node.folder && state.open.has(node.path);
+      const attrs = { class: "row", role: "treeitem", id: "tree-row-" + rowIds++, "aria-level": String(depth + 1), "aria-selected": String(i === state.index) };
+      if (node.folder) attrs["aria-expanded"] = String(isOpen);
+      if (node.error) attrs.class += " muted";
+      const twisty = el("span", { class: isOpen ? "twisty open" : "twisty", "aria-hidden": "true" }, node.folder ? "›" : "");
+      if (node.folder) {
+        twisty.addEventListener("click", (e) => {
+          e.preventDefault();
+          state.index = i;
+          toggle(node);
+        });
+      }
+      const name = node.error ? el("span", {}, node.name) : el("a", { href: hrefOf(node.path), tabindex: "-1" }, node.name);
+      const line = el("div", attrs, twisty, name);
+      line.style.paddingLeft = 6 + depth * 16 + "px";
+      if (node.folder && isOpen && node.loading) line.append(el("span", { class: "muted" }, " Loading."));
+      line.addEventListener("mousedown", () => {
+        state.index = i;
+        for (const c of box.children) c.setAttribute("aria-selected", String(c === line));
+        box.setAttribute("aria-activedescendant", line.id);
+      });
+      return line;
+    };
+
+    box.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMenu(true);
+        return;
+      }
+      if (e.key === "Tab") {
+        closeMenu(false);
+        return;
+      }
+      const act = treeKey(state.rows, state.index, e.key, state.open);
+      if (!act) return;
+      e.preventDefault();
+      state.index = act.index;
+      const node = state.rows[act.index] && state.rows[act.index].node;
+      if (act.activate) {
+        if (node && !node.error) location.assign(hrefOf(node.path));
+        return;
+      }
+      if (act.open || act.close) toggle(node);
+      else render();
+    });
+
+    state.tree = await load();
+    if (menu && menu.box === box) render();
+  }
+
+  // crumbButton returns a crumb that opens a tree of the folder p: its first row opens the page of the folder, and
+  // the lines of the folder follow.
+  function crumbButton(text, p) {
+    const b = el("button", { type: "button", class: "crumb", "aria-haspopup": "tree", "aria-expanded": "false" }, text);
+    const load = async () => {
+      const self = { path: p, name: p ? p.split("/").pop() + "/" : "~", self: true };
+      const { page, error } = await loadPage(p);
+      if (error) return [self, { path: p + "/", name: error, error: true }];
+      return [self, ...nodesOf(page.lines)];
+    };
+    b.addEventListener("click", () => openMenu(b, load));
+    b.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" && !menu) {
+        e.preventDefault();
+        openMenu(b, load);
+      }
+    });
+    return b;
+  }
+
+  // crumbs shows the path as a crumb for each folder above it, and the name of a document as text.
+  function crumbs(p, isDocument) {
+    closeMenu(false);
     const nav = document.getElementById("crumbs");
-    nav.replaceChildren(el("a", { href: "/" }, "~"));
+    nav.replaceChildren(crumbButton("~", ""));
     const parts = p ? p.split("/") : [];
     parts.forEach((part, i) => {
-      nav.append(" / ", el("a", { href: hrefOf(parts.slice(0, i + 1).join("/")) }, part));
+      const sub = parts.slice(0, i + 1).join("/");
+      nav.append(el("span", { class: "sep" }, "/"), isDocument && i === parts.length - 1 ? el("span", { class: "leaf" }, part) : crumbButton(part, sub));
     });
   }
+
+  // moreCrumb adds a last crumb › to the folder page, when its lines hold a folder. It opens a tree of those
+  // folders only.
+  function moreCrumb(page) {
+    const folders = nodesOf(page.lines).filter((n) => n.folder);
+    if (!folders.length) return;
+    const b = el("button", { type: "button", class: "crumb more", "aria-haspopup": "tree", "aria-expanded": "false", "aria-label": "Folders below" }, "›");
+    b.addEventListener("click", () => openMenu(b, async () => folders));
+    document.getElementById("crumbs").append(b);
+  }
+
+  // isMac reports whether the page runs on macOS or iOS, where Cmd+K opens the box. Other systems use Ctrl+K.
+  function isMac() {
+    const p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+    return /mac|iphone|ipad/i.test(p);
+  }
+
+  // finder is the open box of Cmd+K: { back, input, before }, or null.
+  let finder = null;
+
+  // closeFinder closes the box, and gives the focus back to the element that had it, unless the focus moved on.
+  function closeFinder(focusBefore = true) {
+    if (!finder) return;
+    const { back, before } = finder;
+    finder = null;
+    back.remove();
+    if (focusBefore && before && before.isConnected) before.focus();
+  }
+
+  // marked returns the path as text, with the matched letters in bold.
+  function markedPath(path, positions) {
+    const out = [];
+    const at = new Set(positions);
+    let run = "";
+    let bold = false;
+    for (let i = 0; i <= path.length; i++) {
+      const b = at.has(i);
+      if (i === path.length || b !== bold) {
+        if (run) out.push(bold ? el("b", {}, run) : run);
+        run = "";
+        bold = b;
+      }
+      if (i < path.length) run += path[i];
+    }
+    return out;
+  }
+
+  // openFinder opens the box that finds a document or a folder by a fuzzy match of its path. It asks for the paths
+  // once for each opening, and shows the best 20 matches as the person types.
+  async function openFinder() {
+    if (finder) {
+      finder.input.select();
+      return;
+    }
+    closeMenu(false);
+    const input = el("input", { type: "text", class: "finder-input", placeholder: "Go to a document or a folder", "aria-label": "Go to a document or a folder", autocomplete: "off", spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "finder-list", "aria-autocomplete": "list" });
+    const list = el("ul", { id: "finder-list", class: "finder-list", role: "listbox", "aria-label": "Paths" });
+    const note = el("p", { class: "finder-note muted" });
+    const box = el("div", { class: "finder", role: "dialog", "aria-modal": "true", "aria-label": "Go to" }, input, note, list);
+    const back = el("div", { class: "finder-back" }, box);
+    finder = { back, input, before: document.activeElement };
+    document.body.append(back);
+    input.focus();
+
+    let paths = null;
+    let failure = "";
+    let matches = [];
+    let index = 0;
+    const show = () => {
+      list.replaceChildren();
+      matches = [];
+      input.removeAttribute("aria-activedescendant");
+      const q = input.value;
+      if (failure) {
+        note.textContent = failure;
+        return;
+      }
+      if (!q.trim()) {
+        note.textContent = "Type letters of a path in order, such as wux for notes/ideas/wiki-ux.md.";
+        return;
+      }
+      if (paths === null) {
+        note.textContent = "Loading.";
+        return;
+      }
+      matches = fuzzyRank(q, paths, 20);
+      index = Math.min(index, Math.max(0, matches.length - 1));
+      note.textContent = matches.length ? "" : "No match";
+      list.append(...matches.map((m, i) => {
+        const a = el("a", { href: hrefOf(m.path), tabindex: "-1" }, markedPath(m.path, m.positions), m.folder ? "/" : "");
+        return el("li", { id: "finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
+      }));
+      const sel = list.children[index];
+      if (sel) {
+        input.setAttribute("aria-activedescendant", sel.id);
+        sel.scrollIntoView({ block: "nearest" });
+      }
+    };
+    input.addEventListener("input", () => {
+      index = 0;
+      show();
+    });
+    input.addEventListener("keydown", (e) => {
+      switch (e.key) {
+        case "ArrowDown":
+          index = Math.min(index + 1, Math.max(0, matches.length - 1));
+          break;
+        case "ArrowUp":
+          index = Math.max(index - 1, 0);
+          break;
+        case "Enter":
+          if (matches[index]) location.assign(hrefOf(matches[index].path));
+          break;
+        case "Escape":
+          closeFinder();
+          break;
+        case "Tab":
+          // The box is modal, and its input holds the focus.
+          break;
+        default:
+          return;
+      }
+      e.preventDefault();
+      if (finder && finder.back === back && e.key !== "Enter") show();
+    });
+    // The focus never stays behind the box: when it moves to an element outside the box, the box closes. A blur of
+    // the window keeps the box.
+    input.addEventListener("focusout", (e) => {
+      if (finder && finder.back === back && e.relatedTarget && !box.contains(e.relatedTarget)) closeFinder(false);
+    });
+    back.addEventListener("mousedown", (e) => {
+      if (e.target === back) {
+        e.preventDefault();
+        closeFinder();
+      }
+    });
+    show();
+
+    let resp;
+    try {
+      resp = await fetch("/-/api/paths");
+      if (!resp.ok) failure = `The paths failed: ${await resp.text()}`;
+      else paths = (await resp.json()).paths;
+    } catch (e) {
+      failure = "The wiki does not answer: memcore ui starts it.";
+    }
+    if (finder && finder.back === back) show();
+  }
+
+  // Cmd+K on macOS, and Ctrl+K on other systems, opens the box. The page takes no other key, so Cmd+P still prints.
+  document.addEventListener("keydown", (e) => {
+    if (e.key.toLowerCase() !== "k" || e.altKey || e.shiftKey) return;
+    if (isMac() ? !e.metaKey || e.ctrlKey : !e.ctrlKey || e.metaKey) return;
+    e.preventDefault();
+    openFinder();
+  });
 
   // schemeLink shows the address of the scheme memcore of the page, to drag to the bookmarks or to copy.
   function schemeLink(href) {
@@ -188,26 +480,23 @@
   }
 
   async function showPath(p) {
-    crumbs(p);
     schemeLink(schemeOf(p));
     document.title = p ? p + " - memcore" : "memcore";
-    let resp;
-    try {
-      resp = await fetch("/-/api/page?path=" + encodeURIComponent(p));
-    } catch (e) {
-      fail("The wiki does not answer: memcore ui starts it.");
+    const { page, error } = await loadPage(p);
+    if (error) {
+      crumbs(p, false);
+      fail(error);
       return;
     }
-    if (resp.status === 404) {
-      fail(`No document and no folder at ${p}.`);
+    if (page.kind === "folder") {
+      crumbs(p, false);
+      moreCrumb(page);
+      main.replaceChildren(renderFolder(page));
       return;
     }
-    if (!resp.ok) {
-      fail(`The wiki failed: ${await resp.text()}`);
-      return;
-    }
-    const page = await resp.json();
-    main.replaceChildren(page.kind === "folder" ? renderFolder(page) : renderDocument(page.text || ""));
+    crumbs(p, true);
+    if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
+    else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
   }
 
   // pages are the pages of memcore itself, under the reserved prefix: memcore://app/<name>.
@@ -255,7 +544,7 @@
     const p = pathOf(location.pathname);
     if (p === "-" || p.startsWith("-/")) {
       const name = p.slice(2);
-      crumbs("");
+      crumbs("", false);
       schemeLink("memcore://app/" + name);
       if (pages[name]) pages[name]();
       else fail(`No page at memcore://app/${name}.`);

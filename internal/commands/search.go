@@ -110,6 +110,36 @@ type memoryHit struct {
 // memoryHits returns each shown document of the store, of every level, whose body holds every word without regard
 // to case, in the order of ShownAt. search --memory and the wiki use it.
 func memoryHits(s *sqlstore.Store, words []string) ([]memoryHit, error) {
+	shown, err := shownVersions(s)
+	if err != nil {
+		return nil, err
+	}
+	lower := make([]string, len(words))
+	for i, word := range words {
+		lower[i] = strings.ToLower(word)
+	}
+	var hits []memoryHit
+	for _, d := range shown {
+		line, ok := matchLine(string(d.body), lower)
+		if !ok {
+			continue
+		}
+		hits = append(hits, memoryHit{d.path, line})
+	}
+	return hits, nil
+}
+
+// shownDoc is a shown version of a document, with its path and its body.
+type shownDoc struct {
+	sqlstore.Version
+	path string
+	body []byte
+}
+
+// shownVersions returns the shown version of each document of every level, in the order of ShownAt, with its path
+// and its body. It skips a forgotten version, a purged body, a body that has not arrived, and a path that no tree
+// holds, so the page of each document it returns shows the body.
+func shownVersions(s *sqlstore.Store) ([]shownDoc, error) {
 	heads, err := s.Heads()
 	if err != nil {
 		return nil, err
@@ -129,11 +159,7 @@ func memoryHits(s *sqlstore.Store, words []string) ([]memoryHit, error) {
 	if err != nil {
 		return nil, err
 	}
-	lower := make([]string, len(words))
-	for i, word := range words {
-		lower[i] = strings.ToLower(word)
-	}
-	var hits []memoryHit
+	var out []shownDoc
 	for _, v := range shown {
 		if v.Forgotten {
 			continue
@@ -145,17 +171,13 @@ func memoryHits(s *sqlstore.Store, words []string) ([]memoryHit, error) {
 		if err != nil {
 			return nil, err
 		}
-		line, ok := matchLine(string(body), lower)
-		if !ok {
-			continue
-		}
 		p, err := sqlstore.PathOf(v.Level, v.Kind, v.Name)
 		if err != nil {
 			continue // a path that no tree holds
 		}
-		hits = append(hits, memoryHit{p, line})
+		out = append(out, shownDoc{v, p, body})
 	}
-	return hits, nil
+	return out, nil
 }
 
 // matchLine reports whether body holds every word of lower, which are in lower case, without regard to case. It
