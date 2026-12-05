@@ -110,7 +110,8 @@ const wikiSearchLimit = 50
 
 // searchMemory prints the best memorySearchLimit shown documents of the store, of every level, that hold every word:
 // the path of each, and the cut of its text that matches. A document at a level on the path of the working
-// directory ranks higher. Outside home, no level does.
+// directory ranks higher. Outside home, no level does. The event of the use log holds the ids of the printed
+// documents, in the printed order.
 func searchMemory(env Env, words []string) error {
 	h, err := home()
 	if err != nil {
@@ -138,9 +139,12 @@ func searchMemory(env Env, words []string) error {
 		return err
 	}
 	var w strings.Builder
-	for _, h := range hits {
+	found := make([]string, len(hits))
+	for i, h := range hits {
 		fmt.Fprintf(&w, "%s: %s\n", h.path, cutText(h.line))
+		found[i] = h.doc
 	}
+	env.event().Found = found
 	_, err = fmt.Fprint(env.Out, w.String())
 	return err
 }
