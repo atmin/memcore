@@ -309,7 +309,7 @@ func TestFetchDeletesALateObjectOfARemovedFamily(t *testing.T) {
 	if got, _ := m2.contents(t); len(got) != 0 {
 		t.Errorf("the archive holds %v, want nothing", got)
 	}
-	if hits, err := m2.a.Search([]string{"secret"}, 10); err != nil || len(hits) != 0 {
+	if hits, err := m2.a.Search([]string{"secret"}, 10, archive.Header{}); err != nil || len(hits) != 0 {
 		t.Errorf("a search finds %v, %v", hits, err)
 	}
 }
@@ -326,7 +326,7 @@ func TestFetchAppliesTheRemovalBeforeTheTranscripts(t *testing.T) {
 	if r.Removals != 1 || r.Deleted != 1 {
 		t.Errorf("FetchTranscripts reports %+v, want the removal and one delete", r)
 	}
-	if hits, err := m2.a.Search([]string{"one"}, 10); err != nil || len(hits) != 0 {
+	if hits, err := m2.a.Search([]string{"one"}, 10, archive.Header{}); err != nil || len(hits) != 0 {
 		t.Errorf("a search finds %v, %v; want nothing", hits, err)
 	}
 	if got, _ := m2.contents(t); len(got) != 0 {

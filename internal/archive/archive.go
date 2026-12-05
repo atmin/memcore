@@ -453,8 +453,10 @@ func setSourceFile(tx *sql.Tx, s SourceFile) error {
 // a word with a space is a phrase, and no word is an operator. A word with no letter and no digit matches nothing.
 // It returns each line once: two transcripts of one session share lines when an agent resumes the session in a new
 // file. Two lines are equal when their agent, session, time, speaker and text are equal. Of equal lines, it keeps
-// the first in its order: the best rank, and of equal ranks the line stored first. The limit counts distinct lines.
-func (a *Archive) Search(words []string, limit int) ([]Hit, error) {
+// the first in its order: the best rank, and of equal ranks the line stored first. It drops each line of the agent
+// of skip whose session or parent is skip.Session: the lines of that session and of its subagents. An empty
+// skip.Session drops nothing. The limit counts distinct lines that it keeps.
+func (a *Archive) Search(words []string, limit int, skip Header) ([]Hit, error) {
 	query := matchQuery(words)
 	if query == "" {
 		return nil, errors.New("search: no word")
@@ -476,6 +478,9 @@ func (a *Archive) Search(words []string, limit int) ([]Hit, error) {
 		var h Hit
 		if err := rows.Scan(&h.Key, &h.Agent, &h.Session, &h.Parent, &h.Dir, &h.Source, &h.Time, &h.Who, &h.Text); err != nil {
 			return nil, fmt.Errorf("search the archive: %w", err)
+		}
+		if skip.Session != "" && h.Agent == skip.Agent && (h.Session == skip.Session || h.Parent == skip.Session) {
+			continue
 		}
 		k := same{h.Agent, h.Session, h.Line}
 		if seen[k] {

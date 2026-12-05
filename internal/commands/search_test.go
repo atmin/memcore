@@ -322,6 +322,33 @@ func TestSearchRefusesBothFlags(t *testing.T) {
 	}
 }
 
+func TestSearchLeavesOutThePresentSession(t *testing.T) {
+	dir := storeEnv(t)
+	archiveLines(t, dir, "Plant the tomatoes.")
+	a, err := archive.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := archive.Header{Agent: "claude", Session: "a1", Parent: "s1", Dir: "/work/shop"}
+	other := archive.Header{Agent: "claude", Session: "s2", Dir: "/work/shop"}
+	for key, h := range map[string]archive.Header{"claude/p/s1/subagents/agent-a1.jsonl": sub, "claude/p/s2.jsonl": other} {
+		line := archive.Line{Time: "2026-11-04T11:00:00Z", Who: "you", Text: "Water the tomatoes of " + h.Session + "."}
+		if _, err := a.Append(key, h, []archive.Line{line}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.Close()
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "s1")
+	want := "session:s2  2026-11-04T11:00:00Z  /work/shop\n  you: Water the tomatoes of s2.\n"
+	if out := searchT(t, "--transcripts", "tomatoes"); out != want {
+		t.Errorf("search in the session s1 prints\n%s\nwant\n%s", out, want)
+	}
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	if out := searchT(t, "--transcripts", "tomatoes"); strings.Count(out, "session:") != 3 {
+		t.Errorf("search with no session prints\n%s\nwant every line", out)
+	}
+}
+
 func TestHelpOfSearchNamesNoMachine(t *testing.T) {
 	storeEnv(t)
 	for _, c := range storeCommands() {

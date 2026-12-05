@@ -446,7 +446,7 @@ func TestFetchStoresATranscript(t *testing.T) {
 	if got, keys := m2.contents(t); !reflect.DeepEqual(got, []string{tcontent(lines("Use small commits.", "Done."))}) || keys[0] != tRoot {
 		t.Errorf("the archive holds %v under %v", got, keys)
 	}
-	if hits, err := m2.a.Search([]string{"small"}, 5); err != nil || len(hits) != 1 {
+	if hits, err := m2.a.Search([]string{"small"}, 5, archive.Header{}); err != nil || len(hits) != 1 {
 		t.Errorf("a search finds %v, %v; want the fetched line", hits, err)
 	}
 	if !m2.isKnown(t, list(t, b, "session/")[0]) {

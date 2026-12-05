@@ -68,7 +68,8 @@ func runSearch(env Env, args []string) error {
 }
 
 // searchTranscripts prints the best archiveSearchLimit lines of the archive that hold every word. Each result names the
-// session, the time, the directory and who spoke, then the text, cut to searchCut characters.
+// session, the time, the directory and who spoke, then the text, cut to searchCut characters. It leaves out the lines
+// of the session that runs it, and of its subagents.
 func searchTranscripts(env Env, words []string) error {
 	dir, err := storeDir()
 	if err != nil {
@@ -84,7 +85,8 @@ func searchTranscripts(env Env, words []string) error {
 		return err
 	}
 	defer a.Close()
-	hits, err := a.Search(words, archiveSearchLimit)
+	agent, session := agentSession()
+	hits, err := a.Search(words, archiveSearchLimit, archive.Header{Agent: agent, Session: session})
 	if err != nil {
 		return err
 	}

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -85,7 +86,7 @@ func keys(t *testing.T, a *Archive, prefix string) []string {
 // search runs a search, and fails the test on an error.
 func search(t *testing.T, a *Archive, words ...string) []Hit {
 	t.Helper()
-	hits, err := a.Search(words, 20)
+	hits, err := a.Search(words, 20, Header{})
 	if err != nil {
 		t.Fatalf("search %q: %v", words, err)
 	}
@@ -383,10 +384,10 @@ func TestSearchNeedsEveryWord(t *testing.T) {
 	if got := texts(search(t, a, "red", "apples")); !reflect.DeepEqual(got, []string{"red apples"}) {
 		t.Errorf("the search finds %v, want only red apples", got)
 	}
-	if _, err := a.Search(nil, 20); err == nil {
+	if _, err := a.Search(nil, 20, Header{}); err == nil {
 		t.Error("a search of no word succeeded, want an error")
 	}
-	if _, err := a.Search([]string{" "}, 20); err == nil {
+	if _, err := a.Search([]string{" "}, 20, Header{}); err == nil {
 		t.Error("a search of a blank word succeeded, want an error")
 	}
 }
@@ -421,7 +422,7 @@ func TestSearchTakesAQuoteAndAnOperatorAsText(t *testing.T) {
 		{[]string{"-", "stop"}, []string{`he said "stop" twice`, "do NOT stop"}},
 	}
 	for _, c := range cases {
-		hits, err := a.Search(c.words, 20)
+		hits, err := a.Search(c.words, 20, Header{})
 		if err != nil {
 			t.Errorf("search %q: %v", c.words, err)
 			continue
@@ -532,7 +533,7 @@ func TestSearchOrdersTheBestFirst(t *testing.T) {
 	if len(got) != 3 || got[0] != "compost compost compost" || got[2] != says("a long line about many things, among them a compost heap, the weather, the fence and the gate")[0].Text {
 		t.Errorf("the order is %v, want the densest line first and the longest last", got)
 	}
-	hits, err := a.Search([]string{"compost"}, 2)
+	hits, err := a.Search([]string{"compost"}, 2, Header{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -723,5 +724,50 @@ func TestWholeOfARemovedFamily(t *testing.T) {
 	}
 	if tr, lines, ok := whole(t, a, "claude/garden/s-111.jsonl"); ok || lines != nil {
 		t.Errorf("Whole of a removed family returned %+v, %+v; want nothing", tr, lines)
+	}
+}
+
+// skipArchive returns an archive with a line holding "compost" in a session, a subagent of it, another session, and a
+// session of another agent with the same id.
+func skipArchive(t *testing.T) *Archive {
+	t.Helper()
+	a := newArchive(t)
+	appendOK(t, a, "claude/p/s-111.jsonl", mainHeader, says("compost of the session"), nil)
+	appendOK(t, a, "claude/p/s-111/subagents/agent-a1.jsonl", Header{Agent: "claude", Session: "a1", Parent: "s-111", Dir: "/work/garden"}, says("compost of the subagent"), nil)
+	appendOK(t, a, "claude/p/s-222.jsonl", Header{Agent: "claude", Session: "s-222", Dir: "/work/garden"}, says("compost of another session"), nil)
+	appendOK(t, a, "codex/s-111.jsonl", Header{Agent: "codex", Session: "s-111", Dir: "/work/garden"}, says("compost of codex"), nil)
+	return a
+}
+
+func TestSearchSkipsASessionAndItsSubagents(t *testing.T) {
+	a := skipArchive(t)
+	hits, err := a.Search([]string{"compost"}, 20, Header{Agent: "claude", Session: "s-111"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := texts(hits)
+	slices.Sort(got)
+	if want := []string{"compost of another session", "compost of codex"}; !slices.Equal(got, want) {
+		t.Errorf("the search that skips claude s-111 finds %q, want %q", got, want)
+	}
+	hits, err = a.Search([]string{"compost"}, 1, Header{Agent: "claude", Session: "s-111"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Session == "s-111" && hits[0].Agent == "claude" || hits[0].Parent == "s-111" {
+		t.Errorf("the search with the limit 1 finds %+v, want one line of another session", hits)
+	}
+}
+
+func TestSearchSkipsNothingWithoutASession(t *testing.T) {
+	a := skipArchive(t)
+	for _, skip := range []Header{{}, {Agent: "claude"}} {
+		hits, err := a.Search([]string{"compost"}, 20, skip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 4 {
+			t.Errorf("the search that skips %+v finds %q, want all 4 lines", skip, texts(hits))
+		}
 	}
 }
