@@ -138,7 +138,7 @@
       box.append(page.path
         ? el("p", { class: "muted" }, "Folder is empty")
         : el("p", { class: "muted" }, "The store holds no document. ", el("code", {}, "memcore import <dir>"),
-            " reads a tree of Markdown files into it, with MEMCORE_STORE=sqlite."));
+            " reads a tree of Markdown files into it."));
       return box;
     }
     let list = null;
