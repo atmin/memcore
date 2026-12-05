@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -128,8 +129,8 @@ func TestSearchMemoryFindsADocument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out := searchT(t, "--memory", "compost"); out != p+": The soil wants COMPOST in spring.\n" {
-		t.Errorf("search --memory prints\n%s\nwant the path %s and the line", out, p)
+	if out := searchT(t, "--memory", "compost"); out != p+": # The garden The soil wants COMPOST in spring. Water daily.\n" {
+		t.Errorf("search --memory prints\n%s\nwant the path %s and the text around the match", out, p)
 	}
 	if out := searchT(t, "--memory", "wants compost"); !strings.Contains(out, p+": ") {
 		t.Errorf("a search of a phrase prints\n%s", out)
@@ -144,12 +145,12 @@ func TestSearchMemoryNeedsEveryWord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out := searchT(t, "--memory", "compost", "water"); out != p+": The soil wants compost.\n" {
-		t.Errorf("search --memory prints\n%s\nwant only %s, with the first line that holds a word", out, p)
+	if out := searchT(t, "--memory", "compost", "water"); out != p+": The soil wants compost. Water daily.\n" {
+		t.Errorf("search --memory prints\n%s\nwant only %s, with the text around the match", out, p)
 	}
 	writeDoc(t, dir, "pond", "The pond is deep.\nWater the compost.\n")
-	if out := searchT(t, "--memory", "compost", "water"); !strings.Contains(out, ": Water the compost.\n") {
-		t.Errorf("search --memory prints\n%s\nwant the line that holds every word", out)
+	if out := searchT(t, "--memory", "compost", "water"); !strings.Contains(out, ": The pond is deep. Water the compost.\n") {
+		t.Errorf("search --memory prints\n%s\nwant the text of the pond", out)
 	}
 	if out := searchT(t, "--memory", "compost", "beans"); out != "No document holds every word.\n" {
 		t.Errorf("search --memory with no match prints\n%s", out)
@@ -177,8 +178,98 @@ func TestSearchMemoryFindsAnAcceptedScriptAfterAMoveThatWaits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out := searchT(t, "--memory", "compost"); out != p+": echo compost\n" {
+	if out := searchT(t, "--memory", "compost"); out != p+": #!/bin/sh echo compost\n" {
 		t.Errorf("search --memory prints\n%s\nwant the accepted script at %s", out, p)
+	}
+}
+
+// searchIn runs search with args in the directory dir, and fails the test on an error.
+func searchIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := run(t, dir, "", append([]string{"search"}, args...)...)
+	if err != nil {
+		t.Fatalf("search %q in %s: %v\n%s", args, dir, err, out)
+	}
+	return out
+}
+
+// printedPaths returns the paths of the lines of search --memory, in their order.
+func printedPaths(out string) []string {
+	var paths []string
+	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+		if p, _, ok := strings.Cut(line, ": "); ok {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+// pathT returns the path of a document at level of the kind memory, and fails the test on an error.
+func pathT(t *testing.T, level, name string) string {
+	t.Helper()
+	p, err := sqlstore.PathOf(level, "memory", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestSearchMemoryPrintsTheBestFirst(t *testing.T) {
+	dir := storeEnv(t)
+	writeDoc(t, dir, "garden", "The soil wants compost.\n")
+	writeDoc(t, dir, "compost", "Turn it weekly.\n")
+	writeDoc(t, dir, "shed", "Tools.\n")
+	got := printedPaths(searchT(t, "--memory", "compost"))
+	want := []string{pathT(t, "", "compost"), pathT(t, "", "garden")}
+	if !slices.Equal(got, want) {
+		t.Errorf("search --memory prints %q, want %q: the match in the path first", got, want)
+	}
+}
+
+func TestSearchMemoryPutsTheNearLevelFirst(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	// The document of the level aaa holds the word twice, so it is the better match with no boost.
+	writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "aaa", Kind: "memory", Name: "far", Body: []byte("compost compost heap\n")})
+	writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "memory", Name: "near", Body: []byte("compost garden heap\n")})
+	writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "filler", Body: []byte("nothing here\n")})
+	s.Close()
+	far, near := pathT(t, "aaa", "far"), pathT(t, "work", "near")
+	work := mkdirT(t, filepath.Join(home, "work", "sub"))
+	if got := printedPaths(searchIn(t, work, "--memory", "compost")); !slices.Equal(got, []string{near, far}) {
+		t.Errorf("search --memory in ~/work/sub prints %q, want %q", got, []string{near, far})
+	}
+	if got := printedPaths(searchIn(t, home, "--memory", "compost")); !slices.Equal(got, []string{far, near}) {
+		t.Errorf("search --memory in ~ prints %q, want %q", got, []string{far, near})
+	}
+}
+
+func TestSearchMemoryPrintsAtMost20(t *testing.T) {
+	dir := storeEnv(t)
+	for i := range 25 {
+		writeDoc(t, dir, fmt.Sprintf("heap%d", i), "compost heap\n")
+	}
+	if n := len(printedPaths(searchT(t, "--memory", "compost"))); n != 20 {
+		t.Errorf("search --memory prints %d documents, want 20", n)
+	}
+}
+
+func TestSearchMemoryFindsAWordOfThePath(t *testing.T) {
+	dir := storeEnv(t)
+	writeDoc(t, dir, "garden", "The soil wants compost.\n")
+	if got := printedPaths(searchT(t, "--memory", "garden")); !slices.Equal(got, []string{pathT(t, "", "garden")}) {
+		t.Errorf("search --memory of a word of the path prints %q", got)
+	}
+}
+
+func TestSearchMemoryWorksOutsideHome(t *testing.T) {
+	newHome(t)
+	dir := storeEnv(t)
+	writeDoc(t, dir, "garden", "The soil wants compost.\n")
+	outside := t.TempDir()
+	if got := printedPaths(searchIn(t, outside, "--memory", "compost")); !slices.Equal(got, []string{pathT(t, "", "garden")}) {
+		t.Errorf("search --memory outside home prints %q", got)
 	}
 }
 

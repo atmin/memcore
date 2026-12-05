@@ -12,6 +12,7 @@ import (
 
 	"github.com/atmin/memcore/internal/archive"
 	"github.com/atmin/memcore/internal/sqlstore"
+	"github.com/atmin/memcore/internal/store"
 )
 
 // archiveSearchLimit is the most lines of transcripts that search prints.
@@ -78,15 +79,34 @@ func searchTranscripts(env Env, words []string) error {
 	return err
 }
 
-// searchMemory prints each shown document of the store, of every level, whose body holds every word without regard
-// to case: its path, and the first line that matches. It uses no index.
+// memorySearchLimit is the most documents that search --memory prints.
+const memorySearchLimit = 20
+
+// wikiSearchLimit is the most documents that the search of the wiki gives.
+const wikiSearchLimit = 50
+
+// searchMemory prints the best memorySearchLimit shown documents of the store, of every level, that hold every word:
+// the path of each, and the cut of its text that matches. A document at a level on the path of the working
+// directory ranks higher. Outside home, no level does.
 func searchMemory(env Env, words []string) error {
+	h, err := home()
+	if err != nil {
+		return err
+	}
+	opts := memorySearch{limit: memorySearchLimit}
+	level, err := levelOf(env.Dir, h)
+	switch {
+	case err == nil:
+		opts.local, opts.near = true, level
+	case !errors.Is(err, store.ErrOutsideHome):
+		return err
+	}
 	s, err := openStore()
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	hits, err := memoryHits(s, words)
+	hits, err := memoryHits(s, words, opts)
 	if err != nil {
 		return err
 	}
@@ -102,31 +122,61 @@ func searchMemory(env Env, words []string) error {
 	return err
 }
 
-// memoryHit is a document that holds every word of a search: its path, and the first line that matches.
-type memoryHit struct {
-	path, line string
+// memorySearch holds the options of memoryHits. With prefix, the last word also matches as a prefix. With local, a
+// document at a level on the path of the level near ranks higher: the root, near itself, or a level above near. near
+// counts only with local, because the empty near names the root. limit is the most hits.
+type memorySearch struct {
+	prefix, local bool
+	near          string
+	limit         int
 }
 
-// memoryHits returns each shown document of the store, of every level, whose body holds every word without regard
-// to case, in the order of ShownAt. search --memory and the wiki use it.
-func memoryHits(s *sqlstore.Store, words []string) ([]memoryHit, error) {
+// memoryHit is a document that holds every word of a search: the id of the document, its path, and the cut of its
+// text that matches.
+type memoryHit struct {
+	doc, path, line string
+}
+
+// memoryHits returns the shown documents of the store, of every level, that hold every word, the best first, as
+// sqlstore.Rank ranks them by the path, the description and the body. search --memory and the wiki use it.
+func memoryHits(s *sqlstore.Store, words []string, opts memorySearch) ([]memoryHit, error) {
 	shown, err := shownVersions(s)
 	if err != nil {
 		return nil, err
 	}
-	lower := make([]string, len(words))
-	for i, word := range words {
-		lower[i] = strings.ToLower(word)
+	var nearLevels []string
+	if opts.local {
+		nearLevels = store.Path(opts.near)
 	}
-	var hits []memoryHit
-	for _, d := range shown {
-		line, ok := matchLine(string(d.body), lower)
-		if !ok {
-			continue
-		}
-		hits = append(hits, memoryHit{d.path, line})
+	docs := make([]sqlstore.RankDoc, len(shown))
+	for i, d := range shown {
+		docs[i] = rankDoc(d, slices.Contains(nearLevels, d.Level))
+	}
+	ranked, err := sqlstore.Rank(docs, words, opts.prefix, opts.limit)
+	if err != nil {
+		return nil, err
+	}
+	hits := make([]memoryHit, len(ranked))
+	for i, r := range ranked {
+		d := shown[r.Index]
+		hits[i] = memoryHit{d.Doc, d.path, r.Text}
 	}
 	return hits, nil
+}
+
+// rankDoc returns the document of d that sqlstore.Rank reads: its path, the description of its frontmatter, and the
+// body after the frontmatter. A body with no frontmatter, or one that does not parse, has no description, and Rank
+// reads it whole.
+func rankDoc(d shownDoc, near bool) sqlstore.RankDoc {
+	text := string(d.body)
+	doc := sqlstore.RankDoc{Path: d.path, Body: text, Near: near}
+	if !store.HasFrontmatter(text) {
+		return doc
+	}
+	if fm, body, err := store.ParseFrontmatter(strings.NewReader(text)); err == nil {
+		doc.Description, doc.Body = fm.Values["description"], body
+	}
+	return doc
 }
 
 // shownDoc is a shown version of a document, with its path and its body.
@@ -178,35 +228,6 @@ func shownVersions(s *sqlstore.Store) ([]shownDoc, error) {
 		out = append(out, shownDoc{v, p, body})
 	}
 	return out, nil
-}
-
-// matchLine reports whether body holds every word of lower, which are in lower case, without regard to case. It
-// returns the first line that holds every word, or else the first line that holds one.
-func matchLine(body string, lower []string) (string, bool) {
-	text := strings.ToLower(body)
-	for _, w := range lower {
-		if !strings.Contains(text, w) {
-			return "", false
-		}
-	}
-	lines := strings.Split(body, "\n")
-	first := ""
-	for _, line := range lines {
-		l := strings.ToLower(line)
-		all, any := true, false
-		for _, w := range lower {
-			has := strings.Contains(l, w)
-			all = all && has
-			any = any || has
-		}
-		if all {
-			return strings.TrimSpace(line), true
-		}
-		if any && first == "" {
-			first = strings.TrimSpace(line)
-		}
-	}
-	return first, true
 }
 
 // cutText returns text on one line, cut to searchCut characters.
