@@ -3,7 +3,7 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown, visibleRows, treeKey, reselect } from "./nav.js";
 
 (function () {
   const main = document.getElementById("main");
@@ -128,14 +128,187 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown } from "./nav.js";
     return box;
   }
 
-  // crumbs shows the path as links to each folder above it.
-  function crumbs(p) {
+  // loadPage asks the server for the content at the path p. It returns { page }, or { error } with the cause as
+  // the page shows it.
+  async function loadPage(p) {
+    let resp;
+    try {
+      resp = await fetch("/-/api/page?path=" + encodeURIComponent(p));
+    } catch (e) {
+      return { error: "The wiki does not answer: memcore ui starts it." };
+    }
+    if (resp.status === 404) return { error: `No document and no folder at ${p}.` };
+    if (!resp.ok) return { error: `The wiki failed: ${await resp.text()}` };
+    return { page: await resp.json() };
+  }
+
+  // nodesOf returns the nodes of a tree for the lines of a folder.
+  const nodesOf = (lines) => (lines || []).map((l) => ({ path: l.path, name: l.name, folder: !!l.folder }));
+
+  // loadChildren loads the lines of the folder of node once. A folder whose page fails gets one row with the cause.
+  async function loadChildren(node) {
+    if (node.children || node.loading) return;
+    node.loading = true;
+    const { page, error } = await loadPage(node.path);
+    node.loading = false;
+    node.children = error ? [{ path: node.path + "/", name: error, error: true }] : nodesOf(page.lines);
+  }
+
+  // menu is the open menu of a crumb: { box, anchor }, or null.
+  let menu = null;
+  let rowIds = 0;
+
+  function closeMenu(focusAnchor) {
+    if (!menu) return;
+    const { box, anchor } = menu;
+    menu = null;
+    box.remove();
+    anchor.setAttribute("aria-expanded", "false");
+    document.removeEventListener("mousedown", outside, true);
+    if (focusAnchor) anchor.focus();
+  }
+
+  function outside(e) {
+    if (menu && !menu.box.contains(e.target) && !menu.anchor.contains(e.target)) closeMenu(false);
+  }
+
+  // openMenu opens a tree under the crumb anchor, with the nodes that load gives. A click on the crumb of an open
+  // menu closes it.
+  async function openMenu(anchor, load) {
+    if (menu && menu.anchor === anchor) {
+      closeMenu(true);
+      return;
+    }
+    closeMenu(false);
+    const box = el("div", { class: "menu", role: "tree", tabindex: "-1", "aria-label": anchor.textContent });
+    const r = anchor.getBoundingClientRect();
+    box.style.left = Math.max(0, Math.min(r.left, window.innerWidth - 320)) + "px";
+    box.style.top = r.bottom + 4 + "px";
+    const state = { tree: [], open: new Set(), index: 0, rows: [] };
+    menu = { box, anchor };
+    anchor.setAttribute("aria-expanded", "true");
+    document.body.append(box);
+    document.addEventListener("mousedown", outside, true);
+    box.append(el("div", { class: "row muted" }, "Loading."));
+    box.focus();
+
+    const render = () => {
+      const old = state.rows;
+      state.rows = visibleRows(state.tree, state.open);
+      state.index = reselect(old, state.index, state.rows);
+      box.replaceChildren(...state.rows.map((row, i) => rowOf(row, i)));
+      const sel = box.children[state.index];
+      if (sel) {
+        box.setAttribute("aria-activedescendant", sel.id);
+        sel.scrollIntoView({ block: "nearest" });
+      }
+    };
+    const toggle = async (node) => {
+      if (state.open.has(node.path)) {
+        state.open.delete(node.path);
+        render();
+        return;
+      }
+      state.open.add(node.path);
+      if (!node.children) {
+        render();
+        await loadChildren(node);
+      }
+      if (menu && menu.box === box) render();
+    };
+    const rowOf = (row, i) => {
+      const { node, depth } = row;
+      const isOpen = node.folder && state.open.has(node.path);
+      const attrs = { class: "row", role: "treeitem", id: "tree-row-" + rowIds++, "aria-level": String(depth + 1), "aria-selected": String(i === state.index) };
+      if (node.folder) attrs["aria-expanded"] = String(isOpen);
+      if (node.error) attrs.class += " muted";
+      const twisty = el("span", { class: isOpen ? "twisty open" : "twisty", "aria-hidden": "true" }, node.folder ? "›" : "");
+      if (node.folder) {
+        twisty.addEventListener("click", (e) => {
+          e.preventDefault();
+          state.index = i;
+          toggle(node);
+        });
+      }
+      const name = node.error ? el("span", {}, node.name) : el("a", { href: hrefOf(node.path), tabindex: "-1" }, node.name);
+      const line = el("div", attrs, twisty, name);
+      line.style.paddingLeft = 6 + depth * 16 + "px";
+      if (node.folder && isOpen && node.loading) line.append(el("span", { class: "muted" }, " Loading."));
+      line.addEventListener("mousedown", () => {
+        state.index = i;
+        for (const c of box.children) c.setAttribute("aria-selected", String(c === line));
+        box.setAttribute("aria-activedescendant", line.id);
+      });
+      return line;
+    };
+
+    box.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMenu(true);
+        return;
+      }
+      if (e.key === "Tab") {
+        closeMenu(false);
+        return;
+      }
+      const act = treeKey(state.rows, state.index, e.key, state.open);
+      if (!act) return;
+      e.preventDefault();
+      state.index = act.index;
+      const node = state.rows[act.index] && state.rows[act.index].node;
+      if (act.activate) {
+        if (node && !node.error) location.assign(hrefOf(node.path));
+        return;
+      }
+      if (act.open || act.close) toggle(node);
+      else render();
+    });
+
+    state.tree = await load();
+    if (menu && menu.box === box) render();
+  }
+
+  // crumbButton returns a crumb that opens a tree of the folder p: its first row opens the page of the folder, and
+  // the lines of the folder follow.
+  function crumbButton(text, p) {
+    const b = el("button", { type: "button", class: "crumb", "aria-haspopup": "tree", "aria-expanded": "false" }, text);
+    const load = async () => {
+      const self = { path: p, name: p ? p.split("/").pop() + "/" : "~", self: true };
+      const { page, error } = await loadPage(p);
+      if (error) return [self, { path: p + "/", name: error, error: true }];
+      return [self, ...nodesOf(page.lines)];
+    };
+    b.addEventListener("click", () => openMenu(b, load));
+    b.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" && !menu) {
+        e.preventDefault();
+        openMenu(b, load);
+      }
+    });
+    return b;
+  }
+
+  // crumbs shows the path as a crumb for each folder above it, and the name of a document as text.
+  function crumbs(p, isDocument) {
+    closeMenu(false);
     const nav = document.getElementById("crumbs");
-    nav.replaceChildren(el("a", { href: "/" }, "~"));
+    nav.replaceChildren(crumbButton("~", ""));
     const parts = p ? p.split("/") : [];
     parts.forEach((part, i) => {
-      nav.append(" / ", el("a", { href: hrefOf(parts.slice(0, i + 1).join("/")) }, part));
+      const sub = parts.slice(0, i + 1).join("/");
+      nav.append(el("span", { class: "sep" }, "/"), isDocument && i === parts.length - 1 ? el("span", { class: "leaf" }, part) : crumbButton(part, sub));
     });
+  }
+
+  // moreCrumb adds a last crumb › to the folder page, when its lines hold a folder. It opens a tree of those
+  // folders only.
+  function moreCrumb(page) {
+    const folders = nodesOf(page.lines).filter((n) => n.folder);
+    if (!folders.length) return;
+    const b = el("button", { type: "button", class: "crumb more", "aria-haspopup": "tree", "aria-expanded": "false", "aria-label": "Folders below" }, "›");
+    b.addEventListener("click", () => openMenu(b, async () => folders));
+    document.getElementById("crumbs").append(b);
   }
 
   // schemeLink shows the address of the scheme memcore of the page, to drag to the bookmarks or to copy.
@@ -161,27 +334,22 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown } from "./nav.js";
   }
 
   async function showPath(p) {
-    crumbs(p);
     schemeLink(schemeOf(p));
     document.title = p ? p + " - memcore" : "memcore";
-    let resp;
-    try {
-      resp = await fetch("/-/api/page?path=" + encodeURIComponent(p));
-    } catch (e) {
-      fail("The wiki does not answer: memcore ui starts it.");
+    const { page, error } = await loadPage(p);
+    if (error) {
+      crumbs(p, false);
+      fail(error);
       return;
     }
-    if (resp.status === 404) {
-      fail(`No document and no folder at ${p}.`);
+    if (page.kind === "folder") {
+      crumbs(p, false);
+      moreCrumb(page);
+      main.replaceChildren(renderFolder(page));
       return;
     }
-    if (!resp.ok) {
-      fail(`The wiki failed: ${await resp.text()}`);
-      return;
-    }
-    const page = await resp.json();
-    if (page.kind === "folder") main.replaceChildren(renderFolder(page));
-    else if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
+    crumbs(p, true);
+    if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
     else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
   }
 
@@ -230,7 +398,7 @@ import { pathOf, hrefOf, schemeOf, httpHref, isMarkdown } from "./nav.js";
     const p = pathOf(location.pathname);
     if (p === "-" || p.startsWith("-/")) {
       const name = p.slice(2);
-      crumbs("");
+      crumbs("", false);
       schemeLink("memcore://app/" + name);
       if (pages[name]) pages[name]();
       else fail(`No page at memcore://app/${name}.`);

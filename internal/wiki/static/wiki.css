@@ -32,8 +32,21 @@ input[type=search] { width: 100%; padding: 6px 10px; border: 1px solid var(--bor
 .brand { display: flex; align-items: center; text-decoration: none; }
 .brand img { image-rendering: pixelated; }
 .crumbs { flex: 1; font: 13px var(--mono); overflow-wrap: anywhere; }
-.crumbs a { text-decoration: none; }
-.crumbs a:hover { text-decoration: underline; }
+.crumbs .sep { margin: 0 4px; color: var(--muted); }
+.crumb { padding: 2px 4px; border: 0; border-radius: 4px; background: none; color: inherit; font: inherit; cursor: pointer; }
+.crumb:hover, .crumb[aria-expanded=true] { background: var(--surface); }
+.crumb.more { margin-left: 4px; }
+.crumbs .leaf { padding: 2px 4px; }
+
+.menu { position: fixed; z-index: 10; min-width: 240px; max-width: min(480px, calc(100vw - 16px)); max-height: 60vh; overflow: auto; padding: 4px 0; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15); font: 13px/1.6 var(--mono); }
+.menu:focus { outline: none; }
+.menu .row { display: flex; align-items: center; padding-right: 10px; white-space: nowrap; cursor: default; }
+.menu .row[aria-selected=true] { background: var(--surface); }
+.menu:focus-visible .row[aria-selected=true] { outline: 1px solid var(--muted); outline-offset: -1px; }
+.menu .row a { text-decoration: none; overflow: hidden; text-overflow: ellipsis; }
+.menu .row a:hover { text-decoration: underline; }
+.twisty { flex: none; width: 1.2em; text-align: center; color: var(--muted); cursor: pointer; }
+.twisty.open { transform: rotate(90deg); }
 .search { font-size: 14px; }
 
 main { max-width: 860px; margin: 0 auto; padding: 16px 24px 48px; }
