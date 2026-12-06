@@ -256,6 +256,30 @@ func TestHelpOfAWriteCommandIsTheLongText(t *testing.T) {
 	}
 }
 
+func TestOrientTellsTheAgentWhenToCapture(t *testing.T) {
+	home := newHome(t)
+	storeEnv(t)
+	importT(t, plainTree(t))
+	withoutGit(t)
+
+	out := mustOrient(t, home)
+
+	first := "When the person corrects you or settles a choice, check whether future sessions need the rule. A correction needs no mark; a fix for this task alone needs no memory. Keep the person's conditions.\n"
+	second := "If a config or spec holds the rule, use that source. Otherwise, run memcore search --memory and read likely matches. Leave correct memories unchanged. Revise a memory only within its scope, or remember one fact. A new memory stays at this project's level, unless the person states a wider scope. Save before continuing.\n"
+	for _, p := range []string{first, second} {
+		if n := strings.Count(out, p); n != 1 {
+			t.Errorf("orient prints the paragraph %d times, want once: %q\n%s", n, p, out)
+		}
+	}
+	voice := strings.Index(out, "Follow the voice skill")
+	if i, j := strings.Index(out, first), strings.Index(out, second); i < 0 || j < 0 || voice < 0 || !(i < j && j < voice) {
+		t.Errorf("orient prints the paragraphs at %d and %d and the voice at %d, want them in that order:\n%s", i, j, voice, out)
+	}
+	if strings.Contains(out, "future sessions will need, check where it belongs") {
+		t.Errorf("orient still prints the sentence about a settled choice:\n%s", out)
+	}
+}
+
 func TestOrientWithoutAVoiceSkill(t *testing.T) {
 	home := newHome(t)
 	storeEnv(t)
