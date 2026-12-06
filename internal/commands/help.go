@@ -28,11 +28,15 @@ Reads one memory from standard input: a frontmatter between two --- lines, then 
 The body states one fact. A feedback memory ends with **Why:** and **How to apply:**.
 Link another memory with [[name]].
 
-memcore places the memory at the level of the working directory. --at places it at the
-level of a directory on the path up to home: --at ~ for a fact about the person, in every
-project. --topic places it in a topic folder of the memories folder, as --topic stedo/cost,
-and memcore draft topic starts that folder. When memories on the path share most words of
-the description, memcore lists them and writes nothing, unless --new.
+memcore places the memory at the level of the working directory. Place it as low as its
+rule holds. --at places it at the level of a directory on the path up to home. Use --at
+only for a scope that the person states: --at ~ for "in every project". A match in a
+sibling project widens no scope by itself: compare the conditions, and ask the person.
+
+--topic places it in a topic folder of the memories folder, as --topic stedo/cost. memcore
+draft topic starts that folder. When memories on the path share most words of the
+description, memcore lists them and writes nothing, unless --new. When remember warns that
+a level passes its lines or bytes, place the next memory with --topic.
 
 Example:
 
