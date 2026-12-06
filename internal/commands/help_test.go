@@ -243,3 +243,23 @@ func TestTableText(t *testing.T) {
 		t.Errorf("the table holds %d of the %d commands with more than one sentence", len(seen), len(want))
 	}
 }
+
+func TestHelpOfRememberPlacesLow(t *testing.T) {
+	home := newHome(t)
+	help, err := run(t, home, "", "help", "remember")
+	if err != nil {
+		t.Fatalf("help remember: %v\n%s", err, help)
+	}
+	// The help wraps its lines by hand, so compare the words and not the line breaks.
+	words := strings.Join(strings.Fields(help), " ")
+	for _, want := range []string{
+		"Place it as low as its rule holds.",
+		"Use --at only for a scope that the person states",
+		"widens no scope by itself",
+		"place the next memory with --topic",
+	} {
+		if !strings.Contains(words, want) {
+			t.Errorf("the help of remember lacks %q:\n%s", want, help)
+		}
+	}
+}

@@ -1,6 +1,6 @@
 # Layout
 
-The store mirrors your home directory. Each document lives at the highest level where it holds. A path names a document as if the store were a tree of files. The store keeps rows, and `export` writes the tree.
+The store mirrors your home directory. Each document lives at the highest level where it holds. When an agent cannot tell how far a memory holds, it keeps the memory at the level of the project. You state a wider scope. A path names a document as if the store were a tree of files. The store keeps rows, and `export` writes the tree.
 
 ```
 store/

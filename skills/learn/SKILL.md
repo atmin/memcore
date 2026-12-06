@@ -38,7 +38,7 @@ A memory that held the rule then, and that nobody changed since, fixes no retrie
 
 The verdict names the fault, and each fault has its change:
 
-1. **A capture miss:** no memory held the rule. Write a memory with `memcore remember`, when the rule serves future sessions.
+1. **A capture miss:** no memory held the rule. Write a memory with `memcore remember`, when the rule serves future sessions. Run `memcore search --memory` for the rule first, and read the matches.
 2. **A retrieval miss:** a memory held the rule, and the session did not read it. Revise its description, so that it names the moment of the correction.
 3. **An application miss:** the session read the memory, and acted against it. Revise the body: state the rule first, then its reason.
 4. **A stale memory:** the memory says otherwise. Revise it to the rule of the person, or forget it.
@@ -57,9 +57,9 @@ When you cannot tell whether a rule serves future sessions, ask the person.
 
 ## Placement
 
-A new memory goes to the level of the session, and never higher. Placement is low by default: too low costs one repeated instruction, and too high costs every context.
+A new memory goes to the level of the session. It goes higher only when the person states the wider scope, as "in every project". Then place it at that level with `--at`. Placement is low by default: too low costs one repeated instruction, and too high costs every context.
 
-A rule moves up only when two sibling levels hold it, and the person says so. The lesson then moves up, with the project names removed.
+A rule moves up only when two sibling levels hold it, and the person says so. The lesson then moves up, with the project names removed. A match in a sibling level is no reason by itself: name it in the report as a candidate.
 
 When `remember` warns about the bytes of `orient`, add no more memory at the top of that level. Place the next one with `--topic`, where a topic folder fits. Name the level in the report, for a cleanup.
 

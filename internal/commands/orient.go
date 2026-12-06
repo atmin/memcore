@@ -279,6 +279,10 @@ func undeliveredNotice(s *sqlstore.Store, dir string) (string, error) {
 	return fmt.Sprintf("%d %s undelivered since %s: see %s in %s.", count, are, at.Local().Format(undeliveredTime), syncLog, tilde(dir)), nil
 }
 
+// captureRule tells the agent when to record a correction, and at which level. orient prints it in two paragraphs.
+const captureRule = "When the person corrects you or settles a choice, check whether future sessions need the rule. A correction needs no mark; a fix for this task alone needs no memory. Keep the person's conditions.\n\n" +
+	"If a config or spec holds the rule, use that source. Otherwise, run memcore search --memory and read likely matches. Leave correct memories unchanged. Revise a memory only within its scope, or remember one fact. A new memory stays at this project's level, unless the person states a wider scope. Save before continuing."
+
 // orientation returns the text of orient of the SQLite store in the working directory cwd: the header, the
 // voice skill and the indexes from cwd to the root. orient prints it, and remember measures it.
 func orientation(s *sqlstore.Store, cwd string) (orientText, error) {
@@ -319,7 +323,7 @@ func orientation(s *sqlstore.Store, cwd string) (orientText, error) {
 		fmt.Fprintln(&w, line)
 		fmt.Fprintln(&w)
 	}
-	fmt.Fprintln(&w, "When the person settles a choice that future sessions will need, check where it belongs. If the config or spec already records it, use that source. Otherwise, save one scoped memory with memcore remember.")
+	fmt.Fprintln(&w, captureRule)
 	fmt.Fprintln(&w)
 	if err := writeVoice(&w, s); err != nil {
 		return orientText{}, err
