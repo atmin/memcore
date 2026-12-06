@@ -28,7 +28,7 @@ import (
 // so.
 func runShow(env Env, args []string) error {
 	if len(args) != 1 {
-		return usageErr("usage: memcore show <path>[@<version>] | doc:<id>[@<version>] | session:<id>")
+		return usageErr("usage: memcore show <path or name>[@<version>] | doc:<id>[@<version>] | session:<id>")
 	}
 	a, err := parseShowArg(args[0])
 	if err != nil {
@@ -43,6 +43,9 @@ func runShow(env Env, args []string) error {
 	}
 	defer s.Close()
 	if a, err = resolveArg(s, a); err != nil {
+		return err
+	}
+	if a, err = nameArg(s, a); err != nil {
 		return err
 	}
 	if a.path != "" {

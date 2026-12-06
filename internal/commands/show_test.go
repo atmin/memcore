@@ -242,7 +242,7 @@ func TestShowOfNoDocumentAndOfAFolder(t *testing.T) {
 		{"dev", "dev is a folder: memcore show dev/README.md prints its index"},
 		{"skills/voice", "skills/voice is a folder: memcore show skills/voice/README.md prints its index"},
 		{"none/README.md", "no document at none/README.md"},
-		{"notes.txt", "no document at notes.txt"},
+		{"notes.txt", "no memory has the name notes.txt, and no document lies at the path notes.txt"},
 		{"../x", "../x is not a path in the store"},
 		{".git/HEAD", ".git/HEAD is not a path in the store"},
 		{"/memories/none.md", "no document at memories/none.md: memcore orient lists the documents"},
@@ -639,6 +639,119 @@ func TestHelpOfShowNamesAddressForms(t *testing.T) {
 			if !strings.Contains(out, want) {
 				t.Errorf("%v does not say %q:\n%s", args, want, out)
 			}
+		}
+	}
+}
+
+func TestShowFindsAMemoryByItsName(t *testing.T) {
+	text := func(s string) string { return "---\ndescription: Read when you need the fact.\n---\n\n" + s + "\n" }
+	memory := func(level, name, s string) sqlstore.Change {
+		return sqlstore.Change{Doc: sqlstore.NewDocID(), Level: level, Kind: "memory", Name: name, Body: []byte(text(s))}
+	}
+	t.Run("a live memory at each place", func(t *testing.T) {
+		dir := storeEnv(t)
+		s := openStoreT(t, dir)
+		root := writeVersionT(t, s, memory("", "at-root", "Root."))
+		deep := writeVersionT(t, s, memory("work/shop", "at-shop", "Shop."))
+		topic := writeVersionT(t, s, memory("", "payments/refunds", "Refunds."))
+		for _, tt := range []struct {
+			name, want, path string
+			v                sqlstore.Version
+		}{
+			{"at-root", "Root.", "memories/at-root.md", root},
+			{"at-shop", "Shop.", "work/shop/memories/at-shop.md", deep},
+			{"refunds", "Refunds.", "memories/payments/refunds.md", topic},
+		} {
+			if got := showT(t, tt.name); !strings.Contains(got, tt.want) {
+				t.Errorf("show %s prints %q, want the text %q", tt.name, got, tt.want)
+			}
+			e := lastStoreEvent(t, dir)
+			if !slices.Equal(e.Paths, []string{tt.path}) || !slices.Equal(e.Docs, []string{tt.v.Doc}) {
+				t.Errorf("show %s logs the paths %v and the documents %v, want %s and %s", tt.name, e.Paths, e.Docs, tt.path, tt.v.Doc)
+			}
+		}
+	})
+	t.Run("an old version by its name", func(t *testing.T) {
+		s := openStoreT(t, storeEnv(t))
+		v1 := writeVersionT(t, s, memory("", "fact", "One."))
+		writeVersionT(t, s, nextChange(v1, text("Two.")))
+		if got := showT(t, "fact@"+v1.ID[:8]); !strings.Contains(got, "One.") {
+			t.Errorf("show of the first version by its name prints %q", got)
+		}
+	})
+	t.Run("a forgotten memory", func(t *testing.T) {
+		s := openStoreT(t, storeEnv(t))
+		v1 := writeVersionT(t, s, memory("", "fact", "One."))
+		gone := writeVersionT(t, s, forgetChange(v1))
+		if got := showT(t, "fact"); got != forgetText(gone) {
+			t.Errorf("show of a forgotten memory by its name prints %q, want %q", got, forgetText(gone))
+		}
+	})
+	t.Run("a live memory before a forgotten one", func(t *testing.T) {
+		s := openStoreT(t, storeEnv(t))
+		old := writeVersionT(t, s, memory("dev", "fact", "Old."))
+		writeVersionT(t, s, forgetChange(old))
+		writeVersionT(t, s, memory("", "fact", "Live."))
+		if got := showT(t, "fact"); !strings.Contains(got, "Live.") {
+			t.Errorf("show prints %q, want the live memory", got)
+		}
+	})
+	for _, tt := range []struct {
+		name   string
+		places [][2]string // the level and the name of each memory
+		forget bool
+	}{
+		{"two live memories at two levels", [][2]string{{"", "fact"}, {"dev", "fact"}}, false},
+		{"two live memories in two topic folders", [][2]string{{"", "a/fact"}, {"", "b/fact"}}, false},
+		{"two forgotten memories", [][2]string{{"", "fact"}, {"dev", "fact"}}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := openStoreT(t, storeEnv(t))
+			var want []string
+			for _, p := range tt.places {
+				v := writeVersionT(t, s, memory(p[0], p[1], "One."))
+				if tt.forget {
+					writeVersionT(t, s, forgetChange(v))
+				}
+				at, err := sqlstore.PathOf(p[0], "memory", p[1])
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, at+" (doc:"+v.Doc+")")
+			}
+			out, err := run(t, t.TempDir(), "", "show", "fact")
+			if err == nil || !strings.Contains(err.Error(), "the name fact names 2 memories") || !strings.Contains(err.Error(), "memcore show doc:<id> prints one") {
+				t.Fatalf("show fact returned %v, want the error of two memories\n%s", err, out)
+			}
+			for _, w := range want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("the error %q does not name %s", err, w)
+				}
+			}
+		})
+	}
+	t.Run("a note with the name", func(t *testing.T) {
+		s := openStoreT(t, storeEnv(t))
+		writeVersionT(t, s, sqlstore.Change{Kind: "note", Name: "fact", Body: []byte(text("A note."))})
+		out, err := run(t, t.TempDir(), "", "show", "fact")
+		want := "no memory has the name fact, and no document lies at the path fact: memcore orient lists the documents"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("show fact returned %v, want %q\n%s", err, want, out)
+		}
+	})
+}
+
+func TestHelpOfShowAndHistoryNameAMemory(t *testing.T) {
+	newHome(t)
+	storeEnv(t)
+	for _, args := range [][]string{{"help", "show"}, {"show", "--help"}, {"help", "history"}, {"history", "--help"}, {"show"}, {"history"}} {
+		out, err := run(t, t.TempDir(), "", args...)
+		text := out
+		if err != nil {
+			text += err.Error()
+		}
+		if !strings.Contains(text, "<path or name>") {
+			t.Errorf("%v does not say <path or name>:\n%s", args, text)
 		}
 	}
 }
