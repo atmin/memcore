@@ -14,7 +14,7 @@ import (
 // against its first parent. With a version, it prints the changed lines of that version in the unified format.
 func runHistory(env Env, args []string) error {
 	if len(args) < 1 || len(args) > 2 {
-		return usageErr("usage: memcore history <path> [<version>] | doc:<id> [<version>]")
+		return usageErr("usage: memcore history <path or name> [<version>] | doc:<id> [<version>]")
 	}
 	a, err := parseDocArg(args[0])
 	if err != nil {
@@ -35,6 +35,9 @@ func runHistory(env Env, args []string) error {
 	}
 	defer s.Close()
 	if a, err = resolveArg(s, a); err != nil {
+		return err
+	}
+	if a, err = nameArg(s, a); err != nil {
 		return err
 	}
 	if a.path != "" {

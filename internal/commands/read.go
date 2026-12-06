@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path"
@@ -158,9 +159,67 @@ func parseRef(ref string) (string, error) {
 	return ref, nil
 }
 
-// noDocument is the error of a path that holds no document.
+// noDocument is the error of a path that holds no document. A path with no slash may also be the name of a memory,
+// so its error names both readings.
 func noDocument(p string) error {
+	if !strings.Contains(p, "/") {
+		return inputErrf("no memory has the name %s, and no document lies at the path %s: memcore orient lists the documents", p, p)
+	}
 	return inputErrf("no document at %s: memcore orient lists the documents", p)
+}
+
+// nameArg settles a path with no slash that is the name of a memory: it sets the path of a to the path of that
+// memory, and keeps the version of a. A memory in a topic folder goes by the last part of its name. It takes the
+// one document with a live head of the name, and with none, the one document with a forgotten head of the name, as
+// findDoc does for a path. Several documents give an error that names each path and id. With no memory of the name,
+// it returns a as it is.
+func nameArg(s *sqlstore.Store, a docArg) (docArg, error) {
+	if a.path == "" || strings.Contains(a.path, "/") {
+		return a, nil
+	}
+	hs, err := s.Heads()
+	if err != nil {
+		return a, err
+	}
+	live, forgotten := map[string]sqlstore.Version{}, map[string]sqlstore.Version{}
+	for _, h := range hs {
+		if h.Kind != "memory" || path.Base(h.Name) != a.path {
+			continue
+		}
+		if h.Forgotten {
+			forgotten[h.Doc] = h
+		} else {
+			live[h.Doc] = h
+		}
+	}
+	group := live
+	if len(group) == 0 {
+		group = forgotten
+	}
+	type found struct{ path, doc string }
+	var all []found
+	for doc, h := range group {
+		p, err := sqlstore.PathOf(h.Level, h.Kind, h.Name)
+		if err != nil {
+			return a, fmt.Errorf("place the version %s in a tree: %w", h.ID, err)
+		}
+		if !slices.ContainsFunc(all, func(f found) bool { return f.doc == doc }) {
+			all = append(all, found{p, doc})
+		}
+	}
+	switch len(all) {
+	case 0:
+		return a, nil
+	case 1:
+		a.path = all[0].path
+		return a, nil
+	}
+	slices.SortFunc(all, func(x, y found) int { return cmp.Or(strings.Compare(x.path, y.path), strings.Compare(x.doc, y.doc)) })
+	named := make([]string, len(all))
+	for i, f := range all {
+		named[i] = f.path + " (" + docPrefix + f.doc + ")"
+	}
+	return a, inputErrf("the name %s names %d memories: %s; memcore show %s<id> prints one", a.path, len(all), series(named), docPrefix)
 }
 
 // findDoc returns the document that a names, by design item 7 of the plan sqlite-reads:

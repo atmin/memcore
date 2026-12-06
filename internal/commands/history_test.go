@@ -205,3 +205,15 @@ func TestHistoryFindsADocument(t *testing.T) {
 		}
 	})
 }
+
+func TestHistoryFindsAMemoryByItsName(t *testing.T) {
+	s := openStoreT(t, storeEnv(t))
+	v1 := writeVersionT(t, s, sqlstore.Change{Level: "work/shop", Kind: "memory", Name: "payments/fact", Body: []byte("---\ndescription: Read when you need the fact.\n---\n\nOne.\n")})
+	writeVersionT(t, s, nextChange(v1, "---\ndescription: Read when you need the fact.\n---\n\nTwo.\n"))
+	if byName, byPath := historyT(t, "fact"), historyT(t, "work/shop/memories/payments/fact.md"); byName != byPath {
+		t.Errorf("history by the name prints\n%s\nwant the print by the path\n%s", byName, byPath)
+	}
+	if byName, byPath := historyT(t, "fact", v1.ID[:8]), historyT(t, "work/shop/memories/payments/fact.md", v1.ID[:8]); byName != byPath {
+		t.Errorf("history of a version by the name prints\n%s\nwant\n%s", byName, byPath)
+	}
+}

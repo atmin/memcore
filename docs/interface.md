@@ -9,8 +9,8 @@ Each document has versions, and the head is the version that no other version re
 | | Command | Does |
 | --- | --- | --- |
 | read | `orient` | Shows the voice, then the indexes from the working directory up to the root. At each level it prints the memories, skills, scripts, conventions and glossary, and the plans and notes as counts. It prints no sibling level. Before the indexes, it lists the commands of memcore with one sentence each. With a bucket, it adds one line when the oldest undelivered version is over an hour old. |
-| | `show <path>` | Prints a document by its path, or an index. `show <path>@<version>` prints an old version, and `show doc:<id>` names a document by its id. It prints a skill as you accepted it. It prints each head of a document in conflict. `show session:<id>` prints a transcript of the archive. A path also takes a leading slash or the scheme `memcore`. See **Addresses of show** below. |
-| | `history <path> [<version>]` | Lists the versions of a document, the newest first, with what each changed. With a version, it prints the changed lines of that version. |
+| | `show <path or name>` | Prints a document by its path, a memory also by its name, or an index. `show <path>@<version>` prints an old version, and `show doc:<id>` names a document by its id. It prints a skill as you accepted it. It prints each head of a document in conflict. `show session:<id>` prints a transcript of the archive. A path also takes a leading slash or the scheme `memcore`. See **Addresses of show** below. |
+| | `history <path or name> [<version>]` | Lists the versions of a document, or of a memory by its name, the newest first, with what each changed. With a version, it prints the changed lines of that version. |
 | | `search [--memory \| --transcripts] <words>` | Prints the best 20 documents that hold every word, then the best 20 lines of the transcripts. `--memory` prints only the documents, and `--transcripts` only the lines. See [Transcripts](transcripts.md) and [The search of the documents](#the-search-of-the-documents). |
 | | `help [<command>]` | Shows the input of a command, with one valid example. `memcore <command> --help` does the same. |
 | | `version` | Prints the version of memcore, and the commit that it was built from when the build records one. A build from source prints `dev` as its version. |
@@ -43,6 +43,8 @@ Only you run `accept`, `import`, `purge`, `ui`, `init`, `join` and a reflect pas
 - `/work/shop/notes/example.md`, the path with a leading slash;
 - `memcore:///work/shop/notes/example.md`, a link of the scheme `memcore`.
 
+A memory also goes by its name, as `show example-memory`. An argument with no `/` names a memory by its name before any path, as in `revise` and `forget`. A memory in a topic folder goes by the last part of its name. A live memory comes before a forgotten one. When two live memories share a name, `show` names each by its path and its `doc:<id>`. With no live memory, the same holds for two forgotten memories.
+
 Each form starts at the root of the store, from any working directory. A leading slash never names a file on disk. A link takes no host, no query and no fragment. So a raw `?` or `#` in a link is an error. A plain path keeps `%`, `?` and `#` as they are.
 
 A link decodes its escapes once, as these examples show:
@@ -52,7 +54,7 @@ A link decodes its escapes once, as these examples show:
 
 Each form takes a version, as `/work/shop/notes/example.md@<version>`. A name that ends in `@` and hex stays a name while a document holds that name. The root and a folder name no document. `show README.md` prints the index of the root. `show <level>/README.md` prints the index of a level, and `show <topic folder>/README.md` the index of a topic folder.
 
-An argument that starts with `memcore:` is always a link. So a path whose first folder starts with `memcore:` needs a leading slash. `doc:<id>` and `session:<id>` take no slash and no scheme. `history` and the write commands take only a path from the root, with no slash and no scheme. `ui` takes all three forms, as [Wiki](wiki.md) describes.
+An argument that starts with `memcore:` is always a link. So a path whose first folder starts with `memcore:` needs a leading slash. `doc:<id>` and `session:<id>` take no slash and no scheme. `history` and the write commands take a path from the root, with no slash and no scheme. `history`, `revise` and `forget` also take the name of a memory. `ui` takes all three forms, as [Wiki](wiki.md) describes.
 
 **The wiki.** `memcore ui` opens the wiki, a local page that shows the store in the default browser. The resident memcore serves it. It only reads, so it changes no document. `ui --stop` stops the resident memcore, and `ui --install` registers the scheme `memcore`. See [Wiki](wiki.md).
 
@@ -254,7 +256,9 @@ The index holds three columns of each document: its path, its description, and i
 
 A word matches a whole word of a column, without regard to case. The tokenizer `unicode61` splits a path at each `/`, `.` and `-`, so `search` matches a word of a path. An argument with a space is a phrase, and no word is an operator. A document must hold every word.
 
-The score is `bm25` with the weight 10 for the path, 5 for the description and 1 for the body. `bm25` also counts how often a word occurs, and how long a document is. So a match in the path usually ranks above a match in the description. A match in the description usually ranks above a match in the body.
+Each column also has an index of its own. The score is the sum of the `bm25` of each column, times its weight. The weight is 10 for the path, 5 for the description and 1 for the body. `bm25` counts how often a word occurs, and how long its column is. So a long body does not weaken a match in the path.
+
+A match in the path usually ranks above a match in the description. A match in the description usually ranks above a match in the body. A word that most paths hold weighs little in the path, as any common word does.
 
 `search` at the terminal doubles the score of a document at a level on the path of the working directory. Those levels are the root, the level of the directory, and each level between them. Outside home, no level gets the boost. The wiki has no working directory, so it boosts no level. A tie keeps the order in which the store lists the documents.
 

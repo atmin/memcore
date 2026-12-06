@@ -25,8 +25,10 @@ type RankHit struct {
 }
 
 // Rank builds an FTS5 index of docs in a database in memory, and returns the documents that hold every word, the
-// best first, at most limit of them. A limit of 0 or less keeps every hit. The score of a document is bm25 with the
-// weights 10 for the path, 5 for the description and 1 for the body, times nearBoost for a Near document. A tie goes
+// best first, at most limit of them. A limit of 0 or less keeps every hit. The score of a document is the sum of
+// the bm25 of each column, with the weights 10 for the path, 5 for the description and 1 for the body, times
+// nearBoost for a Near document. Each column has its own index, so bm25 measures the length of each column apart,
+// and a long body does not weaken a match in the path. A tie goes
 // to the lower index. Each word is a quoted string of FTS5, so no word is an operator, and a word with a space in it
 // is a phrase. With prefix, the last word also matches as a prefix. No word gives an error, and no match gives no
 // hit.
@@ -45,6 +47,11 @@ func Rank(docs []RankDoc, words []string, prefix bool, limit int) ([]RankHit, er
 	if _, err := db.Exec(`CREATE VIRTUAL TABLE doc USING fts5 (path, description, body, tokenize = 'unicode61')`); err != nil {
 		return nil, fmt.Errorf("rank the documents: create the index: %w", err)
 	}
+	for _, c := range rankColumns {
+		if _, err := db.Exec(`CREATE VIRTUAL TABLE ` + c.table + ` USING fts5 (text, tokenize = 'unicode61')`); err != nil {
+			return nil, fmt.Errorf("rank the documents: create the index of the %s: %w", c.name, err)
+		}
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("rank the documents: fill the index: %w", err)
@@ -54,9 +61,21 @@ func Rank(docs []RankDoc, words []string, prefix bool, limit int) ([]RankHit, er
 	if err != nil {
 		return nil, fmt.Errorf("rank the documents: fill the index: %w", err)
 	}
+	columns := make([]*sql.Stmt, len(rankColumns))
+	for j, c := range rankColumns {
+		if columns[j], err = tx.Prepare(`INSERT INTO ` + c.table + ` (rowid, text) VALUES (?, ?)`); err != nil {
+			return nil, fmt.Errorf("rank the documents: fill the index of the %s: %w", c.name, err)
+		}
+		defer columns[j].Close()
+	}
 	for i, d := range docs {
 		if _, err := insert.Exec(i, d.Path, d.Description, d.Body); err != nil {
 			return nil, fmt.Errorf("rank the documents: index %s: %w", d.Path, err)
+		}
+		for j, text := range []string{d.Path, d.Description, d.Body} {
+			if _, err := columns[j].Exec(i, text); err != nil {
+				return nil, fmt.Errorf("rank the documents: index the %s of %s: %w", rankColumns[j].name, d.Path, err)
+			}
 		}
 	}
 	if err := insert.Close(); err != nil {
@@ -65,8 +84,12 @@ func Rank(docs []RankDoc, words []string, prefix bool, limit int) ([]RankHit, er
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("rank the documents: fill the index: %w", err)
 	}
+	scores, err := columnScores(db, rankAnyQuery(words, prefix))
+	if err != nil {
+		return nil, err
+	}
 	markOpen, markClose := rankMarks(docs)
-	rows, err := db.Query(`SELECT rowid, bm25(doc, 10, 5, 1),
+	rows, err := db.Query(`SELECT rowid,
 		snippet(doc, 2, ?1, ?2, '…', 16), snippet(doc, 1, ?1, ?2, '…', 16), snippet(doc, 0, ?1, ?2, '…', 16)
 		FROM doc WHERE doc MATCH ?3`, markOpen, markClose, query)
 	if err != nil {
@@ -81,10 +104,11 @@ func Rank(docs []RankDoc, words []string, prefix bool, limit int) ([]RankHit, er
 	for rows.Next() {
 		var s scored
 		var body, description, path string
-		if err := rows.Scan(&s.Index, &s.score, &body, &description, &path); err != nil {
+		if err := rows.Scan(&s.Index, &body, &description, &path); err != nil {
 			return nil, fmt.Errorf("rank the documents: search: %w", err)
 		}
 		s.Text = rankText(body, description, path, markOpen, markClose)
+		s.score = scores[s.Index]
 		// bm25 gives a lower score to a better match, and every score is below zero.
 		if s.Index >= 0 && s.Index < len(docs) && docs[s.Index].Near {
 			s.score *= nearBoost
@@ -156,10 +180,59 @@ func rankText(body, description, path, markOpen, markClose string) string {
 	return clean(path)
 }
 
+// rankColumns are the columns of a document that Rank scores, each with the table of its own index and its weight,
+// in the order path, description, body.
+var rankColumns = []struct {
+	name, table string
+	weight      float64
+}{
+	{"path", "rank_path", 10},
+	{"description", "rank_description", 5},
+	{"body", "rank_body", 1},
+}
+
+// columnScores returns the score of each document that matches query in any column: the sum of the bm25 of each
+// column that matches, times the weight of the column. A column with no match adds 0.
+func columnScores(db *sql.DB, query string) (map[int]float64, error) {
+	scores := map[int]float64{}
+	for _, c := range rankColumns {
+		rows, err := db.Query(`SELECT rowid, bm25(`+c.table+`) FROM `+c.table+` WHERE `+c.table+` MATCH ?`, query)
+		if err != nil {
+			return nil, fmt.Errorf("rank the documents: score the %s: %w", c.name, err)
+		}
+		for rows.Next() {
+			var i int
+			var score float64
+			if err := rows.Scan(&i, &score); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("rank the documents: score the %s: %w", c.name, err)
+			}
+			scores[i] += c.weight * score
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, fmt.Errorf("rank the documents: score the %s: %w", c.name, err)
+		}
+	}
+	return scores, nil
+}
+
 // rankQuery returns the FTS5 query of words, as archive.matchQuery builds it: each word as a string, with each "
 // doubled, joined with spaces, so FTS5 needs every one. A blank word counts for nothing. With prefix, the last word
 // gets a * after its closing quote.
 func rankQuery(words []string, prefix bool) string {
+	return strings.Join(rankParts(words, prefix), " ")
+}
+
+// rankAnyQuery returns the FTS5 query of words that needs any one of them: the parts of rankQuery joined with OR.
+func rankAnyQuery(words []string, prefix bool) string {
+	return strings.Join(rankParts(words, prefix), " OR ")
+}
+
+// rankParts returns the parts of a query of words: each word as a string, with each " doubled. A blank word counts
+// for nothing. With prefix, the last part gets a * after its closing quote.
+func rankParts(words []string, prefix bool) []string {
 	var parts []string
 	for _, w := range words {
 		if strings.TrimSpace(w) == "" {
@@ -170,5 +243,5 @@ func rankQuery(words []string, prefix bool) string {
 	if prefix && len(parts) > 0 {
 		parts[len(parts)-1] += "*"
 	}
-	return strings.Join(parts, " ")
+	return parts
 }
