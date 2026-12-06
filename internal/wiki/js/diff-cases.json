@@ -1,0 +1,81 @@
+{
+  "comment": "The shared cases of the diff of review. internal/commands/lines_test.go checks unified, and internal/wiki/js/diff.test.js checks diff.js, against each want. The rule budget is built by both runners: see budgetCase in each.",
+  "names": [
+    "x@old",
+    "x@new"
+  ],
+  "cases": [
+    {
+      "name": "equal texts",
+      "old": "a\nb\n",
+      "new": "a\nb\n",
+      "want": ""
+    },
+    {
+      "name": "a text from empty",
+      "old": "",
+      "new": "a\nb\n",
+      "want": "--- x@old\n+++ x@new\n@@ -0,0 +1,2 @@\n+a\n+b\n"
+    },
+    {
+      "name": "a text to empty",
+      "old": "a\nb\n",
+      "new": "",
+      "want": "--- x@old\n+++ x@new\n@@ -1,2 +0,0 @@\n-a\n-b\n"
+    },
+    {
+      "name": "a change at the start",
+      "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n",
+      "new": "first\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n",
+      "want": "--- x@old\n+++ x@new\n@@ -1,4 +1,4 @@\n-line 1\n+first\n line 2\n line 3\n line 4\n"
+    },
+    {
+      "name": "a change at the end",
+      "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n",
+      "new": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nlast\n",
+      "want": "--- x@old\n+++ x@new\n@@ -5,4 +5,4 @@\n line 5\n line 6\n line 7\n-line 8\n+last\n"
+    },
+    {
+      "name": "two hunks",
+      "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+      "new": "line 1\ntwo\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\neighteen\nline 19\nline 20\n",
+      "want": "--- x@old\n+++ x@new\n@@ -1,5 +1,5 @@\n line 1\n-line 2\n+two\n line 3\n line 4\n line 5\n@@ -15,6 +15,6 @@\n line 15\n line 16\n line 17\n-line 18\n+eighteen\n line 19\n line 20\n"
+    },
+    {
+      "name": "hunks that join",
+      "old": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+      "new": "line 1\nline 2\nline 3\nline 4\nfive\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\ntwelve\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n",
+      "want": "--- x@old\n+++ x@new\n@@ -2,14 +2,14 @@\n line 2\n line 3\n line 4\n-line 5\n+five\n line 6\n line 7\n line 8\n line 9\n line 10\n line 11\n-line 12\n+twelve\n line 13\n line 14\n line 15\n"
+    },
+    {
+      "name": "a last line with no newline",
+      "old": "a\nb",
+      "new": "a\nc",
+      "want": "--- x@old\n+++ x@new\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n"
+    },
+    {
+      "name": "a newline added at the end",
+      "old": "a\nb",
+      "new": "a\nb\n",
+      "want": "--- x@old\n+++ x@new\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n"
+    },
+    {
+      "name": "a tie of repeated lines",
+      "old": "a\nb\na\n",
+      "new": "b\na\nb\n",
+      "want": "--- x@old\n+++ x@new\n@@ -1,3 +1,3 @@\n-a\n b\n a\n+b\n"
+    },
+    {
+      "name": "a tie of a replaced line",
+      "old": "x\ny\nx\ny\n",
+      "new": "y\nx\ny\nx\n",
+      "want": "--- x@old\n+++ x@new\n@@ -1,4 +1,4 @@\n-x\n y\n x\n y\n+x\n"
+    },
+    {
+      "name": "a line of HTML",
+      "old": "a\n",
+      "new": "a\n<script>alert(1)</script>\n",
+      "want": "--- x@old\n+++ x@new\n@@ -1 +1,2 @@\n a\n+<script>alert(1)</script>\n"
+    }
+  ]
+}

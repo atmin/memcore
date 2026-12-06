@@ -1,7 +1,7 @@
 // The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows } from "../static/nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows, acceptLine } from "../static/nav.js";
 
 test("pathOf", () => {
   const cases = [
@@ -250,4 +250,9 @@ test("finderRows", () => {
     ["name b/x.md", "name a/x.md"],
     "the folder of the open page wins a tie of strong paths",
   );
+});
+
+test("acceptLine", () => {
+  assert.equal(acceptLine(["0123456789ab"]), "memcore accept 0123456789ab");
+  assert.equal(acceptLine(["0123456789ab", "ba9876543210"]), "memcore accept 0123456789ab ba9876543210");
 });

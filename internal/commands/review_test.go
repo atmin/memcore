@@ -939,3 +939,94 @@ func TestAnAcceptReachesAMachineThatJoinsAfterACompaction(t *testing.T) {
 	wantFile(t, c.dir, "bin/check", checkOne, 0o755)
 	wantLink(t, c.home, c.dir, "check", "bin/check")
 }
+
+// TestReviewPrintsExactly checks the whole print of review, byte for byte: the order of the blocks, the blank lines
+// between them, the notes of a block, a block with no changed lines, and the changed lines.
+func TestReviewPrintsExactly(t *testing.T) {
+	_, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	acceptVersionsT(t, s, v1)
+	v2 := nextCheck(t, s, v1)
+	other := writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "other", Exec: true, Body: []byte("#!/bin/sh\necho other")})
+	gone := writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "gone", Exec: true, Body: []byte("#!/bin/sh\necho gone\n")})
+	if err := s.Purge(gone.Body, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"One fact.", "Another fact."} {
+		writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "fact", Body: []byte(memoryText("fact", "Read when you need the fact.", body))})
+	}
+	conflict, err := s.Conflicts()
+	if err != nil || len(conflict) != 1 {
+		t.Fatalf("the store has the conflicts %v, %v; want one", conflict, err)
+	}
+
+	want := "bin/check has a version that is not accepted: " + versionLabel(v2) + "\n" +
+		"--- bin/check@" + v1.ID[:12] + "\n" +
+		"+++ bin/check@" + v2.ID[:12] + "\n" +
+		"@@ -1,3 +1,3 @@\n" +
+		" #!/bin/sh\n" +
+		"-# Run when you check.\n" +
+		"-echo one\n" +
+		"+# Run when you check twice.\n" +
+		"+echo two\n" +
+		"\n" +
+		"bin/gone has a version that is not accepted: " + versionLabel(gone) + "\n" +
+		"Its document has no accepted version.\n" +
+		"Its body is purged.\n" +
+		"\n" +
+		"bin/other has a version that is not accepted: " + versionLabel(other) + "\n" +
+		"Its document has no accepted version.\n" +
+		"It sets the executable flag.\n" +
+		"--- /dev/null\n" +
+		"+++ bin/other@" + other.ID[:12] + "\n" +
+		"@@ -0,0 +1,2 @@\n" +
+		"+#!/bin/sh\n" +
+		"+echo other\n" +
+		"\\ No newline at end of file\n" +
+		"\n" +
+		"The store has 1 conflicts:\n" +
+		"- " + (&sqlstore.ConflictError{Conflict: conflict[0]}).Error() + ".\n"
+	if got := reviewT(t); got != want {
+		t.Errorf("review prints\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestReviewPartsMatchTheText checks the fields of each item of reviewParts, and that the print of review joins the
+// text of the parts.
+func TestReviewPartsMatchTheText(t *testing.T) {
+	_, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	acceptVersionsT(t, s, v1)
+	v2 := nextCheck(t, s, v1)
+	other := writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "other", Exec: true, Body: []byte("#!/bin/sh\necho other\n")})
+	dir, err := storeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	items, notices, err := reviewParts(s, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []reviewItem{
+		{path: "bin/check", version: v2.ID[:12], header: "bin/check has a version that is not accepted: " + versionLabel(v2),
+			oldName: "bin/check@" + v1.ID[:12], newName: "bin/check@" + v2.ID[:12], old: splitLines(checkOne), new: splitLines(checkTwo), lines: true},
+		{path: "bin/other", version: other.ID[:12], header: "bin/other has a version that is not accepted: " + versionLabel(other),
+			notes:   []string{"Its document has no accepted version.", "It sets the executable flag."},
+			oldName: "/dev/null", newName: "bin/other@" + other.ID[:12], new: splitLines("#!/bin/sh\necho other\n"), lines: true},
+	}
+	if fmt.Sprintf("%#v", items) != fmt.Sprintf("%#v", want) {
+		t.Errorf("reviewParts gives the items\n%#v\nwant\n%#v", items, want)
+	}
+	if len(notices) != 0 {
+		t.Errorf("reviewParts gives the notices %q, want none", notices)
+	}
+	text, err := reviewText(s, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined := items[0].text() + "\n" + items[1].text(); text != joined {
+		t.Errorf("review prints\n%s\nbut its parts join to\n%s", text, joined)
+	}
+}

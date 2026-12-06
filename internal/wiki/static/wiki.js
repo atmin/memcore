@@ -3,7 +3,8 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, finderRows } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
+import { renderDiff } from "./diff.js";
 
 (function () {
   const main = document.getElementById("main");
@@ -549,6 +550,28 @@ import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows
     else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
   }
 
+  // reviewLoad holds the one fetch of /-/api/review of the page, so the count of the header and the review page show
+  // the same answer.
+  let reviewLoad = null;
+
+  // loadReview asks the server once for what waits for a review. It returns { review }, or { error } with the cause as
+  // the page shows it.
+  function loadReview() {
+    if (!reviewLoad) {
+      reviewLoad = (async () => {
+        let resp;
+        try {
+          resp = await fetch("/-/api/review");
+        } catch (e) {
+          return { error: "The wiki does not answer: memcore ui starts it." };
+        }
+        if (!resp.ok) return { error: `The review failed: ${await resp.text()}` };
+        return { review: await resp.json() };
+      })();
+    }
+    return reviewLoad;
+  }
+
   // pages are the pages of memcore itself, under the reserved prefix: memcore://app/<name>.
   const pages = {};
 
@@ -589,7 +612,51 @@ import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows
     );
   };
 
+  // pages.review shows what waits for the accept of the person, as memcore review prints it: each held version with
+  // its diff against the accepted version, and the other blocks. It writes nothing: it gives the line of accept to
+  // copy to a terminal, where only the person runs it.
+  pages.review = async function () {
+    document.title = "Review - memcore";
+    schemeLink("memcore://app/review");
+    const head = el("h1", {}, "Review");
+    main.replaceChildren(head, el("p", { class: "muted" }, "Loading."));
+    const { review, error } = await loadReview();
+    if (error) {
+      main.replaceChildren(head, el("p", { class: "muted" }, error));
+      return;
+    }
+    const { waiting, notices } = review;
+    if (!waiting.length && !notices.length) {
+      main.replaceChildren(head, el("p", { class: "muted" }, "Nothing waits for a review."));
+      return;
+    }
+    const box = [head];
+    if (waiting.length) {
+      box.push(el("p", {}, "Only you run accept, at a terminal."));
+      if (waiting.length > 1) box.push(el("p", {}, el("code", { class: "accept" }, acceptLine(waiting.map((w) => w.version)))));
+    }
+    for (const w of waiting) {
+      const item = el("section", { class: "held" }, el("h2", { class: "mono" }, w.header));
+      if (w.path) item.append(el("p", {}, el("a", { class: "mono", href: schemeOf(w.path) }, w.path)));
+      for (const note of w.notes) item.append(el("p", { class: "muted" }, note));
+      if (w.diff) item.append(renderDiff(el, w.old_name, w.new_name, w.old, w.new));
+      item.append(el("p", {}, el("code", { class: "accept" }, acceptLine([w.version]))));
+      box.push(item);
+    }
+    for (const n of notices) box.push(el("pre", { class: "source" }, n));
+    main.replaceChildren(...box);
+  };
+
+  // reviewCount writes the count of held versions into the link of the header: Review (<n>) when one or more are
+  // held. A failed fetch leaves Review.
+  async function reviewCount() {
+    const { review } = await loadReview();
+    const n = review ? review.waiting.length : 0;
+    if (n > 0) document.getElementById("review").textContent = `Review (${n})`;
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
+    reviewCount();
     document.addEventListener("click", follow);
     document.addEventListener("auxclick", follow);
     const p = pathOf(location.pathname);

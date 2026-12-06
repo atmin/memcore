@@ -102,7 +102,7 @@ func TestLinksKeepScheme(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`<a class="brand" href="memcore:///">`, `<a class="search" href="memcore://app/search">`} {
+	for _, want := range []string{`<a class="brand" href="memcore:///">`, `<a id="review" class="review" href="memcore://app/review">`, `<a class="search" href="memcore://app/search">`} {
 		if !strings.Contains(string(page), want) {
 			t.Errorf("index.html holds no %s", want)
 		}
@@ -128,5 +128,45 @@ func TestEmptyRootNamesImport(t *testing.T) {
 		if !strings.Contains(string(js), want) {
 			t.Errorf("wiki.js holds no %s", want)
 		}
+	}
+}
+
+// TestReviewPageWritesNothing checks that the review page only reads: the page fetches the review once, with no
+// method, and the body of pages.review holds no button, no form and no use of the clipboard. The page reaches the diff only through renderDiff, so a diff library
+// can replace diff.js. The test reads only the body of pages.review, so the buttons of the crumbs stay.
+func TestReviewPageWritesNothing(t *testing.T) {
+	data, err := static.ReadFile("static/wiki.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(data)
+	if !strings.Contains(js, `import { renderDiff } from "./diff.js";`) || strings.Count(js, `"./diff.js"`) != 1 {
+		t.Error(`wiki.js imports more than renderDiff from ./diff.js, or not it`)
+	}
+	start := strings.Index(js, "pages.review = async function () {")
+	if start < 0 {
+		t.Fatal("wiki.js holds no pages.review")
+	}
+	end := strings.Index(js[start:], "\n  };\n")
+	if end < 0 {
+		t.Fatal("pages.review has no end")
+	}
+	body := js[start : start+end]
+	for _, bad := range []string{`"button"`, `"form"`, `"input"`, "navigator.clipboard", "method", "innerHTML", "addEventListener"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("pages.review holds %s", bad)
+		}
+	}
+	if strings.Contains(body, "fetch(") || !strings.Contains(body, "await loadReview()") {
+		t.Error("pages.review fetches by itself, or does not call loadReview")
+	}
+	if n := strings.Count(js, `fetch("/-/api/review")`); n != 1 || strings.Count(js, `"/-/api/review"`) != 1 {
+		t.Errorf("wiki.js fetches the review %d times, want once, in loadReview", n)
+	}
+	if !strings.Contains(js, `resp = await fetch("/-/api/review");`) {
+		t.Error("loadReview fetches the review with options")
+	}
+	if !strings.Contains(body, "renderDiff(el, w.old_name, w.new_name, w.old, w.new)") {
+		t.Error("pages.review renders no diff through renderDiff with el")
 	}
 }

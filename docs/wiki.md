@@ -1,6 +1,6 @@
 # Wiki
 
-The wiki shows the documents of the store in the default browser. It lets you read, follow links and search. It writes nothing.
+The wiki shows the documents of the store in the default browser. It lets you read, follow links and search. It also shows what waits for your accept. It writes nothing.
 
 The wiki shows documents only. The transcripts stay at the terminal, with `search` and `show session:<id>`.
 
@@ -12,12 +12,13 @@ The server needs no token and no cookie. Any program on the machine can read the
 
 A document has the address `http://localhost:6362/<path>`, with the path that `show` takes. The address of the root ends in `/`.
 
-The prefix `/-/` holds the pages of memcore itself, such as the search at `/-/search`. The store refuses a write to a path that starts with `-/`, so no document has an address under the prefix.
+The prefix `/-/` holds the pages of memcore itself: the search at `/-/search`, and the review at `/-/review`. The store refuses a write to a path that starts with `-/`, so no document has an address under the prefix.
 
-The server gives the page four answers under the prefix:
+The server gives the page five answers under the prefix:
 - `/-/api/page?path=<path>` gives the content of a path: the text of a document, or the lines of a folder. A line of a folder carries `"folder": true`.
 - `/-/api/search?q=<words>` gives the best 50 documents that hold every word, with the cut of the text that matches. [The search of the documents](interface.md#the-search-of-the-documents) states the rank. With `prefix=1`, the last word also matches as a prefix, so `wik` matches `wiki`.
 - `/-/api/paths` gives the path of each document that has a page, of each level and of each topic folder. A folder carries `"folder": true`.
+- `/-/api/review` gives what `review` prints. Each held version comes with its path, its version id of 12 characters, its first line and its notes. It also comes with two texts, the accepted one and the held one, and no diff. Each other block of `review` comes as its text.
 - `/-/version` gives the version of memcore and the store that it serves.
 
 ## The page
@@ -35,7 +36,9 @@ A level, a kind folder and a topic folder show their index lines. A skill folder
 
 The page embeds two vendored files, pinned by SHA-256: marked and DOMPurify. memcore fetches no file at run time, so the wiki works offline.
 
-The page is plain JavaScript with no build step. `nav.js` is an ES module with the pure functions of the page. They give the paths, the rows of a tree and its keys. They also give the fuzzy match and the rows of the box of Cmd+K. `node --test` checks it with the tests in `internal/wiki/js`, with no npm. `wiki.js` imports it, and builds the page.
+The page is plain JavaScript with no build step. `nav.js` is an ES module with the pure functions of the page. They give the paths, the rows of a tree and its keys. They also give the fuzzy match and the rows of the box of Cmd+K. `diff.js` is an ES module with the diff of the review page. It ports the diff of `review`, and a table of cases in `internal/wiki/js` pins the two to the same lines. `node --test` checks both modules with the tests in `internal/wiki/js`, with no npm. `wiki.js` imports them, and builds the page.
+
+`wiki.js` reaches the diff only through `renderDiff` of `diff.js`. So a diff library can replace that one module, and keep its tests. Such a library is a new dependency. It is vendored, pinned by SHA-256, and served from the origin of the wiki, as DOMPurify is.
 
 ## Navigation
 
@@ -58,6 +61,19 @@ Cmd+K on macOS, and Ctrl+K on other systems, opens a box that goes to a document
 A path gives one row, in its first group. The paths of the first and the third group rank by the match of their letters. Of two equal matches, the path that shares more leading folders with the open page comes first. Then the shorter path comes first, and then the order of the alphabet.
 
 The box shows the paths at each key. It asks for the text 150 ms after the last key. It drops an answer that is older than the last key. It shows the best 20 rows, with the matched letters in bold. Enter or a click opens the selected row, and Escape or a click outside closes the box. The page takes no other key, so Cmd+P still prints.
+
+## The review page
+
+The review page at `memcore://app/review` shows what `review` prints. A held version is a version of a skill, a script or a conventions file that no accept covers yet.
+- Each held version shows its first line, a link to its document, and its notes.
+- Its diff against the accepted version follows, in the unified format with 3 kept lines. `diff.js` computes it in the page from the two texts.
+- Each line of the diff is text, with a colour for an added line, a removed line and a hunk line. No line of a held version enters the page as HTML.
+- Below the diff, a line `memcore accept <version>` waits to be copied. One click selects the whole line. With two or more held versions, the page also starts with one line that accepts all of them.
+- The conflicts, the objects that the last sync refused, and the undelivered versions follow as text.
+
+The review shows no button and no form, and the page sends no request that writes. The crumbs of the header keep their buttons, which only open menus. Only you run `accept`, at a terminal.
+
+The header of each page links to the review page. It shows `Review (<n>)` when `n` versions are held.
 
 ## The port
 

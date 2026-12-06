@@ -46,6 +46,28 @@ type Backend interface {
 	Search(ctx context.Context, words []string, prefix bool) ([]Hit, error)
 	// Paths returns the path of each document that has a page, and of each level and topic folder, sorted.
 	Paths(ctx context.Context) ([]Path, error)
+	// Review returns what waits for the accept of the person, as memcore review prints it.
+	Review(ctx context.Context) (Review, error)
+}
+
+// Review is the answer of /-/api/review: each held version, and the other blocks of memcore review.
+type Review struct {
+	Waiting []Waiting `json:"waiting"`
+	Notices []string  `json:"notices"` // the text of each other block: the conflicts, the refused objects, the undelivered versions
+}
+
+// Waiting is one held version: a version of a skill, a script or a conventions file that no accept covers yet. It
+// holds the two texts of its changed lines, not a diff, so the page computes the diff.
+type Waiting struct {
+	Path    string   `json:"path"`    // the path of the document, with no leading slash; "" when the version has none
+	Version string   `json:"version"` // the first 12 characters of the id, as memcore accept takes them
+	Header  string   `json:"header"`  // the first line of the block, as memcore review prints it
+	Notes   []string `json:"notes"`   // a line for each change that the changed lines do not show
+	OldName string   `json:"old_name"`
+	NewName string   `json:"new_name"`
+	Old     string   `json:"old"`  // the accepted text, or "" when the diff starts from no text
+	New     string   `json:"new"`  // the held text, or "" for a forget
+	Diff    bool     `json:"diff"` // the page shows the changed lines; false when the body of the version is unreadable
 }
 
 // Paths is the answer of /-/api/paths: every path that Cmd+K finds.
@@ -244,6 +266,21 @@ func (s *Server) routes() http.Handler {
 		}
 		reply(w)(Paths{Paths: paths}, err)
 	})
+	mux.HandleFunc("GET "+Prefix+"api/review", func(w http.ResponseWriter, r *http.Request) {
+		rv, err := s.Backend.Review(r.Context())
+		if rv.Waiting == nil {
+			rv.Waiting = []Waiting{}
+		}
+		if rv.Notices == nil {
+			rv.Notices = []string{}
+		}
+		for i := range rv.Waiting {
+			if rv.Waiting[i].Notes == nil {
+				rv.Waiting[i].Notes = []string{}
+			}
+		}
+		reply(w)(rv, err)
+	})
 	mux.HandleFunc("GET "+Prefix+"version", func(w http.ResponseWriter, r *http.Request) {
 		reply(w)(Version{Version: s.Version, Store: s.Store}, nil)
 	})
@@ -254,6 +291,9 @@ func (s *Server) routes() http.Handler {
 		panic(err) // the embedded page always exists
 	}
 	mux.HandleFunc("GET "+Prefix+"search", func(w http.ResponseWriter, r *http.Request) {
+		servePage(w, r, page)
+	})
+	mux.HandleFunc("GET "+Prefix+"review", func(w http.ResponseWriter, r *http.Request) {
 		servePage(w, r, page)
 	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
