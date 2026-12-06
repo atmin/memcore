@@ -91,6 +91,28 @@ A memory of a second level.
 `, false},
 }
 
+// skillOne and skillTwo are the accepted and the held version of the skill of the check. The held version holds a
+// line of HTML, which the review page shows as text.
+const (
+	skillOne = "---\nname: check\ndescription: \"Use when you check the review page.\"\n---\n\n# Check\n\nRead the page.\nLook at the diff.\n"
+	skillTwo = "---\nname: check\ndescription: \"Use when you check the review page.\"\n---\n\n# Check\n\nRead the page twice.\nLook at the diff.\n<script>document.title = \"PWNED by a diff\"</script>\n"
+)
+
+// heldRevise writes the skill of the check, accepts its first version, and writes a held second version.
+func heldRevise(st *sqlstore.Store) error {
+	v1, err := st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "skill", Name: "check/SKILL.md", Body: []byte(skillOne)})
+	if err != nil {
+		return fmt.Errorf("write the skill of the check: %w", err)
+	}
+	if err := st.Accept([]string{v1.ID}); err != nil {
+		return fmt.Errorf("accept the skill of the check: %w", err)
+	}
+	if _, err := st.Write(sqlstore.Change{Parents: []string{v1.ID}, Level: "work", Kind: "skill", Name: "check/SKILL.md", Body: []byte(skillTwo)}); err != nil {
+		return fmt.Errorf("revise the skill of the check: %w", err)
+	}
+	return nil
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "wiki-check: %v\n", err)
@@ -116,6 +138,10 @@ func run() error {
 			st.Close()
 			return fmt.Errorf("write the fixture: %w", err)
 		}
+	}
+	if err := heldRevise(st); err != nil {
+		st.Close()
+		return err
 	}
 	if err := st.Close(); err != nil {
 		return fmt.Errorf("close the store: %w", err)
@@ -164,6 +190,12 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     type menus, and press Enter: the note opens.
 17. Escape closes the box, and so does a click outside it. Tab keeps the focus in the box. Cmd+P on macOS, or
     Ctrl+P on another system, still opens the print dialog of the browser.
+18. Every page shows Review (2) in the header. A click on it opens %[1]s/-/review.
+19. The review page lists work/bin/run.sh whole, with green lines, and work/skills/check/SKILL.md with a red line
+    and green lines. The line <script>document.title = "PWNED by a diff"</script> shows as text, and the title of
+    the tab does not start with PWNED. The colours read in the light and the dark scheme of the system.
+20. One click on a line memcore accept <version> selects the whole line. The page starts with one line that
+    accepts both versions. The page shows no button, apart from the crumbs.
 
 Ctrl-C ends the check.
 `, base)
