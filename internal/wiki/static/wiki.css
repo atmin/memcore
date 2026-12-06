@@ -5,6 +5,9 @@
   --fg: #111111;
   --muted: #66655f;
   --border: #dddcd6;
+  --add: #e3f6e8;
+  --del: #fbe4e4;
+  --hunk: #2f5f9e;
   --radius: 8px;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -17,6 +20,9 @@
     --fg: #f2f2f0;
     --muted: #a3a29b;
     --border: #2e2e2c;
+    --add: #12301c;
+    --del: #3a1616;
+    --hunk: #8fb4e8;
   }
 }
 
@@ -79,3 +85,13 @@ main { max-width: 860px; margin: 0 auto; padding: 16px 24px 48px; }
 .finder-list b { font-weight: 700; }
 .finder-path, .finder-text { display: block; overflow: hidden; text-overflow: ellipsis; }
 .finder-text { font: 12px/1.5 var(--sans); }
+
+.held { margin-top: 32px; }
+.held h2 { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.diff { background: var(--surface); border-radius: var(--radius); padding: 8px 0; overflow-x: auto; font: 13px/1.5 var(--mono); }
+.diff span { display: block; padding: 0 10px; white-space: pre; }
+.diff .add { background: var(--add); }
+.diff .del { background: var(--del); }
+.diff .hunk { color: var(--hunk); }
+.diff .file, .diff .note { color: var(--muted); }
+.accept { font-family: var(--mono); font-size: 13px; padding: 2px 6px; background: var(--surface); border-radius: 4px; -webkit-user-select: all; user-select: all; }

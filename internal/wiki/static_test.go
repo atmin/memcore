@@ -130,3 +130,37 @@ func TestEmptyRootNamesImport(t *testing.T) {
 		}
 	}
 }
+
+// TestReviewPageWritesNothing checks that the review page only reads: its body fetches with no method, and holds no
+// button, no form and no use of the clipboard. The page reaches the diff only through renderDiff, so a diff library
+// can replace diff.js. The test reads only the body of pages.review, so the buttons of the crumbs stay.
+func TestReviewPageWritesNothing(t *testing.T) {
+	data, err := static.ReadFile("static/wiki.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(data)
+	if !strings.Contains(js, `import { renderDiff } from "./diff.js";`) || strings.Count(js, `"./diff.js"`) != 1 {
+		t.Error(`wiki.js imports more than renderDiff from ./diff.js, or not it`)
+	}
+	start := strings.Index(js, "pages.review = async function () {")
+	if start < 0 {
+		t.Fatal("wiki.js holds no pages.review")
+	}
+	end := strings.Index(js[start:], "\n  };\n")
+	if end < 0 {
+		t.Fatal("pages.review has no end")
+	}
+	body := js[start : start+end]
+	for _, bad := range []string{`"button"`, `"form"`, `"input"`, "navigator.clipboard", "method", "innerHTML", "addEventListener"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("pages.review holds %s", bad)
+		}
+	}
+	if n := strings.Count(body, "fetch("); n != 1 || !strings.Contains(body, `fetch("/-/api/review")`) {
+		t.Errorf("pages.review calls fetch %d times, want once, as fetch(\"/-/api/review\")", n)
+	}
+	if !strings.Contains(body, "renderDiff(el, w.old_name, w.new_name, w.old, w.new)") {
+		t.Error("pages.review renders no diff through renderDiff with el")
+	}
+}
