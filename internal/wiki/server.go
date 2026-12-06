@@ -293,6 +293,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET "+Prefix+"search", func(w http.ResponseWriter, r *http.Request) {
 		servePage(w, r, page)
 	})
+	mux.HandleFunc("GET "+Prefix+"review", func(w http.ResponseWriter, r *http.Request) {
+		servePage(w, r, page)
+	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		servePage(w, r, page)
 	})

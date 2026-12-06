@@ -487,3 +487,40 @@ func TestReviewAnswer(t *testing.T) {
 		t.Errorf("a version with no note got %s", w.Body)
 	}
 }
+
+func TestReviewPage(t *testing.T) {
+	s := testServer(fakeBackend{})
+	w := get(t, s, "/-/review")
+	wantPage(t, w)
+	if w.Header().Get("Content-Security-Policy") != CSP {
+		t.Errorf("the review page carries the policy %q", w.Header().Get("Content-Security-Policy"))
+	}
+	for _, tt := range []struct {
+		site, mode, dest string
+		want             int
+	}{
+		{"cross-site", "cors", "empty", 403},
+		{"same-site", "cors", "empty", 403},
+		{"cross-site", "navigate", "document", 200},
+	} {
+		r := httptest.NewRequest("GET", "http://localhost:6362/-/review", nil)
+		r.Host = "localhost:6362"
+		r.Header.Set("Sec-Fetch-Site", tt.site)
+		r.Header.Set("Sec-Fetch-Mode", tt.mode)
+		r.Header.Set("Sec-Fetch-Dest", tt.dest)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != tt.want {
+			t.Errorf("a request of the review page from %s, %s, %s got %d, want %d", tt.site, tt.mode, tt.dest, w.Code, tt.want)
+		}
+	}
+	// The answer of the review refuses another site too.
+	r := httptest.NewRequest("GET", "http://localhost:6362/-/api/review", nil)
+	r.Host = "localhost:6362"
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Errorf("a fetch of the review from another site got %d, want 403", w.Code)
+	}
+}
