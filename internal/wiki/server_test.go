@@ -19,6 +19,11 @@ type fakeBackend struct {
 	pages    map[string]Page
 	searches *[][]string
 	prefixes *[]bool
+	review   Review
+}
+
+func (b fakeBackend) Review(_ context.Context) (Review, error) {
+	return b.review, nil
 }
 
 func (b fakeBackend) Search(_ context.Context, words []string, prefix bool) ([]Hit, error) {
@@ -449,5 +454,36 @@ func TestPaths(t *testing.T) {
 		if w.Code != tt.want || w.Header().Get("Content-Security-Policy") != CSP || w.Header().Get("Access-Control-Allow-Origin") != "" {
 			t.Errorf("a fetch of the paths from %s got %d, want %d, with the headers of the design", tt.site, w.Code, tt.want)
 		}
+	}
+}
+
+func TestReviewAnswer(t *testing.T) {
+	review := Review{
+		Waiting: []Waiting{{Path: "bin/check", Version: "0123456789ab", Header: "bin/check has a version that is not accepted: 0123456789ab",
+			Notes: []string{"It sets the executable flag."}, OldName: "/dev/null", NewName: "bin/check@0123456789ab", New: "echo <b>\n", Diff: true}},
+		Notices: []string{"The store has 1 conflicts:\n"},
+	}
+	w := get(t, testServer(fakeBackend{review: review}), "/-/api/review")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("the review got %d %s", w.Code, w.Body)
+	}
+	var got Review
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprintf("%#v", got) != fmt.Sprintf("%#v", review) {
+		t.Errorf("the review is\n%#v\nwant\n%#v", got, review)
+	}
+	for _, field := range []string{`"path":`, `"version":`, `"header":`, `"notes":`, `"old_name":`, `"new_name":`, `"old":`, `"new":`, `"diff":true`} {
+		if !strings.Contains(w.Body.String(), field) {
+			t.Errorf("the answer holds no %s: %s", field, w.Body)
+		}
+	}
+	// Nil lists give empty lists, and a version with no note gives an empty list of notes.
+	if w := get(t, testServer(fakeBackend{}), "/-/api/review"); strings.TrimSpace(w.Body.String()) != `{"waiting":[],"notices":[]}` {
+		t.Errorf("an empty review got %s", w.Body)
+	}
+	if w := get(t, testServer(fakeBackend{review: Review{Waiting: []Waiting{{Path: "x"}}}}), "/-/api/review"); !strings.Contains(w.Body.String(), `"notes":[]`) {
+		t.Errorf("a version with no note got %s", w.Body)
 	}
 }

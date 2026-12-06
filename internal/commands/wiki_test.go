@@ -337,3 +337,42 @@ func TestWikiPathsSkipATwin(t *testing.T) {
 		t.Errorf("the paths lack the level work: %v", got)
 	}
 }
+
+func TestWikiReview(t *testing.T) {
+	_, s := reviewStore(t)
+	v1 := writeCheck(t, s)
+	acceptVersionsT(t, s, v1)
+	v2 := nextCheck(t, s, v1)
+
+	got, err := WikiBackend().Review(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := wiki.Review{Waiting: []wiki.Waiting{{
+		Path: "bin/check", Version: v2.ID[:12], Header: "bin/check has a version that is not accepted: " + versionLabel(v2),
+		OldName: "bin/check@" + v1.ID[:12], NewName: "bin/check@" + v2.ID[:12], Old: checkOne, New: checkTwo, Diff: true,
+	}}}
+	if fmt.Sprintf("%#v", got) != fmt.Sprintf("%#v", want) {
+		t.Errorf("the review is\n%#v\nwant\n%#v", got, want)
+	}
+
+	acceptVersionsT(t, s, v2)
+	if got, err := WikiBackend().Review(context.Background()); err != nil || len(got.Waiting) != 0 || len(got.Notices) != 0 {
+		t.Errorf("the review after the accept is %#v, %v; want empty lists", got, err)
+	}
+}
+
+func TestWikiReviewOfAConflict(t *testing.T) {
+	_, s := reviewStore(t)
+	for _, body := range []string{"One fact.", "Another fact."} {
+		writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "fact", Body: []byte(memoryText("fact", "Read when you need the fact.", body))})
+	}
+
+	got, err := WikiBackend().Review(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Waiting) != 0 || len(got.Notices) != 1 || !strings.HasPrefix(got.Notices[0], "The store has 1 conflicts:\n") {
+		t.Errorf("the review of a conflict is %#v, want no held version and one notice", got)
+	}
+}

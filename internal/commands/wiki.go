@@ -423,3 +423,29 @@ func parentLevel(level string) string {
 	}
 	return ""
 }
+
+// Review returns what waits for the accept of the person, from the same parts as the print of review: each held
+// version with the two texts of its changed lines, and the text of each other block.
+func (wikiBackend) Review(_ context.Context) (wiki.Review, error) {
+	dir, err := storeDir()
+	if err != nil {
+		return wiki.Review{}, err
+	}
+	s, err := openStore()
+	if err != nil {
+		return wiki.Review{}, err
+	}
+	defer s.Close()
+	items, notices, err := reviewParts(s, dir)
+	if err != nil {
+		return wiki.Review{}, err
+	}
+	out := wiki.Review{Waiting: make([]wiki.Waiting, 0, len(items)), Notices: notices}
+	for _, it := range items {
+		out.Waiting = append(out.Waiting, wiki.Waiting{
+			Path: it.path, Version: it.version, Header: it.header, Notes: it.notes,
+			OldName: it.oldName, NewName: it.newName, Old: strings.Join(it.old, ""), New: strings.Join(it.new, ""), Diff: it.lines,
+		})
+	}
+	return out, nil
+}
