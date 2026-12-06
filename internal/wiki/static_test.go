@@ -102,7 +102,7 @@ func TestLinksKeepScheme(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`<a class="brand" href="memcore:///">`, `<a class="search" href="memcore://app/search">`} {
+	for _, want := range []string{`<a class="brand" href="memcore:///">`, `<a id="review" class="review" href="memcore://app/review">`, `<a class="search" href="memcore://app/search">`} {
 		if !strings.Contains(string(page), want) {
 			t.Errorf("index.html holds no %s", want)
 		}
@@ -131,8 +131,8 @@ func TestEmptyRootNamesImport(t *testing.T) {
 	}
 }
 
-// TestReviewPageWritesNothing checks that the review page only reads: its body fetches with no method, and holds no
-// button, no form and no use of the clipboard. The page reaches the diff only through renderDiff, so a diff library
+// TestReviewPageWritesNothing checks that the review page only reads: the page fetches the review once, with no
+// method, and the body of pages.review holds no button, no form and no use of the clipboard. The page reaches the diff only through renderDiff, so a diff library
 // can replace diff.js. The test reads only the body of pages.review, so the buttons of the crumbs stay.
 func TestReviewPageWritesNothing(t *testing.T) {
 	data, err := static.ReadFile("static/wiki.js")
@@ -157,8 +157,14 @@ func TestReviewPageWritesNothing(t *testing.T) {
 			t.Errorf("pages.review holds %s", bad)
 		}
 	}
-	if n := strings.Count(body, "fetch("); n != 1 || !strings.Contains(body, `fetch("/-/api/review")`) {
-		t.Errorf("pages.review calls fetch %d times, want once, as fetch(\"/-/api/review\")", n)
+	if strings.Contains(body, "fetch(") || !strings.Contains(body, "await loadReview()") {
+		t.Error("pages.review fetches by itself, or does not call loadReview")
+	}
+	if n := strings.Count(js, `fetch("/-/api/review")`); n != 1 || strings.Count(js, `"/-/api/review"`) != 1 {
+		t.Errorf("wiki.js fetches the review %d times, want once, in loadReview", n)
+	}
+	if !strings.Contains(js, `resp = await fetch("/-/api/review");`) {
+		t.Error("loadReview fetches the review with options")
 	}
 	if !strings.Contains(body, "renderDiff(el, w.old_name, w.new_name, w.old, w.new)") {
 		t.Error("pages.review renders no diff through renderDiff with el")

@@ -550,6 +550,28 @@ import { renderDiff } from "./diff.js";
     else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
   }
 
+  // reviewLoad holds the one fetch of /-/api/review of the page, so the count of the header and the review page show
+  // the same answer.
+  let reviewLoad = null;
+
+  // loadReview asks the server once for what waits for a review. It returns { review }, or { error } with the cause as
+  // the page shows it.
+  function loadReview() {
+    if (!reviewLoad) {
+      reviewLoad = (async () => {
+        let resp;
+        try {
+          resp = await fetch("/-/api/review");
+        } catch (e) {
+          return { error: "The wiki does not answer: memcore ui starts it." };
+        }
+        if (!resp.ok) return { error: `The review failed: ${await resp.text()}` };
+        return { review: await resp.json() };
+      })();
+    }
+    return reviewLoad;
+  }
+
   // pages are the pages of memcore itself, under the reserved prefix: memcore://app/<name>.
   const pages = {};
 
@@ -598,18 +620,12 @@ import { renderDiff } from "./diff.js";
     schemeLink("memcore://app/review");
     const head = el("h1", {}, "Review");
     main.replaceChildren(head, el("p", { class: "muted" }, "Loading."));
-    let resp;
-    try {
-      resp = await fetch("/-/api/review");
-    } catch (e) {
-      main.replaceChildren(head, el("p", { class: "muted" }, "The wiki does not answer: memcore ui starts it."));
+    const { review, error } = await loadReview();
+    if (error) {
+      main.replaceChildren(head, el("p", { class: "muted" }, error));
       return;
     }
-    if (!resp.ok) {
-      main.replaceChildren(head, el("p", { class: "muted" }, `The review failed: ${await resp.text()}`));
-      return;
-    }
-    const { waiting, notices } = await resp.json();
+    const { waiting, notices } = review;
     if (!waiting.length && !notices.length) {
       main.replaceChildren(head, el("p", { class: "muted" }, "Nothing waits for a review."));
       return;
@@ -631,7 +647,16 @@ import { renderDiff } from "./diff.js";
     main.replaceChildren(...box);
   };
 
+  // reviewCount writes the count of held versions into the link of the header: Review (<n>) when one or more are
+  // held. A failed fetch leaves Review.
+  async function reviewCount() {
+    const { review } = await loadReview();
+    const n = review ? review.waiting.length : 0;
+    if (n > 0) document.getElementById("review").textContent = `Review (${n})`;
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
+    reviewCount();
     document.addEventListener("click", follow);
     document.addEventListener("auxclick", follow);
     const p = pathOf(location.pathname);

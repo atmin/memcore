@@ -53,7 +53,7 @@ input[type=search] { width: 100%; padding: 6px 10px; border: 1px solid var(--bor
 .menu .row a:hover { text-decoration: underline; }
 .twisty { flex: none; width: 1.2em; text-align: center; color: var(--muted); cursor: pointer; }
 .twisty.open { transform: rotate(90deg); }
-.search { font-size: 14px; }
+.search, .review { font-size: 14px; }
 
 main { max-width: 860px; margin: 0 auto; padding: 16px 24px 48px; }
 .foot { max-width: 860px; margin: 0 auto; padding: 0 24px 24px; font-size: 13px; color: var(--muted); }
