@@ -181,7 +181,11 @@ The totals count every correction once, including corrections outside the open l
 
 An answer needs `--with`, `--reason` or both, and a second answer of a correction replaces the first. An answer changes no document. It is a line of `answers.jsonl` in the folder of the store. It still holds after you delete `reflect.jsonl`, when the next pass finds the same words. Its print follows each later `move` of its document, so a move needs no second answer. `--list` and `--answer` run no agent, so an agent may run them.
 
-**Learn.** memcore ships the [learn](../skills/learn/SKILL.md) skill, which an agent follows in a session with you after a pass. The agent checks each open correction against memory as it is now. It groups corrections by rule and level, and ranks the groups by independent turns. A turn counts once for each rule and level. A correction outside a proven block counts as one, provisionally, and identical wording proves no copy. Equal groups keep the order of the open list. The CLI supplies the proof. The skill decides which corrections state one rule. Then it makes the change that fits the verdict, with `remember`, `revise` or `forget`, and records the answer. A correction that concerns only its task gets a reason and no memory. The skill makes at most ten changes in one session. When `remember` warns about the bytes of `orient`, the skill adds no more memories at the top of that level.
+**Learn.** memcore ships the [learn](../skills/learn/SKILL.md) skill, which an agent follows in a session with you after a pass. The agent checks each open correction against memory as it is now. It groups corrections by rule and level, and ranks the groups by independent turns. A turn counts once for each rule and level. A correction outside a proven block counts as one, provisionally, and identical wording proves no copy. Equal groups keep the order of the open list.
+
+The CLI supplies the proof. The skill decides which corrections state one rule. Then it makes the change that fits the verdict, with `remember`, `revise` or `forget`, and records the answer. A new memory goes to the level of the session, or to a wider level that you state. A correction that concerns only its task gets a reason and no memory.
+
+The skill makes at most ten changes in one session. When `remember` warns about the bytes of `orient`, the skill adds no more memories at the top of that level.
 
 **Reads around memcore.** The `PostToolUse` and `PostToolUseFailure` hooks log each file of the folder `files` that a call of `Bash`, `Read` or `Grep` reads. That folder holds each accepted skill and script as a file. So the reads also count what an agent reads around `memcore show`. A file counts when it is a regular file of that folder, with no symlink on its path. The hooks find the files by these rules:
 - `Read` reads its `file_path`, and `Grep` reads its `path` when the path is a file. A relative path starts at `cwd`.
@@ -219,7 +223,14 @@ More rules of a discussion:
 
 **Any agent.** The whole integration is one instruction in `AGENTS.md`<sup>[1](#sources)</sup>. It says: run `memcore orient` at the start of every session and follow it. The output of `orient` teaches the rest: the commands, the rules, the indexes and the skill descriptions. `memcore help <command>` holds the full text and the input of a command.
 
-At session start, `orient` tells the agent how to handle a choice that future sessions will need. Once the person settles the choice, the agent checks whether the config or spec records it. If so, the agent uses that source. Otherwise, the agent uses `memcore remember` to save one memory that says where the choice applies.
+At session start, `orient` tells the agent when to record a rule. When you correct it or settle a choice, it checks whether future sessions need the rule. A correction needs no mark, and a fix for one task needs no memory. The agent keeps your conditions.
+
+It uses the config or spec when one holds the rule, and else searches the memories. Then it does one of these:
+- it leaves a correct memory unchanged;
+- it revises one within its scope;
+- it remembers one fact.
+
+A new memory stays at the level of the project, unless you state a wider scope. The agent records the rule before it goes on.
 
 memcore reads the session of Codex from `CODEX_THREAD_ID`, which Codex sets for each command that it runs. So the use log and a memory name the session of Codex. memcore logs no session of another agent.
 
