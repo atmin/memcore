@@ -272,3 +272,42 @@ func TestRankMarksAreTheShortestRunsThatNoDocumentHolds(t *testing.T) {
 		}
 	}
 }
+
+// longRankDocs returns a long document whose column of the word "roadmap" is given by long, and five short
+// documents that hold the word once in their body. The body of the long document has 4,000 words, and holds the
+// word 3 times.
+func longRankDocs(long func(body string) RankDoc) []RankDoc {
+	words := make([]string, 4000)
+	for i := range words {
+		words[i] = "word" + strings.Repeat("x", i%7)
+	}
+	words[10], words[2000], words[3990] = "roadmap", "roadmap", "roadmap"
+	docs := []RankDoc{long(strings.Join(words, " "))}
+	for _, name := range []string{"one", "two", "three", "four", "five"} {
+		short := make([]string, 50)
+		for i := range short {
+			short[i] = "filler" + name
+		}
+		short[25] = "roadmap"
+		docs = append(docs, RankDoc{Path: "notes/" + name + ".md", Description: "Read when you need " + name + ".", Body: strings.Join(short, " ")})
+	}
+	return docs
+}
+
+func TestRankPutsAPathMatchFirstInALongDocument(t *testing.T) {
+	docs := longRankDocs(func(body string) RankDoc {
+		return RankDoc{Path: "plans/roadmap.md", Description: "Read when you plan the work.", Body: body}
+	})
+	if got := rankPaths(t, docs, []string{"roadmap"}, false, 10); len(got) != 6 || got[0] != "plans/roadmap.md" {
+		t.Errorf("order = %q, want plans/roadmap.md first of 6", got)
+	}
+}
+
+func TestRankPutsADescriptionMatchFirstInALongDocument(t *testing.T) {
+	docs := longRankDocs(func(body string) RankDoc {
+		return RankDoc{Path: "plans/milestones.md", Description: "Read when you need the roadmap.", Body: body}
+	})
+	if got := rankPaths(t, docs, []string{"roadmap"}, false, 10); len(got) != 6 || got[0] != "plans/milestones.md" {
+		t.Errorf("order = %q, want plans/milestones.md first of 6", got)
+	}
+}
