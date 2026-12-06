@@ -39,25 +39,45 @@ func runReview(env Env, args []string) error {
 
 // reviewText returns the print of review of the store s in the folder dir. A blank line parts its blocks.
 func reviewText(s *sqlstore.Store, dir string) (string, error) {
-	var blocks []string
-	acs, err := s.AcceptedConflicts()
+	items, notices, err := reviewParts(s, dir)
 	if err != nil {
 		return "", err
+	}
+	var blocks []string
+	for _, it := range items {
+		blocks = append(blocks, it.text())
+	}
+	blocks = append(blocks, notices...)
+	if len(blocks) == 0 {
+		return nothingToReview, nil
+	}
+	return strings.Join(blocks, "\n"), nil
+}
+
+// reviewParts returns the parts of review of the store s in the folder dir: an item for each held head, and the
+// text of each other block: the conflicts, the objects that the last sync refused, and the line about old
+// undelivered versions. review and the wiki read the same parts.
+func reviewParts(s *sqlstore.Store, dir string) ([]reviewItem, []string, error) {
+	acs, err := s.AcceptedConflicts()
+	if err != nil {
+		return nil, nil, err
 	}
 	us, err := s.Unaccepted()
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
+	var items []reviewItem
 	for _, h := range us {
-		b, err := reviewHead(s, h, acs)
+		it, err := reviewHead(s, h, acs)
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
-		blocks = append(blocks, b)
+		items = append(items, it)
 	}
+	var notices []string
 	cs, err := s.Conflicts()
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	if cs = append(cs, acs...); len(cs) > 0 {
 		var b strings.Builder
@@ -65,11 +85,11 @@ func reviewText(s *sqlstore.Store, dir string) (string, error) {
 		for _, c := range cs {
 			fmt.Fprintf(&b, "- %s.\n", (&sqlstore.ConflictError{Conflict: c}).Error())
 		}
-		blocks = append(blocks, b.String())
+		notices = append(notices, b.String())
 	}
 	refused, err := s.Refused()
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	if len(refused) > 0 {
 		var b strings.Builder
@@ -81,84 +101,111 @@ func reviewText(s *sqlstore.Store, dir string) (string, error) {
 		for _, o := range refused {
 			fmt.Fprintf(&b, "- %s, with the class %s\n", o.Key, o.Class)
 		}
-		blocks = append(blocks, b.String())
+		notices = append(notices, b.String())
 	}
 	line, err := undeliveredNotice(s, dir)
 	if err != nil {
-		return "", err
+		return nil, nil, err
 	}
 	if line != "" {
-		blocks = append(blocks, line+"\n")
+		notices = append(notices, line+"\n")
 	}
-	if len(blocks) == 0 {
-		return nothingToReview, nil
-	}
-	return strings.Join(blocks, "\n"), nil
+	return items, notices, nil
 }
 
-// reviewHead returns the block of review for the unaccepted head h: a line that names it as history does, a line
-// for each change that the changed lines do not show, and the changed lines against the accepted version of its
-// document. A forget prints the lines that it removes. A document with no accepted version, with an accepted
-// version in a conflict of acs, or with an accepted version whose body is unreadable prints whole. A head whose
-// body is unreadable prints no lines.
-func reviewHead(s *sqlstore.Store, h sqlstore.Version, acs []sqlstore.Conflict) (string, error) {
+// reviewItem is the part of review for one held head.
+type reviewItem struct {
+	path    string   // the path of the head in the store, or "" when it has none
+	version string   // the first 12 characters of the id of the head, as accept takes them
+	header  string   // the first line, which names the head as history does
+	notes   []string // a line for each change that the changed lines do not show
+	// oldName, newName, old and new are the texts of the changed lines and their names. old is the accepted
+	// version, or none.
+	oldName, newName string
+	old, new         []string
+	lines            bool // the block prints the changed lines; false when the body of the head is unreadable
+}
+
+// text returns the block of review for the item: the first line, the notes, and the changed lines.
+func (it reviewItem) text() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s has a version that is not accepted: %s\n", versionPath(h), versionLabel(h))
+	b.WriteString(it.header + "\n")
+	for _, n := range it.notes {
+		b.WriteString(n + "\n")
+	}
+	if it.lines {
+		b.WriteString(unified(it.oldName, it.newName, it.old, it.new))
+	}
+	return b.String()
+}
+
+// reviewHead returns the item of review for the unaccepted head h: a line that names it as history does, a note
+// for each change that the changed lines do not show, and the texts of the changed lines against the accepted
+// version of its document. A forget removes every line. A document with no accepted version, with an accepted
+// version in a conflict of acs, or with an accepted version whose body is unreadable changes from no text. A head
+// whose body is unreadable has no changed lines.
+func reviewHead(s *sqlstore.Store, h sqlstore.Version, acs []sqlstore.Conflict) (reviewItem, error) {
+	it := reviewItem{
+		version: h.ID[:12],
+		header:  fmt.Sprintf("%s has a version that is not accepted: %s", versionPath(h), versionLabel(h)),
+	}
+	if p, err := sqlstore.PathOf(h.Level, h.Kind, h.Name); err == nil {
+		it.path = p
+	}
+	note := func(format string, a ...any) { it.notes = append(it.notes, fmt.Sprintf(format, a...)) }
 	as, err := s.AcceptedOf(h.Doc)
 	if err != nil {
-		return "", err
+		return reviewItem{}, err
 	}
 	var base *sqlstore.Version
 	if conflict := conflictOf(h.Doc, acs); len(conflict) > 0 {
-		fmt.Fprintf(&b, "Its document is in a conflict of the accepted versions %s, so it prints whole.\n", strings.Join(conflict, ", "))
+		note("Its document is in a conflict of the accepted versions %s, so it prints whole.", strings.Join(conflict, ", "))
 	} else if len(as) == 0 {
-		b.WriteString("Its document has no accepted version.\n")
+		note("Its document has no accepted version.")
 	} else {
 		base = &as[0] // a document with two or more accepted versions is in a conflict of acs
 	}
 	if base != nil && base.Forgotten {
-		fmt.Fprintf(&b, "Its accepted version %s forgets the document, so it prints whole.\n", base.ID)
+		note("Its accepted version %s forgets the document, so it prints whole.", base.ID)
 		base = nil
 	}
-	var lines []string
-	newName := versionPath(h) + "@" + h.ID[:12]
+	it.newName = versionPath(h) + "@" + h.ID[:12]
 	if h.Forgotten {
-		b.WriteString("It forgets the document.\n")
-		newName = "/dev/null"
+		note("It forgets the document.")
+		it.newName = "/dev/null"
 	} else {
-		lines, err = versionLines(s, h)
+		it.new, err = versionLines(s, h)
 		if what, ok := unreadable(err); ok {
-			fmt.Fprintf(&b, "Its body %s.\n", what)
-			return b.String(), nil
+			note("Its body %s.", what)
+			return it, nil
 		} else if err != nil {
-			return "", err
+			return reviewItem{}, err
 		}
 	}
-	oldName := "/dev/null"
-	var old []string
+	it.lines = true
+	it.oldName = "/dev/null"
 	switch {
 	case base == nil:
 		if h.Exec && !h.Forgotten {
-			b.WriteString("It sets the executable flag.\n")
+			note("It sets the executable flag.")
 		}
 	default:
 		if from := versionPath(*base); from != versionPath(h) && !h.Forgotten {
-			fmt.Fprintf(&b, "It moves the document from %s.\n", from)
+			note("It moves the document from %s.", from)
 		}
 		if base.Exec != h.Exec && !h.Forgotten {
-			b.WriteString(map[bool]string{true: "It sets the executable flag.\n", false: "It clears the executable flag.\n"}[h.Exec])
+			note("%s", map[bool]string{true: "It sets the executable flag.", false: "It clears the executable flag."}[h.Exec])
 		}
 		a, err := versionLines(s, *base)
 		if what, ok := unreadable(err); ok {
-			fmt.Fprintf(&b, "Its accepted version %s has a body that %s, so it prints whole.\n", base.ID, what)
+			note("Its accepted version %s has a body that %s, so it prints whole.", base.ID, what)
 		} else if err != nil {
-			return "", err
+			return reviewItem{}, err
 		} else {
-			old, oldName = a, versionPath(*base)+"@"+base.ID[:12]
+			it.old, it.oldName = a, versionPath(*base)+"@"+base.ID[:12]
 		}
 	}
-	b.WriteString(unified(oldName, newName, old, lines))
-	return b.String(), nil
+	return it, nil
 }
 
 // conflictOf returns the ids of the versions of each conflict of acs that holds an accepted version of the
