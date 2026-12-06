@@ -1,7 +1,12 @@
 package commands
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -127,5 +132,56 @@ func TestLineChangesOfLargeTexts(t *testing.T) {
 				t.Errorf("the line changes allocate %d MB, want 256 MB or less", mb)
 			}
 		})
+	}
+}
+
+// TestUnifiedMatchesThePage checks unified against the cases that internal/wiki/js/diff.test.js checks diff.js
+// against, so the review page of the wiki shows the diff that review prints.
+func TestUnifiedMatchesThePage(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "wiki", "js", "diff-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shared struct {
+		Names []string `json:"names"`
+		Cases []struct {
+			Name, Old, New, Want string
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &shared); err != nil {
+		t.Fatal(err)
+	}
+	if len(shared.Cases) == 0 || len(shared.Names) != 2 {
+		t.Fatalf("diff-cases.json holds %d cases and %d names", len(shared.Cases), len(shared.Names))
+	}
+	for _, c := range shared.Cases {
+		if got := unified(shared.Names[0], shared.Names[1], splitLines(c.Old), splitLines(c.New)); got != c.Want {
+			t.Errorf("%s: unified gives\n%s\nwant\n%s", c.Name, got, c.Want)
+		}
+	}
+}
+
+// TestLineChangesPastTheBudget builds the case past the budget, as budgetCase of diff.test.js does: 2,100 lines
+// x<i> against 2,100 lines y<i>, with one kept line at the start, one in the middle and one at the end. Each line
+// between the common ends is removed, and then each is added.
+func TestLineChangesPastTheBudget(t *testing.T) {
+	a, b := []string{"start\n"}, []string{"start\n"}
+	for i := range 2100 {
+		if i == 1050 {
+			a, b = append(a, "middle\n"), append(b, "middle\n")
+		}
+		a, b = append(a, fmt.Sprintf("x%d\n", i)), append(b, fmt.Sprintf("y%d\n", i))
+	}
+	a, b = append(a, "end\n"), append(b, "end\n")
+	want := []lineOp{{' ', "start\n"}}
+	for _, l := range a[1 : len(a)-1] {
+		want = append(want, lineOp{'-', l})
+	}
+	for _, l := range b[1 : len(b)-1] {
+		want = append(want, lineOp{'+', l})
+	}
+	want = append(want, lineOp{' ', "end\n"})
+	if got := lineChanges(a, b); !slices.Equal(got, want) {
+		t.Errorf("lineChanges past the budget gives %d lines, want the %d lines of replaced", len(got), len(want))
 	}
 }

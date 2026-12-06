@@ -251,3 +251,6 @@ function wordPositions(query, path) {
   }
   return [...at].sort((a, b) => a - b);
 }
+
+// acceptLine returns the command that accepts the versions, for the person to copy to a terminal.
+export const acceptLine = (versions) => ["memcore accept", ...versions].join(" ");
