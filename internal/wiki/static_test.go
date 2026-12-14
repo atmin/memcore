@@ -143,6 +143,8 @@ func TestLinksKeepScheme(t *testing.T) {
 		`const to = httpHref(a.getAttribute("href"));`,
 		`location.assign(to);`,
 		`window.open(to, "_blank", "noopener");`,
+		`el("a", { href: rawOf(p) }, "Raw")`,
+		`el("a", { href: httpHref(rawOf(p)), download: p.slice(p.lastIndexOf("/") + 1) }, "Download")`,
 	} {
 		if !strings.Contains(string(js), want) {
 			t.Errorf("wiki.js holds no %s", want)
@@ -405,6 +407,9 @@ func TestSourceIsRawText(t *testing.T) {
 		`window.addEventListener("popstate", () => {`,
 		`if (name !== view) setView(name);`,
 		`if (b) b.focus();`,
+		`copyButton(page.raw, "The copy failed: select the text in Source, and copy it with the keys.")`,
+		`current = { p, page, wrap: false };`,
+		`box.classList.toggle("wrap", current.wrap);`,
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("wiki.js holds no %s", want)
@@ -428,7 +433,14 @@ func TestSourceIsRawText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(css), ".source .ln::before { content: attr(data-line); }") {
-		t.Error("wiki.css does not draw the number of a line from data-line")
+	for _, want := range []string{
+		".source .ln::before { content: attr(data-line); }",
+		".source.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }",
+		".source.wrap .line { position: relative; min-height: 1.5em; padding-left: calc(5ch + 16px); }",
+		".source.wrap .ln { position: absolute; top: 0; left: 0; }",
+	} {
+		if !strings.Contains(string(css), want) {
+			t.Errorf("wiki.css holds no %s", want)
+		}
 	}
 }

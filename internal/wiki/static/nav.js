@@ -18,6 +18,10 @@ export const hrefOf = (p) => "/" + p.split("/").map(encodeURIComponent).join("/"
 // schemeOf returns the address of the scheme memcore of a path of the store.
 export const schemeOf = (p) => "memcore:///" + p.split("/").map(encodeURIComponent).join("/");
 
+// rawOf returns the address of the scheme memcore of the raw text of the document at the path p, each part escaped
+// as schemeOf escapes it.
+export const rawOf = (p) => "memcore://app/raw/" + p.split("/").map(encodeURIComponent).join("/");
+
 // httpHref returns the HTTP address of a link of the scheme memcore, or null for every other link. The empty host
 // names a document, and the host app names memcore itself, under the reserved prefix /-/. The query drops, and the
 // fragment stays, escaped as an address escapes it.

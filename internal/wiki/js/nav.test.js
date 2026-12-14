@@ -1,7 +1,7 @@
 // The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows, acceptLine } from "../static/nav.js";
+import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows, acceptLine } from "../static/nav.js";
 
 test("pathOf", () => {
   const cases = [
@@ -325,4 +325,20 @@ test("viewOf", () => {
     ["?view=rendered", false, true, "source"],
   ];
   for (const [search, markdown, hasRaw, want] of cases) assert.equal(viewOf(search, markdown, hasRaw), want, `${search} ${markdown} ${hasRaw}`);
+});
+
+test("rawOf", () => {
+  const cases = [
+    ["work/bin/tool.sh", "memcore://app/raw/work/bin/tool.sh", "/-/raw/work/bin/tool.sh"],
+    ["work/notes/a b.md", "memcore://app/raw/work/notes/a%20b.md", "/-/raw/work/notes/a%20b.md"],
+    ["work/c#d.md", "memcore://app/raw/work/c%23d.md", "/-/raw/work/c%23d.md"],
+    ["work/e?f.md", "memcore://app/raw/work/e%3Ff.md", "/-/raw/work/e%3Ff.md"],
+    ["work/g%h.md", "memcore://app/raw/work/g%25h.md", "/-/raw/work/g%25h.md"],
+    ["work/заметка.md", "memcore://app/raw/work/%D0%B7%D0%B0%D0%BC%D0%B5%D1%82%D0%BA%D0%B0.md", "/-/raw/work/%D0%B7%D0%B0%D0%BC%D0%B5%D1%82%D0%BA%D0%B0.md"],
+  ];
+  for (const [p, scheme, http] of cases) {
+    assert.equal(rawOf(p), scheme, p);
+    assert.equal(httpHref(rawOf(p)), http, p);
+    assert.equal(pathOf(httpHref(rawOf(p)).slice("/-/raw".length)), p, p);
+  }
 });

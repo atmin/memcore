@@ -3,7 +3,7 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
 import { renderDiff } from "./diff.js";
 import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MAX_LINES } from "./tokens.js";
 
@@ -169,13 +169,13 @@ import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MA
       const { nodes, used } = renderFence(el, text, code.getAttribute("data-lang") || "", globalThis.Prism, remaining);
       remaining -= used;
       code.replaceChildren(...nodes);
-      code.parentElement.append(copyButton(text));
+      code.parentElement.append(copyButton(text, "The copy failed: select the code, and copy it with the keys."));
     }
   }
 
   // copyButton returns a button Copy, which copies the whole text, and shows Copied for 1500 ms. On a failure, it
-  // keeps its label, and its title says to select the text.
-  function copyButton(text) {
+  // keeps its label, and its title is failure, which says what to select. A fence and the bar of a document use it.
+  function copyButton(text, failure) {
     const b = el("button", { type: "button", class: "copy" }, "Copy");
     let timer = 0;
     b.addEventListener("click", async () => {
@@ -184,7 +184,7 @@ import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MA
       try {
         await navigator.clipboard.writeText(text);
       } catch (e) {
-        b.setAttribute("title", "The copy failed: select the code, and copy it with the keys.");
+        b.setAttribute("title", failure);
         return;
       }
       b.removeAttribute("title");
@@ -673,11 +673,12 @@ import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MA
       return;
     }
     crumbs(p, true);
-    current = { p, page };
+    current = { p, page, wrap: false };
     renderView();
   }
 
-  // current holds the path and the answer of the open document, so a change of view needs no request.
+  // current holds the path and the answer of the open document, so a change of view needs no request. It also
+  // holds the state of Wrap, so a render of the source keeps it.
   let current = null;
 
   // renderView shows the open document in the view of the address. A document with no raw text shows its text, as
@@ -693,8 +694,29 @@ import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MA
     }
     const bar = el("div", { class: "docbar" });
     if (isMarkdown(p)) bar.append(viewButton("Rendered", "rendered", view), viewButton("Source", "source", view));
-    main.replaceChildren(bar, view === "source" ? sourceView(p, page.raw) : renderDocument(page.text || ""));
+    const body = view === "source" ? sourceView(p, page.raw) : renderDocument(page.text || "");
+    if (view === "source") bar.append(wrapButton(body));
+    // Raw and Download read the document at the time of the click. Copy gives the raw text of the kept answer.
+    bar.append(
+      el("a", { href: rawOf(p) }, "Raw"),
+      el("a", { href: httpHref(rawOf(p)), download: p.slice(p.lastIndexOf("/") + 1) }, "Download"),
+      copyButton(page.raw, "The copy failed: select the text in Source, and copy it with the keys.")
+    );
+    main.replaceChildren(bar, body);
     reveal();
+  }
+
+  // wrapButton returns the button Wrap, which breaks the long lines of the source box, also inside a long token.
+  // It shows the state of Wrap of the open document, and changes it.
+  function wrapButton(box) {
+    const b = el("button", { type: "button", "aria-pressed": String(current.wrap) }, "Wrap");
+    box.classList.toggle("wrap", current.wrap);
+    b.addEventListener("click", () => {
+      current.wrap = !current.wrap;
+      box.classList.toggle("wrap", current.wrap);
+      b.setAttribute("aria-pressed", String(current.wrap));
+    });
+    return b;
   }
 
   // viewButton returns the button of the view name, pressed when it is the view shown. A click on the view shown
