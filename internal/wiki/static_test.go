@@ -14,8 +14,8 @@ func TestVendorHashes(t *testing.T) {
 		t.Fatal(err)
 	}
 	sections := regexp.MustCompile("(?s)## `(vendor/[^`]+)`.*?\\*\\*SHA-256:\\*\\* `([0-9a-f]{64})`").FindAllStringSubmatch(string(readme), -1)
-	if len(sections) != 2 {
-		t.Fatalf("the README pins %d files, want 2", len(sections))
+	if len(sections) != 3 {
+		t.Fatalf("the README pins %d files, want 3", len(sections))
 	}
 	for _, m := range sections {
 		data, err := static.ReadFile("static/" + m[1])
@@ -35,6 +35,35 @@ func TestVendorHashes(t *testing.T) {
 	if len(entries) != len(sections) {
 		t.Errorf("static/vendor holds %d files, and the README pins %d", len(entries), len(sections))
 	}
+	// The section of Prism holds its whole licence: the copyright notice and the permission notice of MIT.
+	_, prism, ok := strings.Cut(string(readme), "## `vendor/prism.js`")
+	if !ok {
+		t.Fatal("the README has no section of vendor/prism.js")
+	}
+	if next := strings.Index(prism, "\n## "); next >= 0 {
+		prism = prism[:next]
+	}
+	// The licence is the one fence of text of the section, and its bytes are those of the LICENSE of the tarball.
+	const licenceSum = "2b947f0901a7ffcf08a89957da9783c0e9c6e72cb6ce8e959f501ab5409e4d2b"
+	licence := regexp.MustCompile("(?s)```text\n(.*?)```\n").FindStringSubmatch(prism)
+	if licence == nil {
+		t.Fatal("the section of vendor/prism.js holds no fence of text with the licence")
+	}
+	if sum := sha256.Sum256([]byte(licence[1])); hex.EncodeToString(sum[:]) != licenceSum {
+		t.Errorf("the licence of Prism has the SHA-256 %x, want %s", sum, licenceSum)
+	}
+	for _, want := range []string{
+		"Copyright (c) 2012 Lea Verou",
+		"Permission is hereby granted, free of charge, to any person obtaining a copy",
+		"The above copyright notice and this permission notice shall be included in\nall copies or substantial portions of the Software.",
+		"**Version:** 1.30.0",
+		"sha512-DEvV2ZF2r2/63V+tK8hQvrR2ZGn10srHbXviTlcv7Kpzw8jWiNTqbVgjO3IY8RxrrOUF8VPMQQFysYYYv0YZxw==",
+		"data-manual",
+	} {
+		if !strings.Contains(prism, want) {
+			t.Errorf("the section of vendor/prism.js holds no %q", want)
+		}
+	}
 }
 
 // TestNoInlineScript checks that the page holds no inline script, no handler and no inline style, which the
@@ -51,9 +80,17 @@ func TestNoInlineScript(t *testing.T) {
 			t.Errorf("index.html holds an inline script: %s", m[0])
 		}
 		attrs := strings.TrimSpace(m[1])
-		if !regexp.MustCompile(`^(src="/-/static/[^"]+" defer|type="module" src="/-/static/[^"]+")$`).MatchString(attrs) {
+		if !regexp.MustCompile(`^(src="/-/static/[^"]+" defer|src="/-/static/vendor/prism\.js" data-manual defer|type="module" src="/-/static/[^"]+")$`).MatchString(attrs) {
 			t.Errorf("index.html loads a script that is not a file of the wiki, with defer or as a module: %s", m[0])
 		}
+	}
+	// Prism loads with data-manual, so it highlights nothing by itself, and before wiki.js, which uses it.
+	prism := strings.Index(page, `<script src="/-/static/vendor/prism.js" data-manual defer></script>`)
+	if prism < 0 || strings.Count(page, "prism.js") != 1 {
+		t.Error("index.html does not load Prism once, with data-manual and defer")
+	}
+	if wiki := strings.Index(page, `<script type="module" src="/-/static/wiki.js"></script>`); wiki < 0 || prism > wiki {
+		t.Error("index.html loads Prism after wiki.js")
 	}
 	for _, bad := range []*regexp.Regexp{regexp.MustCompile(`(?i)\son[a-z]+\s*=`), regexp.MustCompile(`(?i)\sstyle\s*=`), regexp.MustCompile(`(?i)<style`), regexp.MustCompile(`(?i)javascript:`), regexp.MustCompile(`(?i)(src|href)="(https?:)?//`)} {
 		if loc := bad.FindString(page); loc != "" {
