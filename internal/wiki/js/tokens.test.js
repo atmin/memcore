@@ -271,3 +271,15 @@ test("languageOf reads a bounded first line", () => {
   assert.equal(languageOf("bin/check", "#!/usr/bin/env python3 " + "x ".repeat(1e6)), "python");
   assert.equal(languageOf("bin/check", "#!" + " ".repeat(300) + "/bin/sh\n"), "");
 });
+
+test("renderFence counts the last line feed of a fence", () => {
+  // marked keeps a blank last line of a fence as a line feed at the end of its text, which is one more line.
+  const prism = fakePrism("go");
+  const under = "a\n".repeat(9999);
+  const fit = renderFence(make, under, "go", prism, Infinity);
+  assert.equal(fit.used, 10000);
+  assert.equal(textOf(fit.nodes), under);
+  const over = "a\n".repeat(10000);
+  const plain = renderFence(make, over, "go", prism, Infinity);
+  assert.deepEqual(plain, { nodes: [over], used: 0 });
+});

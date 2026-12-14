@@ -310,3 +310,57 @@ func TestPermalinkCopies(t *testing.T) {
 		t.Error("the click handler of the icon copies before it stops the click")
 	}
 }
+
+// TestHighlightAfterCleaning checks that the page colours code only after DOMPurify cleans the HTML and fixLinks
+// fixes its links, that the fences of an article share one allowance of lines, and that no script asks Prism for HTML.
+func TestHighlightAfterCleaning(t *testing.T) {
+	data, err := static.ReadFile("static/wiki.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(data)
+	start := strings.Index(js, "function renderDocument(text) {")
+	if start < 0 {
+		t.Fatal("wiki.js holds no renderDocument")
+	}
+	body := js[start : start+strings.Index(js[start:], "\n  }\n")]
+	clean := strings.Index(body, "DOMPurify.sanitize(")
+	links := strings.Index(body, "fixLinks(parsed.content);")
+	colour := strings.Index(body, "highlightCode(")
+	if clean < 0 || links < 0 || colour < 0 || !(clean < links && links < colour) {
+		t.Errorf("renderDocument does not clean, fix the links and then highlight, in that order:\n%s", body)
+	}
+	start = strings.Index(js, "function highlightCode(root) {")
+	if start < 0 {
+		t.Fatal("wiki.js holds no highlightCode")
+	}
+	body = js[start : start+strings.Index(js[start:], "\n  }\n")]
+	allowance := strings.Index(body, "let remaining = MAX_LINES;")
+	loop := strings.Index(body, `for (const code of root.querySelectorAll("pre > code")) {`)
+	if allowance < 0 || loop < 0 || allowance > loop || !strings.Contains(body, "remaining -= used;") {
+		t.Errorf("highlightCode does not start one allowance of lines before the loop of fences:\n%s", body)
+	}
+	if !strings.Contains(body, `renderFence(el, text, code.getAttribute("data-lang") || "", globalThis.Prism, remaining)`) {
+		t.Errorf("highlightCode does not render each fence through renderFence with el:\n%s", body)
+	}
+	// The renderer of a fence keeps its text whole, so Copy and the limits see each line feed.
+	start = strings.Index(js, "      code(token) {")
+	if start < 0 {
+		t.Fatal("wiki.js holds no renderer code")
+	}
+	body = js[start : start+strings.Index(js[start:], "\n      },\n")]
+	if !strings.Contains(body, "token.escaped ? token.text : esc(token.text)") || strings.Contains(body, "replace(") {
+		t.Errorf("the renderer code does not keep the text of a fence whole:\n%s", body)
+	}
+	tokens, err := static.ReadFile("static/tokens.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range map[string]string{"wiki.js": js, "tokens.js": string(tokens)} {
+		for _, bad := range []string{"Prism.highlight", "prism.highlight"} {
+			if strings.Contains(src, bad) {
+				t.Errorf("%s holds %s", name, bad)
+			}
+		}
+	}
+}

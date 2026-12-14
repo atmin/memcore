@@ -5,6 +5,7 @@
 // vendored scripts with defer, and nav.js holds its pure functions.
 import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
 import { renderDiff } from "./diff.js";
+import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
 
 (function () {
   const main = document.getElementById("main");
@@ -24,6 +25,11 @@ import { renderDiff } from "./diff.js";
     renderer: {
       html(token) {
         return esc(token.text);
+      },
+      // A fence keeps its language in data-lang, since the cleaning removes the class of marked. Its text stays
+      // whole, each line feed included, and is escaped once: marked marks a text that it escaped already.
+      code(token) {
+        return `<pre><code data-lang="${esc(fenceLanguage(token.lang))}">${token.escaped ? token.text : esc(token.text)}</code></pre>\n`;
       },
     },
   });
@@ -91,8 +97,47 @@ import { renderDiff } from "./diff.js";
     const parsed = document.createElement("template");
     parsed.innerHTML = DOMPurify.sanitize(marked.parse(body), PURIFY);
     fixLinks(parsed.content);
-    box.append(el("div", {}, parsed.content));
+    const article = el("div", {}, parsed.content);
+    highlightCode(article);
+    box.append(article);
     return box;
+  }
+
+  // highlightCode colours the code of each fence in root, after the cleaning and fixLinks. The fences of one article
+  // share MAX_LINES line spans, so a fence past them stays one text node. Each run enters the page as text. Each
+  // fence gets a button that copies its whole code.
+  function highlightCode(root) {
+    let remaining = MAX_LINES;
+    for (const code of root.querySelectorAll("pre > code")) {
+      const text = code.textContent;
+      const { nodes, used } = renderFence(el, text, code.getAttribute("data-lang") || "", globalThis.Prism, remaining);
+      remaining -= used;
+      code.replaceChildren(...nodes);
+      code.parentElement.append(copyButton(text));
+    }
+  }
+
+  // copyButton returns a button Copy, which copies the whole text, and shows Copied for 1500 ms. On a failure, it
+  // keeps its label, and its title says to select the text.
+  function copyButton(text) {
+    const b = el("button", { type: "button", class: "copy" }, "Copy");
+    let timer = 0;
+    b.addEventListener("click", async () => {
+      clearTimeout(timer);
+      b.textContent = "Copy";
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (e) {
+        b.setAttribute("title", "The copy failed: select the code, and copy it with the keys.");
+        return;
+      }
+      b.removeAttribute("title");
+      b.textContent = "Copied";
+      timer = setTimeout(() => {
+        b.textContent = "Copy";
+      }, 1500);
+    });
+    return b;
   }
 
   const headings = {
