@@ -755,3 +755,99 @@ func TestHelpOfShowAndHistoryNameAMemory(t *testing.T) {
 		}
 	}
 }
+
+// sortedIDs returns ids sorted, or nil for none, so a test compares sets.
+func sortedIDs(ids ...string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := slices.Clone(ids)
+	slices.Sort(out)
+	return out
+}
+
+// The bodies of the memory fact of the tests.
+const (
+	factOne = "---\ndescription: Read when you need the fact.\n---\n\nOne.\n"
+	factTwo = "---\ndescription: Read when you need the fact.\n---\n\nTwo.\n"
+)
+
+// writeFact writes the first version of a new memory fact at the root.
+func writeFact(t *testing.T, s *sqlstore.Store, body string) sqlstore.Version {
+	t.Helper()
+	return writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "fact", Body: []byte(body)})
+}
+
+func TestDocsAtPath(t *testing.T) {
+	type want struct{ live, forgotten []string }
+	tests := []struct {
+		name  string
+		path  string
+		setup func(t *testing.T, s *sqlstore.Store) want
+	}{
+		{"a missing path", "memories/none.md", func(t *testing.T, s *sqlstore.Store) want {
+			writeFact(t, s, factOne)
+			return want{}
+		}},
+		{"two live documents", "memories/fact.md", func(t *testing.T, s *sqlstore.Store) want {
+			a, b := writeFact(t, s, factOne), writeFact(t, s, factTwo)
+			return want{live: []string{a.Doc, b.Doc}}
+		}},
+		{"a live replacement", "memories/fact.md", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeFact(t, s, factOne)
+			writeVersionT(t, s, forgetChange(a))
+			b := writeFact(t, s, factTwo)
+			return want{live: []string{b.Doc}, forgotten: []string{a.Doc}}
+		}},
+		{"a forgotten document", "memories/fact.md", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeFact(t, s, factOne)
+			writeVersionT(t, s, forgetChange(a))
+			return want{forgotten: []string{a.Doc}}
+		}},
+		{"the old end of a held move", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			v := writeCheck(t, s)
+			acceptVersionsT(t, s, v)
+			writeVersionT(t, s, sqlstore.Change{Parents: []string{v.ID}, Kind: "script", Name: "run", Exec: true, Body: []byte(checkOne)})
+			return want{}
+		}},
+		{"the new end of a held move", "bin/run", func(t *testing.T, s *sqlstore.Store) want {
+			v := writeCheck(t, s)
+			acceptVersionsT(t, s, v)
+			writeVersionT(t, s, sqlstore.Change{Parents: []string{v.ID}, Kind: "script", Name: "run", Exec: true, Body: []byte(checkOne)})
+			return want{live: []string{v.Doc}}
+		}},
+		{"a first write", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			return want{live: []string{writeCheck(t, s).Doc}}
+		}},
+		{"a held revise", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			v := writeCheck(t, s)
+			acceptVersionsT(t, s, v)
+			nextCheck(t, s, v)
+			return want{live: []string{v.Doc}}
+		}},
+		{"conflicting accepts", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a, _ := acceptedConflict(t, s)
+			return want{live: []string{a.Doc}}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, s := reviewStore(t)
+			w := tt.setup(t, s)
+			level, kind, name, err := sqlstore.ParsePath(tt.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			live, forgotten, err := docsAtPath(s, level, kind, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := sortedIDs(live...), sortedIDs(w.live...); !slices.Equal(got, want) {
+				t.Errorf("the live documents are %v, want %v", got, want)
+			}
+			if got, want := sortedIDs(forgotten...), sortedIDs(w.forgotten...); !slices.Equal(got, want) {
+				t.Errorf("the forgotten documents are %v, want %v", got, want)
+			}
+		})
+	}
+}

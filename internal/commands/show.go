@@ -94,8 +94,11 @@ func runShow(env Env, args []string) error {
 		env.event().Paths = versionPaths(heads...)
 		where = docPrefix + doc
 		if slices.ContainsFunc(heads, func(h sqlstore.Version) bool { return sqlstore.Waits(h.Kind) }) {
-			done, err := showWaiting(env.Out, s, where, []string{doc}, nil, nil)
-			if err != nil || done {
+			st, err := waitingFor(s, []string{doc}, nil, nil)
+			if err != nil {
+				return err
+			}
+			if done, err := writeWaiting(env.Out, s, where, st); err != nil || done {
 				return err
 			}
 		}
@@ -196,10 +199,30 @@ func endLine(out *bytes.Buffer) {
 	}
 }
 
+// waiting is the decision of show for the documents of a kind that waits at one path or of one id: which
+// versions it shows as accepted, and which heads wait for an accept.
+type waiting struct {
+	docs     []string                      // the documents, sorted
+	accepted []sqlstore.Version            // the accepted versions that show prints first
+	conflict *sqlstore.ConflictError       // the conflict of the accepted versions, or nil
+	heads    map[string][]sqlstore.Version // the heads of each document, the newest first
+	held     []sqlstore.Version            // each head that is outside the accepted versions of its document
+}
+
 // showWaitingAt prints the documents of a kind that waits at the path p, the path of level, kind and name, by
-// showWaiting: the documents of the accepted versions at the path, and of each head at the path. It returns the
-// ids of those documents.
+// waitingAt and writeWaiting. It returns the ids of those documents.
 func showWaitingAt(w io.Writer, s *sqlstore.Store, p, level, kind, name string) ([]string, bool, error) {
+	st, err := waitingAt(s, level, kind, name)
+	if err != nil {
+		return nil, false, err
+	}
+	done, err := writeWaiting(w, s, p, st)
+	return st.docs, done, err
+}
+
+// waitingAt decides for the documents of a kind that waits at the path of level, kind and name, by waitingFor: the
+// documents of the accepted versions at the path, and of each head at the path.
+func waitingAt(s *sqlstore.Store, level, kind, name string) (waiting, error) {
 	shown, err := s.Shown(level, kind, name)
 	var accepted []sqlstore.Version
 	var conflict *sqlstore.ConflictError
@@ -209,7 +232,7 @@ func showWaitingAt(w io.Writer, s *sqlstore.Store, p, level, kind, name string) 
 	case errors.As(err, &conflict):
 		accepted = conflict.Heads
 	case !errors.Is(err, sqlstore.ErrNotFound):
-		return nil, false, err
+		return waiting{}, err
 	}
 	var docs []string
 	for _, v := range accepted {
@@ -217,72 +240,78 @@ func showWaitingAt(w io.Writer, s *sqlstore.Store, p, level, kind, name string) 
 			docs = append(docs, v.Doc)
 		}
 	}
-	hs, err := s.HeadsAt([]string{level})
+	live, forgotten, err := docsAtPath(s, level, kind, name)
 	if err != nil {
-		return nil, false, err
+		return waiting{}, err
 	}
-	for _, h := range hs {
-		if h.Kind == kind && h.Name == name && !slices.Contains(docs, h.Doc) {
-			docs = append(docs, h.Doc)
+	for _, doc := range append(live, forgotten...) {
+		if !slices.Contains(docs, doc) {
+			docs = append(docs, doc)
 		}
 	}
-	done, err := showWaiting(w, s, p, docs, accepted, conflict)
-	return docs, done, err
+	return waitingFor(s, docs, accepted, conflict)
 }
 
-// showWaiting prints the documents docs of a kind that waits, under the label p: the accepted versions, and then
-// each head that is not accepted, after the line "<p> has a version that is not accepted: <id>". With no accepted
-// version given and one document, it takes the accepted versions of that document at any path, so a waiting move
-// shows the accepted version at its old path. A label with no accepted version first gets a line that says so, and
-// accepted versions in conflict print as the heads of a document in conflict do. A body that is purged or has not
-// arrived prints as a line that says so. It reports false, and prints nothing, when no accepted version is shown
-// and no head waits: show then prints the heads as for any other kind.
-func showWaiting(w io.Writer, s *sqlstore.Store, p string, docs []string, accepted []sqlstore.Version, conflict *sqlstore.ConflictError) (bool, error) {
+// waitingFor decides for the documents docs of a kind that waits, with the accepted versions and the conflict of a
+// path. With no accepted version given and one document, it takes the accepted versions of that document at any
+// path, so a waiting move shows the accepted version at its old path. Each head of a document that is outside the
+// accepted versions of that document is held: a revise, a move and a forget too.
+func waitingFor(s *sqlstore.Store, docs []string, accepted []sqlstore.Version, conflict *sqlstore.ConflictError) (waiting, error) {
 	slices.Sort(docs)
 	if len(accepted) == 0 && len(docs) == 1 {
 		as, err := s.AcceptedOf(docs[0])
 		if err != nil {
-			return false, err
+			return waiting{}, err
 		}
 		accepted = as
 		if len(as) > 1 {
 			conflict = &sqlstore.ConflictError{Conflict: sqlstore.Conflict{Type: sqlstore.ConflictOfAcceptedVersions, Doc: docs[0], Heads: as}}
 		}
 	}
-	var waiting []sqlstore.Version
+	st := waiting{docs: docs, accepted: accepted, conflict: conflict, heads: map[string][]sqlstore.Version{}}
 	for _, doc := range docs {
 		as, err := s.AcceptedOf(doc)
 		if err != nil {
-			return false, err
+			return waiting{}, err
 		}
 		heads, err := docHeads(s, doc)
 		if err != nil {
-			return false, err
+			return waiting{}, err
 		}
+		st.heads[doc] = heads
 		for _, h := range heads {
 			if !slices.ContainsFunc(as, func(a sqlstore.Version) bool { return a.ID == h.ID }) {
-				waiting = append(waiting, h)
+				st.held = append(st.held, h)
 			}
 		}
 	}
-	if len(accepted) == 0 && len(waiting) == 0 {
+	return st, nil
+}
+
+// writeWaiting prints the decision st under the label p: the accepted versions, and then each held head, after the
+// line "<p> has a version that is not accepted: <id>". A label with no accepted version first gets a line that says
+// so, and accepted versions in conflict print as the heads of a document in conflict do. A body that is purged or
+// has not arrived prints as a line that says so. It reports false, and prints nothing, when no accepted version is
+// shown and no head waits: show then prints the heads as for any other kind.
+func writeWaiting(w io.Writer, s *sqlstore.Store, p string, st waiting) (bool, error) {
+	if len(st.accepted) == 0 && len(st.held) == 0 {
 		return false, nil
 	}
 	var out bytes.Buffer
 	switch {
-	case conflict != nil:
-		fmt.Fprintf(&out, "%s is in conflict: %s.\n", p, conflict.Error())
-		if err := writeHeads(&out, s, accepted); err != nil {
+	case st.conflict != nil:
+		fmt.Fprintf(&out, "%s is in conflict: %s.\n", p, st.conflict.Error())
+		if err := writeHeads(&out, s, st.accepted); err != nil {
 			return false, err
 		}
-	case len(accepted) == 1:
-		if err := writeAvailable(&out, s, accepted[0]); err != nil {
+	case len(st.accepted) == 1:
+		if err := writeAvailable(&out, s, st.accepted[0]); err != nil {
 			return false, err
 		}
 	default:
 		fmt.Fprintf(&out, "%s has no accepted version.\n", p)
 	}
-	for _, h := range waiting {
+	for _, h := range st.held {
 		endLine(&out)
 		fmt.Fprintf(&out, "%s has a version that is not accepted: %s\n", p, h.ID)
 		if err := writeAvailable(&out, s, h); err != nil {

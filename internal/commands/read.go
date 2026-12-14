@@ -244,22 +244,9 @@ func findDoc(s *sqlstore.Store, a docArg) (string, error) {
 		}
 		return "", noDocument(a.path)
 	}
-	hs, err := s.HeadsAt([]string{level})
+	live, forgotten, err := docsAtPath(s, level, kind, name)
 	if err != nil {
 		return "", err
-	}
-	var live, forgotten []string
-	for _, h := range hs {
-		if h.Kind != kind || h.Name != name {
-			continue
-		}
-		if h.Forgotten {
-			if !slices.Contains(forgotten, h.Doc) {
-				forgotten = append(forgotten, h.Doc)
-			}
-		} else if !slices.Contains(live, h.Doc) {
-			live = append(live, h.Doc)
-		}
 	}
 	switch {
 	case len(live) == 1:
@@ -275,6 +262,29 @@ func findDoc(s *sqlstore.Store, a docArg) (string, error) {
 	}
 	slices.Sort(docs)
 	return "", inputErrf("%d documents hold %s, so the path names none of them: name one as doc:<id>, of %s", len(docs), a.path, strings.Join(docs, ", "))
+}
+
+// docsAtPath returns the ids of the documents with a head at the path of level, kind and name, each once, in the
+// order of HeadsAt. live holds each document with a head there that is not a forget, and forgotten each document
+// with a forget there. A document with both heads is in both.
+func docsAtPath(s *sqlstore.Store, level, kind, name string) (live, forgotten []string, err error) {
+	hs, err := s.HeadsAt([]string{level})
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, h := range hs {
+		if h.Kind != kind || h.Name != name {
+			continue
+		}
+		if h.Forgotten {
+			if !slices.Contains(forgotten, h.Doc) {
+				forgotten = append(forgotten, h.Doc)
+			}
+		} else if !slices.Contains(live, h.Doc) {
+			live = append(live, h.Doc)
+		}
+	}
+	return live, forgotten, nil
 }
 
 // docByID returns the one document whose id starts with prefix.
