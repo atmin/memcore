@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/atmin/memcore/internal/guards"
 	"github.com/atmin/memcore/internal/sqlstore"
@@ -89,11 +91,22 @@ func notFound(p string) error {
 
 // docPage returns the document at the path p of the level, as show prints it: the accepted version of a kind that
 // waits, with each version that waits, and each head of a document in conflict. A forgotten document gives
-// wiki.ErrNotFound.
+// wiki.ErrNotFound. The page of one version also carries its text as Raw, when the text is valid UTF-8.
 func docPage(s *sqlstore.Store, p, level string) (wiki.Page, error) {
+	d, err := readWikiDocument(s, p)
+	if err != nil {
+		return wiki.Page{}, err
+	}
+	v, err := d.one()
+	switch {
+	case err == nil:
+		return onePage(s, p, level, v, d.waiting != nil)
+	case !errors.Is(err, wiki.ErrNoRaw) && !errors.Is(err, wiki.ErrNotFound):
+		return wiki.Page{}, err
+	}
 	var out bytes.Buffer
-	if l, kind, name, err := sqlstore.ParsePath(p); err == nil && sqlstore.Waits(kind) {
-		_, done, err := showWaitingAt(&out, s, p, l, kind, name)
+	if d.waiting != nil {
+		done, err := writeWaiting(&out, s, p, *d.waiting)
 		if err != nil {
 			return wiki.Page{}, err
 		}
@@ -101,17 +114,14 @@ func docPage(s *sqlstore.Store, p, level string) (wiki.Page, error) {
 			return docText(s, p, level, out.String())
 		}
 	}
-	doc, err := findDoc(s, docArg{arg: p, path: p})
+	doc, err := docAt(p, d.live, d.forgotten)
 	if isInput(err) {
 		return wiki.Page{}, fmt.Errorf("%v: %w", err, wiki.ErrNotFound)
 	}
 	if err != nil {
 		return wiki.Page{}, err
 	}
-	heads, err := docHeads(s, doc)
-	if err != nil {
-		return wiki.Page{}, err
-	}
+	heads := d.heads[doc]
 	switch {
 	case len(heads) == 1 && heads[0].Forgotten:
 		return wiki.Page{}, notFound(p)
@@ -127,6 +137,166 @@ func docPage(s *sqlstore.Store, p, level string) (wiki.Page, error) {
 		}
 	}
 	return docText(s, p, level, out.String())
+}
+
+// onePage returns the page of the one version v at the path p of the level. It renders v once, for Text and for
+// Raw. For a kind that waits, a body that is purged or has not arrived gives the line of show, and no Raw.
+func onePage(s *sqlstore.Store, p, level string, v sqlstore.Version, waits bool) (wiki.Page, error) {
+	b, err := renderDoc(s, v)
+	if err != nil {
+		if note, ok := bodyNote(v, err); ok && waits {
+			return docText(s, p, level, note)
+		}
+		return wiki.Page{}, err
+	}
+	text := string(b)
+	page, err := docText(s, p, level, text)
+	if err != nil {
+		return wiki.Page{}, err
+	}
+	if utf8.ValidString(text) {
+		page.Raw = &text
+	}
+	return page, nil
+}
+
+// wikiDocument is the selection of the document at a path of the wiki, made once for each request. The page
+// prints it, and Raw gives its one version.
+type wikiDocument struct {
+	path              string
+	level, kind, name string
+	live, forgotten   []string                      // the documents with a head at the path, as docsAtPath gives them
+	waiting           *waiting                      // the decision of show for a kind that waits; nil for another kind
+	heads             map[string][]sqlstore.Version // the heads of each document of the selection, the newest first
+}
+
+// readWikiDocument selects the documents at the path p. A path that names no document, such as the root, an
+// unclean path, a folder, the index of a level or a topic, gives wiki.ErrNotFound.
+func readWikiDocument(s *sqlstore.Store, p string) (wikiDocument, error) {
+	level, kind, name, err := sqlstore.ParsePath(p)
+	if err != nil || kind == "topic" {
+		return wikiDocument{}, notFound(p)
+	}
+	d := wikiDocument{path: p, level: level, kind: kind, name: name, heads: map[string][]sqlstore.Version{}}
+	if sqlstore.Waits(kind) {
+		st, err := waitingAt(s, level, kind, name)
+		if err != nil {
+			return wikiDocument{}, err
+		}
+		d.waiting = &st
+		d.live, d.forgotten = st.live, st.forgotten
+		for doc, hs := range st.heads {
+			d.heads[doc] = hs
+		}
+	} else if d.live, d.forgotten, err = docsAtPath(s, level, kind, name); err != nil {
+		return wikiDocument{}, err
+	}
+	for _, doc := range append(slices.Clone(d.live), d.forgotten...) {
+		if _, ok := d.heads[doc]; ok {
+			continue
+		}
+		hs, err := docHeads(s, doc)
+		if err != nil {
+			return wikiDocument{}, err
+		}
+		d.heads[doc] = hs
+	}
+	return d, nil
+}
+
+// at reports whether the version v lies at the path of the selection.
+func (d wikiDocument) at(v sqlstore.Version) bool {
+	return v.Level == d.level && v.Kind == d.kind && v.Name == d.name
+}
+
+// one returns the one version that the selection gives, by the first row that matches:
+//  1. a conflict of accepted versions, two live documents at the path, a document with two heads, or a document
+//     with two accepted versions give an error that names the conflict;
+//  2. a held head gives an error that names its change;
+//  3. a path with no live version gives wiki.ErrNotFound, and so does an accepted forget;
+//  4. one live version at the path, accepted for a kind that waits, is the answer.
+//
+// Each error of rows 1 and 2 wraps wiki.ErrNoRaw.
+func (d wikiDocument) one() (sqlstore.Version, error) {
+	if d.waiting != nil && d.waiting.conflict != nil {
+		return sqlstore.Version{}, fmt.Errorf("%s is in conflict: %s. memcore review lists the conflict (%w)", d.path, d.waiting.conflict.Error(), wiki.ErrNoRaw)
+	}
+	if len(d.live) > 1 {
+		docs := slices.Sorted(slices.Values(d.live))
+		return sqlstore.Version{}, fmt.Errorf("%s is in conflict: %d documents hold it, %s. memcore review lists the conflict (%w)", d.path, len(docs), strings.Join(docs, ", "), wiki.ErrNoRaw)
+	}
+	for _, doc := range slices.Sorted(maps.Keys(d.heads)) {
+		if hs := d.heads[doc]; len(hs) > 1 {
+			return sqlstore.Version{}, fmt.Errorf("%s is in conflict: its document %s has %d heads. memcore show %s prints them (%w)", d.path, doc, len(hs), d.path, wiki.ErrNoRaw)
+		}
+	}
+	if d.waiting == nil {
+		if len(d.live) == 1 {
+			if hs := d.heads[d.live[0]]; len(hs) == 1 && d.at(hs[0]) {
+				return hs[0], nil
+			}
+		}
+		return sqlstore.Version{}, notFound(d.path)
+	}
+	for _, doc := range d.waiting.docs {
+		if as := d.waiting.acceptedOf[doc]; len(as) > 1 {
+			c := sqlstore.ConflictError{Conflict: sqlstore.Conflict{Type: sqlstore.ConflictOfAcceptedVersions, Doc: doc, Heads: as}}
+			return sqlstore.Version{}, fmt.Errorf("%s is in conflict: %s. memcore review lists the conflict (%w)", d.path, c.Error(), wiki.ErrNoRaw)
+		}
+	}
+	if len(d.waiting.held) > 0 {
+		h := d.waiting.held[0]
+		return sqlstore.Version{}, fmt.Errorf("%s has a version that is not accepted: %s, which %s. memcore review shows it (%w)", d.path, h.ID, d.change(h), wiki.ErrNoRaw)
+	}
+	if as := d.waiting.accepted; len(as) == 1 && !as[0].Forgotten && d.at(as[0]) {
+		return as[0], nil
+	}
+	return sqlstore.Version{}, notFound(d.path)
+}
+
+// change names what the held head h does to the document at the path of the selection, a kind that waits.
+func (d wikiDocument) change(h sqlstore.Version) string {
+	as := d.waiting.acceptedOf[h.Doc]
+	switch {
+	case h.Forgotten:
+		return "forgets it"
+	case !d.at(h):
+		return "moves it to " + versionPath(h)
+	case len(as) == 0 && len(h.Parents) == 0:
+		return "is its first version"
+	case len(as) == 0:
+		return "belongs to a document with no accepted version"
+	case !as[0].Forgotten && !d.at(as[0]):
+		return "moves it here from " + versionPath(as[0])
+	}
+	return "changes it"
+}
+
+// Raw returns the text of the one version at the path p, as show prints it, with each [[name]] as stored. It
+// never reads a folder. A conflict, a held change, and a body that is purged or has not arrived give an error that
+// wraps wiki.ErrNoRaw. A path with no live document gives wiki.ErrNotFound.
+func (wikiBackend) Raw(_ context.Context, p string) (string, error) {
+	s, err := openStore()
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	d, err := readWikiDocument(s, p)
+	if err != nil {
+		return "", err
+	}
+	v, err := d.one()
+	if err != nil {
+		return "", err
+	}
+	b, err := renderDoc(s, v)
+	if note, ok := bodyNote(v, err); ok {
+		return "", fmt.Errorf("%s: %s memcore show %s says so too (%w)", p, strings.TrimSuffix(note, "\n"), p, wiki.ErrNoRaw)
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // docText returns the page of a document with the text. In a document whose path ends in .md, each [[name]] turns

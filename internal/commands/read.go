@@ -248,20 +248,27 @@ func findDoc(s *sqlstore.Store, a docArg) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return docAt(a.path, live, forgotten)
+}
+
+// docAt returns the document that the path p names, from the documents with a live and a forgotten head there, as
+// docsAtPath gives them: the one live document, or with none, the one forgotten document. Every other case is an
+// input error.
+func docAt(p string, live, forgotten []string) (string, error) {
 	switch {
 	case len(live) == 1:
 		return live[0], nil
 	case len(live) == 0 && len(forgotten) == 1:
 		return forgotten[0], nil
 	case len(live) == 0 && len(forgotten) == 0:
-		return "", noDocument(a.path)
+		return "", noDocument(p)
 	}
-	docs := live
+	docs := slices.Clone(live)
 	if len(docs) == 0 {
-		docs = forgotten
+		docs = slices.Clone(forgotten)
 	}
 	slices.Sort(docs)
-	return "", inputErrf("%d documents hold %s, so the path names none of them: name one as doc:<id>, of %s", len(docs), a.path, strings.Join(docs, ", "))
+	return "", inputErrf("%d documents hold %s, so the path names none of them: name one as doc:<id>, of %s", len(docs), p, strings.Join(docs, ", "))
 }
 
 // docsAtPath returns the ids of the documents with a head at the path of level, kind and name, each once, in the

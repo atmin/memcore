@@ -202,11 +202,14 @@ func endLine(out *bytes.Buffer) {
 // waiting is the decision of show for the documents of a kind that waits at one path or of one id: which
 // versions it shows as accepted, and which heads wait for an accept.
 type waiting struct {
-	docs     []string                      // the documents, sorted
-	accepted []sqlstore.Version            // the accepted versions that show prints first
-	conflict *sqlstore.ConflictError       // the conflict of the accepted versions, or nil
-	heads    map[string][]sqlstore.Version // the heads of each document, the newest first
-	held     []sqlstore.Version            // each head that is outside the accepted versions of its document
+	docs       []string                      // the documents, sorted
+	live       []string                      // the documents with a live head at the path, for a read by path
+	forgotten  []string                      // the documents with a forget at the path, for a read by path
+	accepted   []sqlstore.Version            // the accepted versions that show prints first
+	conflict   *sqlstore.ConflictError       // the conflict of the accepted versions, or nil
+	acceptedOf map[string][]sqlstore.Version // the accepted versions of each document at any path, the newest first
+	heads      map[string][]sqlstore.Version // the heads of each document, the newest first
+	held       []sqlstore.Version            // each head that is outside the accepted versions of its document
 }
 
 // showWaitingAt prints the documents of a kind that waits at the path p, the path of level, kind and name, by
@@ -244,12 +247,14 @@ func waitingAt(s *sqlstore.Store, level, kind, name string) (waiting, error) {
 	if err != nil {
 		return waiting{}, err
 	}
-	for _, doc := range append(live, forgotten...) {
+	for _, doc := range append(slices.Clone(live), forgotten...) {
 		if !slices.Contains(docs, doc) {
 			docs = append(docs, doc)
 		}
 	}
-	return waitingFor(s, docs, accepted, conflict)
+	st, err := waitingFor(s, docs, accepted, conflict)
+	st.live, st.forgotten = live, forgotten
+	return st, err
 }
 
 // waitingFor decides for the documents docs of a kind that waits, with the accepted versions and the conflict of a
@@ -268,7 +273,7 @@ func waitingFor(s *sqlstore.Store, docs []string, accepted []sqlstore.Version, c
 			conflict = &sqlstore.ConflictError{Conflict: sqlstore.Conflict{Type: sqlstore.ConflictOfAcceptedVersions, Doc: docs[0], Heads: as}}
 		}
 	}
-	st := waiting{docs: docs, accepted: accepted, conflict: conflict, heads: map[string][]sqlstore.Version{}}
+	st := waiting{docs: docs, accepted: accepted, conflict: conflict, acceptedOf: map[string][]sqlstore.Version{}, heads: map[string][]sqlstore.Version{}}
 	for _, doc := range docs {
 		as, err := s.AcceptedOf(doc)
 		if err != nil {
@@ -278,6 +283,7 @@ func waitingFor(s *sqlstore.Store, docs []string, accepted []sqlstore.Version, c
 		if err != nil {
 			return waiting{}, err
 		}
+		st.acceptedOf[doc] = as
 		st.heads[doc] = heads
 		for _, h := range heads {
 			if !slices.ContainsFunc(as, func(a sqlstore.Version) bool { return a.ID == h.ID }) {
@@ -326,15 +332,23 @@ func writeWaiting(w io.Writer, s *sqlstore.Store, p string, st waiting) (bool, e
 // one line that says so, so the versions after it still print.
 func writeAvailable(out *bytes.Buffer, s *sqlstore.Store, v sqlstore.Version) error {
 	err := printVersion(out, s, v)
+	if note, ok := bodyNote(v, err); ok {
+		out.WriteString(note)
+		return nil
+	}
+	return err
+}
+
+// bodyNote returns the line of show for the version v whose print failed with err: a line that says that its body
+// is purged or has not arrived. It reports false for every other error.
+func bodyNote(v sqlstore.Version, err error) (string, bool) {
 	switch {
 	case errors.Is(err, sqlstore.ErrPurged):
-		fmt.Fprintf(out, "The body of the version %s is purged.\n", v.ID)
+		return fmt.Sprintf("The body of the version %s is purged.\n", v.ID), true
 	case errors.Is(err, sqlstore.ErrNotFound):
-		fmt.Fprintf(out, "The body of the version %s has not arrived.\n", v.ID)
-	case err != nil:
-		return err
+		return fmt.Sprintf("The body of the version %s has not arrived.\n", v.ID), true
 	}
-	return nil
+	return "", false
 }
 
 // printVersion prints one version: the document as a file, or the line of a forget.

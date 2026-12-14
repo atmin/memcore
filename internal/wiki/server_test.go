@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,12 +16,30 @@ import (
 	"testing"
 )
 
-// fakeBackend answers from fixed pages, and records the words and the prefix of each search.
+// fakeBackend answers from fixed pages, and records the words and the prefix of each search, and the path of each
+// raw text.
 type fakeBackend struct {
 	pages    map[string]Page
 	searches *[][]string
 	prefixes *[]bool
 	review   Review
+	raws     map[string]string // the raw text of each path
+	rawErrs  map[string]error  // the error of the raw text of each path
+	rawPaths *[]string
+}
+
+func (b fakeBackend) Raw(_ context.Context, p string) (string, error) {
+	if b.rawPaths != nil {
+		*b.rawPaths = append(*b.rawPaths, p)
+	}
+	if err, ok := b.rawErrs[p]; ok {
+		return "", err
+	}
+	text, ok := b.raws[p]
+	if !ok {
+		return "", fmt.Errorf("no document at %s: %w", p, ErrNotFound)
+	}
+	return text, nil
 }
 
 func (b fakeBackend) Review(_ context.Context) (Review, error) {
@@ -82,13 +102,14 @@ func browser(site, mode, dest string) map[string]string {
 }
 
 func TestRules(t *testing.T) {
-	tests := []struct {
+	type rule struct {
 		name    string
 		method  string
 		host    string
 		headers map[string]string
 		want    int
-	}{
+	}
+	tests := []rule{
 		// What the server serves.
 		{"a page of the wiki", "GET", "localhost:6362", browser("same-origin", "cors", "empty"), 200},
 		{"a typed address", "GET", "localhost:6362", browser("none", "navigate", "document"), 200},
@@ -121,11 +142,21 @@ func TestRules(t *testing.T) {
 		{"a HEAD of a link in another site", "HEAD", "localhost:6362", browser("cross-site", "navigate", "document"), 403},
 		{"a link in another site with another host", "GET", "evil.example:6362", browser("cross-site", "navigate", "document"), 403},
 	}
-	s := testServer(fakeBackend{})
+	s := testServer(fakeBackend{raws: map[string]string{"bin/check": "echo check\n"}})
 	h := s.Handler()
+	// The raw text of a document follows the rules of a page.
+	tests = append(tests,
+		rule{"a fetch of the raw text by another site", "GET", "localhost:6362", browser("cross-site", "cors", "empty"), 403},
+		rule{"a fetch of the raw text by another port", "GET", "localhost:6362", browser("same-site", "cors", "empty"), 403},
+		rule{"a fetch of the raw text by the wiki", "GET", "localhost:6362", browser("same-origin", "cors", "empty"), 200},
+	)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := httptest.NewRequest(tt.method, "http://"+tt.host+"/", nil)
+			target := "/"
+			if strings.Contains(tt.name, "the raw text") {
+				target = "/-/raw/bin/check"
+			}
+			r := httptest.NewRequest(tt.method, "http://"+tt.host+target, nil)
 			r.Host = tt.host
 			r.Header.Set("Origin", "https://evil.example")
 			for k, v := range tt.headers {
@@ -252,6 +283,7 @@ var testPages = map[string]Page{
 	"work/memories/other.md":     {Path: "work/memories/other.md", Kind: KindDocument, Text: "See [fact](fact.md).\n"},
 	"work/skills/web/index.html": {Path: "work/skills/web/index.html", Kind: KindDocument, Text: "<p>A page of a skill.</p>\n"},
 	"work/memories/empty.md":     {Path: "work/memories/empty.md", Kind: KindDocument, Text: ""},
+	"bin/empty":                  {Path: "bin/empty", Kind: KindDocument, Text: "", Raw: new(string)},
 }
 
 func TestDocument(t *testing.T) {
@@ -263,6 +295,13 @@ func TestDocument(t *testing.T) {
 	// An empty document still carries its text, so the page renders it.
 	if w := get(t, s, "/-/api/page?path=work/memories/empty.md"); !strings.Contains(w.Body.String(), `"text":""`) {
 		t.Errorf("an empty document carries no text: %s", w.Body)
+	}
+	// A page with no raw text omits raw, and an empty raw text stays in the answer.
+	if w := get(t, s, "/-/api/page?path=work/memories/fact.md"); strings.Contains(w.Body.String(), `"raw"`) {
+		t.Errorf("a page with no raw text carries raw: %s", w.Body)
+	}
+	if w := get(t, s, "/-/api/page?path=bin/empty"); !strings.Contains(w.Body.String(), `"raw":""`) {
+		t.Errorf("an empty raw text is not in the answer: %s", w.Body)
 	}
 	for p, want := range map[string]string{"work/memories/fact.md": "A fact.", "work/notes/a b/c d.md": "A note.", "app/memories/thing.md": "A thing."} {
 		got := wantJSON(t, get(t, s, "/-/api/page?path="+url.QueryEscape(p)))
@@ -522,5 +561,113 @@ func TestReviewPage(t *testing.T) {
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 403 {
 		t.Errorf("a fetch of the review from another site got %d, want 403", w.Code)
+	}
+}
+
+// rawServer returns a server of the fake backend with raw texts, the errors of three paths, and a record of the paths
+// that reach the backend.
+func rawServer(paths *[]string) *Server {
+	return testServer(fakeBackend{
+		raws: map[string]string{
+			"work/memories/hostile.md": "<script>document.title = 'PWNED'</script>\n[[fact]]",
+			"c#?%/memories/sharp.md":   "A sharp name.\n",
+			"work/notes/a b/c d.md":    "A note.\n",
+			"bin/empty":                "",
+		},
+		rawErrs: map[string]error{
+			"bin/held":   fmt.Errorf("bin/held has a version that is not accepted: abc that changes it. memcore review shows it (%w)", ErrNoRaw),
+			"bin/broken": errors.New("the store failed"),
+		},
+		rawPaths: paths,
+	})
+}
+
+func TestRaw(t *testing.T) {
+	var paths []string
+	s := rawServer(&paths)
+	tests := []struct {
+		target string
+		path   string // the path that the backend gets
+		code   int
+		body   string // the whole body of a 200, or a part of an error
+	}{
+		{"/-/raw/work/memories/hostile.md", "work/memories/hostile.md", 200, "<script>document.title = 'PWNED'</script>\n[[fact]]"},
+		{"/-/raw/c%23%3F%25/memories/sharp.md", "c#?%/memories/sharp.md", 200, "A sharp name.\n"},
+		{"/-/raw/work/notes/a%20b/c%20d.md", "work/notes/a b/c d.md", 200, "A note.\n"},
+		{"/-/raw/bin/empty", "bin/empty", 200, ""},
+		{"/-/raw/bin/missing", "bin/missing", 404, "no document at bin/missing"},
+		{"/-/raw/bin/held", "bin/held", 409, "bin/held has a version that is not accepted"},
+		{"/-/raw/bin/broken", "bin/broken", 500, "the store failed"},
+	}
+	for _, tt := range tests {
+		paths = nil
+		w := get(t, s, tt.target)
+		if w.Code != tt.code {
+			t.Errorf("%s got %d, want %d: %s", tt.target, w.Code, tt.code, w.Body)
+		}
+		if len(paths) != 1 || paths[0] != tt.path {
+			t.Errorf("%s asked the backend for %q, want %q", tt.target, paths, tt.path)
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+			t.Errorf("%s has the type %q, want text/plain; charset=utf-8", tt.target, ct)
+		}
+		if w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Header().Get("Content-Security-Policy") != CSP {
+			t.Errorf("%s lacks the headers of every answer: %v", tt.target, w.Header())
+		}
+		if tt.code == 200 {
+			if got := w.Body.String(); got != tt.body {
+				t.Errorf("%s gave %q, want exactly %q", tt.target, got, tt.body)
+			}
+			if got := w.Header().Get("Content-Length"); got != fmt.Sprint(len(tt.body)) {
+				t.Errorf("%s has the length %s, want %d", tt.target, got, len(tt.body))
+			}
+		} else if !strings.Contains(w.Body.String(), tt.body) {
+			t.Errorf("%s gave %q, want the cause %q", tt.target, w.Body, tt.body)
+		}
+	}
+	// An address that names no clean path gets a plain 404, with no redirect, and never reaches the backend.
+	for _, target := range []string{"/-/raw", "/-/raw/", "/-/raw//bin/check", "/-/raw/bin//check", "/-/raw/bin/check/", "/-/raw/./bin/check", "/-/raw/bin/./check", "/-/raw/bin/../check", "/-/raw/..", "/-/raw/%2e%2e/bin/check", "/-/raw/bin/%2E/check"} {
+		paths = nil
+		w := get(t, s, target)
+		if w.Code != 404 || w.Header().Get("Location") != "" {
+			t.Errorf("%s got %d with Location %q, want a plain 404", target, w.Code, w.Header().Get("Location"))
+		}
+		if w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Header().Get("Content-Security-Policy") != CSP {
+			t.Errorf("%s lacks the headers of every answer: %v", target, w.Header())
+		}
+		if len(paths) != 0 {
+			t.Errorf("%s asked the backend for %q", target, paths)
+		}
+	}
+}
+
+// TestRawHead checks a HEAD of the raw text on a real server: the headers and the length of a GET, and no body.
+func TestRawHead(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := rawServer(nil)
+	s.Port = ln.Addr().(*net.TCPAddr).Port
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ln) }()
+	defer func() {
+		ln.Close()
+		<-done
+	}()
+	resp, err := http.Head("http://" + ln.Addr().String() + "/-/raw/c%23%3F%25/memories/sharp.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" || resp.ContentLength != int64(len("A sharp name.\n")) {
+		t.Errorf("HEAD got %d %q with the length %d, want 200, text/plain and %d", resp.StatusCode, resp.Header.Get("Content-Type"), resp.ContentLength, len("A sharp name.\n"))
+	}
+	if len(body) != 0 {
+		t.Errorf("HEAD gave a body: %q", body)
 	}
 }
