@@ -55,8 +55,8 @@ input[type=search] { width: 100%; padding: 6px 10px; border: 1px solid var(--bor
 .twisty.open { transform: rotate(90deg); }
 .search, .review { font-size: 14px; }
 
-main { max-width: 860px; margin: 0 auto; padding: 16px 24px 48px; }
-.foot { max-width: 860px; margin: 0 auto; padding: 0 24px 24px; font-size: 13px; color: var(--muted); }
+main { padding: 16px 24px 48px; }
+.foot { padding: 0 24px 24px; font-size: 13px; color: var(--muted); }
 
 .doc { overflow-wrap: anywhere; }
 .doc pre { background: var(--surface); border-radius: var(--radius); padding: 8px 10px; overflow-x: auto; font: 13px/1.5 var(--mono); }

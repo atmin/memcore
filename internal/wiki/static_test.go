@@ -170,3 +170,42 @@ func TestReviewPageWritesNothing(t *testing.T) {
 		t.Error("pages.review renders no diff through renderDiff with el")
 	}
 }
+
+// cssRule returns the declarations of the rule of wiki.css whose selector is exactly selector, and whether it exists.
+func cssRule(t *testing.T, selector string) (string, bool) {
+	t.Helper()
+	data, err := static.ReadFile("static/wiki.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(selector) + `\s*\{([^}]*)\}`).FindStringSubmatch(string(data))
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// TestFullWidth checks that the content of the wiki uses the whole window: main has no maximum width and no auto
+// margin, and starts 24 px from the left: the second of two or three values of its padding. A footer, when the page
+// has one, follows the same rule.
+func TestFullWidth(t *testing.T) {
+	rule, ok := cssRule(t, "main")
+	if !ok {
+		t.Fatal("wiki.css holds no rule for main")
+	}
+	if !regexp.MustCompile(`padding:\s*\S+\s+24px(\s+\S+)?\s*;`).MatchString(rule) {
+		t.Errorf("main has no left padding of 24px: %s", rule)
+	}
+	for _, selector := range []string{"main", ".foot"} {
+		rule, ok := cssRule(t, selector)
+		if !ok {
+			continue
+		}
+		if strings.Contains(rule, "max-width") {
+			t.Errorf("%s has a maximum width: %s", selector, rule)
+		}
+		if regexp.MustCompile(`margin(-[a-z]+)?:[^;]*\bauto\b`).MatchString(rule) {
+			t.Errorf("%s has an auto margin: %s", selector, rule)
+		}
+	}
+}
