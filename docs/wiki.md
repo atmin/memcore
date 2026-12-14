@@ -14,18 +14,48 @@ A document has the address `http://localhost:6362/<path>`, with the path that `s
 
 The prefix `/-/` holds the pages of memcore itself: the search at `/-/search`, and the review at `/-/review`. The store refuses a write to a path that starts with `-/`, so no document has an address under the prefix.
 
-The server gives the page five answers under the prefix:
-- `/-/api/page?path=<path>` gives the content of a path: the text of a document, or the lines of a folder. A line of a folder carries `"folder": true`.
+The server gives the page six answers under the prefix:
+- `/-/api/page?path=<path>` gives the content of a path: the text of a document, or the lines of a folder. A line of a folder carries `"folder": true`. A document can also carry `raw`, as [The raw text](#the-raw-text) states.
 - `/-/api/search?q=<words>` gives the best 50 documents that hold every word, with the cut of the text that matches. [The search of the documents](interface.md#the-search-of-the-documents) states the rank. With `prefix=1`, the last word also matches as a prefix, so `wik` matches `wiki`.
 - `/-/api/paths` gives the path of each document that has a page, of each level and of each topic folder. A folder carries `"folder": true`.
 - `/-/api/review` gives what `review` prints. Each held version comes with its path, its version id of 12 characters, its first line and its notes. It also comes with two texts, the accepted one and the held one, and no diff. Each other block of `review` comes as its text.
+- `/-/raw/<path>` gives the raw text of one version of a document, as [The raw text](#the-raw-text) states.
 - `/-/version` gives the version of memcore and the store that it serves.
+
+### The raw text
+
+The raw text of a version is its text as `show` prints it, with each `[[name]]` as stored. One version holds the path when the path has one live document with one head. For a skill, a script or a conventions file, that head is its accepted version.
+
+`/-/api/page` gives `raw` beside `text` when one version holds the path and its raw text is valid UTF-8. One read of the version gives both texts. An empty script gives `"raw": ""`. A raw text that is not valid UTF-8 gives `text` alone. In every other case, the answer has no `raw`:
+- A skill, a script or a conventions file gives the text that `show` prints, with its notes.
+- A memory or a note with two heads gives each head, after the cause of the conflict.
+- Two live documents at one path give 404.
+
+`/-/raw/<path>` reads the document at the time of the request. Each part of the path is escaped, as in the address of a page. The answer always has the type `text/plain; charset=utf-8`, whatever the extension of the path. It carries every header of an answer of the server, `nosniff` included. HEAD gives the headers with no body. A body that is not valid UTF-8 passes as its bytes.
+
+| The state at the path | The answer |
+| --- | --- |
+| One version holds it | 200, with the raw text |
+| A conflict of heads, of paths or of accepts, or two live documents | 409, with the cause |
+| A held change, or a version that waits for its first accept | 409, with the cause and `memcore review` |
+| A body that is purged or has not arrived | 409, with the cause and `memcore show` |
+| A folder, a level, a topic, a missing path or a completed forget | 404 |
+| An address with an empty part, `.` or `..` | 404, with no redirect |
+
+An accepted forget of an older document leaves a new accepted script at the same path its raw text.
 
 ## The page
 
+The page uses the whole width of the window, and its content starts 24 px from the left.
+
+An icon after the crumbs links to the address of the scheme of the page. That address has no query and no fragment.
+- A plain click copies the address, and shows a check for 1500 ms.
+- A drag gives the address, so a bookmark keeps it.
+- When the copy fails, the title of the icon names Copy Link of the menu of the browser.
+
 A document whose path ends in `.md` is Markdown. The page renders it, and turns each `[[name]]` link into a path.
 
-Each link to a page of the wiki holds an address of the scheme `memcore`. That covers the links of the header, of a body, of a folder, of a menu, of the search and of the box of Cmd+K. So a copy or a bookmark of a link names no port. A link of a body with a query, or to a place in the same page, keeps its HTTP address. A click on a link of the scheme opens its HTTP address in the same browser:
+Each link to a page of the wiki holds an address of the scheme `memcore`. That covers the links of the header, of a body, of a folder, of a menu, of the search and of the box of Cmd+K. So a copy or a bookmark of a link names no port. A link of a body keeps its HTTP address when it has a query or a fragment. So does a link to a place in the same page. A click on a link of the scheme opens its HTTP address in the same browser:
 - A plain click opens it in the same tab.
 - A click with Cmd on macOS, or Ctrl on another system, or with the middle button, opens it in a new tab.
 - A click with Shift or Alt goes to the browser as it is. The browser gives the address to the application of `ui --install`, which opens the default browser.
@@ -34,9 +64,46 @@ Any other document, such as a script, shows as its plain text in one box. Its `[
 
 A level, a kind folder and a topic folder show their index lines. A skill folder, a folder inside a skill and a folder `bin` with only helpers list their files. So every folder of the path of a shown document has a page.
 
-The page embeds two vendored files, pinned by SHA-256: marked and DOMPurify. memcore fetches no file at run time, so the wiki works offline.
+### The views of a document
 
-The page is plain JavaScript with no build step. `nav.js` is an ES module with the pure functions of the page. They give the paths, the rows of a tree and its keys. They also give the fuzzy match and the rows of the box of Cmd+K. `diff.js` is an ES module with the diff of the review page. It ports the diff of `review`, and a table of cases in `internal/wiki/js` pins the two to the same lines. `node --test` checks both modules with the tests in `internal/wiki/js`, with no npm. `wiki.js` imports them, and builds the page.
+A document with `raw` gets a bar above it. A document with no `raw` shows its `text` with its notes, and no bar.
+- A Markdown document shows the views Rendered and Source. It opens in Rendered, and in Source with `?view=source`.
+- Any other document opens in Source, and has no other view.
+- Source shows `raw` in numbered lines. CSS draws each number, so a copy of the text holds no number.
+- Source highlights Markdown as Markdown. It highlights any other document by the extension of its path, or else by its shebang.
+- Rendered highlights each fence of a known language, and leaves any other fence plain. Each fence has a button Copy, which copies its whole code.
+
+The bar holds these controls:
+- Wrap, in Source only, breaks each long line, also inside a long token. The number stays beside the first row of its line.
+- Raw opens `memcore://app/raw/<path>`.
+- Download saves the raw text, with the last part of the path as the name of the file.
+- Copy copies the whole raw text.
+
+A change of view and each Copy use the answer that the page loaded. Raw and Download read the document at the time of the click. So they can give 409 after a change of the store.
+
+### The limits
+
+Prism runs on a text of at most 262,144 UTF-8 bytes and 10,000 lines. A text counts one line, plus one for each line feed. The page checks both limits before Prism or a split runs.
+- A text over 10,000 lines shows as one plain text node, with no line spans and no numbers.
+- A text over the bytes alone shows as plain line spans. In Source, they keep their numbers.
+- The fences of one article render at most 10,000 line spans together. A fence past that shows as one plain text node.
+
+Copy, Raw and Download always give the whole text, also over the limits.
+
+### The files of the page
+
+The page embeds three vendored files, pinned by SHA-256: marked, DOMPurify and Prism 1.30.0. memcore fetches no file at run time, so the wiki works offline. Prism comes under the MIT licence, and `internal/wiki/static/README.md` holds that licence whole.
+
+The page loads Prism with `data-manual`, so Prism highlights nothing by itself. The page calls only `Prism.tokenize`, through `tokens.js`.
+
+The page is plain JavaScript with no build step. It has three ES modules, which `wiki.js` imports:
+- `nav.js` holds the pure functions of the page. They give the paths, the views, the slugs of headings, the rows of a tree and its keys. They also give the fuzzy match and the rows of the box of Cmd+K.
+- `diff.js` holds the diff of the review page. It ports the diff of `review`, and a table of cases in `internal/wiki/js` pins the two to the same lines.
+- `tokens.js` chooses the language of a text, applies the limits, and splits the tokens of Prism into lines. It builds elements only through the factory that `wiki.js` gives it.
+
+`node --test` checks the three modules with the tests in `internal/wiki/js`, with no npm. `wiki.js` builds the page.
+
+`wiki.js` reaches a highlighter only through `highlightLines` of `tokens.js`. So another highlighter can replace that one function, and keep its tests.
 
 `wiki.js` reaches the diff only through `renderDiff` of `diff.js`. So a diff library can replace that one module, and keep its tests. Such a library is a new dependency. It is vendored, pinned by SHA-256, and served from the origin of the wiki, as DOMPurify is.
 
@@ -61,6 +128,27 @@ Cmd+K on macOS, and Ctrl+K on other systems, opens a box that goes to a document
 A path gives one row, in its first group. The paths of the first and the third group rank by the match of their letters. Of two equal matches, the path that shares more leading folders with the open page comes first. Then the shorter path comes first, and then the order of the alphabet.
 
 The box shows the paths at each key. It asks for the text 150 ms after the last key. It drops an answer that is older than the last key. It shows the best 20 rows, with the matched letters in bold. Enter or a click opens the selected row, and Escape or a click outside closes the box. The page takes no other key, so Cmd+P still prints.
+
+### Headings and lines
+
+Each heading of a rendered document gets the id `user-content-<slug>`, and an anchor `#` that links to `#<slug>`. The anchor shows on a hover of the heading, and on its focus.
+- A slug keeps the letters and the decimal digits of the heading in lower case, and its `-` and `_`.
+- Each space of the heading becomes `-`. An empty slug becomes `section`.
+- A slug that came before in the document gets the first free suffix: `-1`, `-2` and so on.
+
+Each numbered line of Source has the id `L<n>`, and its number links to `#L<n>`. A text over 10,000 lines has no line ids.
+
+The page resolves a fragment itself. It looks up the heading `user-content-<fragment>`, or else the line `<fragment>` of Source, and scrolls to it. It marks a line that it reaches. Each id of the page itself starts with `memcore.`, which no slug can match. So a fragment never reaches the header, and `#review` reaches a heading Review.
+
+The page resolves the fragment after each render, and on each change of the fragment. A click on a link to the fragment that the address already has also reaches its target.
+
+A link of a body to another document keeps its fragment, so it reaches its heading. A reload reaches it too.
+
+### The history
+
+A change of view replaces only the current entry of the history, and drops the fragment. So a change of view adds no entry. Every other navigation stays as the browser does it, a click on a heading or a line included. Back and Forward between two entries of one document show the view of their address.
+
+For example, open a document from its folder, choose Source, click a line, and choose Rendered. The click on the line added an entry, and Rendered replaced it. So the first Back shows Source, and the second shows the folder.
 
 ## The review page
 
@@ -117,6 +205,7 @@ When the version differs, the new `serve` stops the running one and takes its pl
 An address of the scheme `memcore` is a second name for a page. It follows the form of `file://`:
 - `memcore:///<path>` names a document or a folder. The path is the path that `show` takes. `memcore:///` is the root.
 - `memcore://app/<path>` names a page of memcore itself. It maps to the HTTP path `/-/<path>`. `memcore://app` names the start page.
+- `memcore://app/raw/<path>` names the raw text of a document. It maps to `/-/raw/<path>`.
 - Every other host is an error. The error names the address with three slashes.
 
 `show` prints the document of a link, as `memcore show memcore:///work/shop/notes/example.md`. It takes no page of `app`, no root, no folder, no query and no fragment. For the root, a level or a topic folder, it takes the link of the index, as `memcore:///work/shop/README.md`. The wiki keeps its own queries and fragments, and opens the root and each folder.
@@ -124,6 +213,8 @@ An address of the scheme `memcore` is a second name for a page. It follows the f
 A top folder named `app` has the address `memcore:///app`, so no folder collides with the host `app`.
 
 A link of the scheme holds no port. So the setting for another port breaks no such link.
+
+When the page opens a link of the scheme, it keeps the fragment and drops the query. `ui` keeps both. A link of a body with a query or a fragment keeps its HTTP address. The link Download also keeps its HTTP address, because a download needs one.
 
 The scheme serves outside the wiki: in a terminal, in a chat, in a document and in a bookmark. Many renderers remove a link with an unknown scheme. There, use the HTTP address.
 
@@ -171,6 +262,14 @@ A document can hold hostile text, because an agent can copy text from a web page
 
 - **The page cleans each document.** marked renders the Markdown, and DOMPurify removes scripts and handlers from the result.
 - **A strict Content Security Policy.** Every answer carries it. The policy allows scripts, styles, images and connections from the origin of the wiki only. It allows no inline script, no frame, no object, no form action and no base address. So a script that passes the cleaning does not run. No document loads a remote image, and nothing sends data out.
+
+The page also bounds what a document reaches:
+- The page sets `innerHTML` once, with the output of DOMPurify. In Rendered, Prism runs after the cleaning.
+- Source passes no text through `innerHTML`. Prism gets the raw text, and the page adds the tokens as text.
+- Each token of Prism enters the page as text. No script calls `Prism.highlight` or `Prism.highlightElement`.
+- The raw text is `text/plain` with `nosniff`, so a browser never renders it as HTML or runs it.
+- The id of a heading starts with `user-content-`, so a heading never takes an id of the page.
+- The limits of 262,144 bytes and 10,000 lines bound the work of Prism. One article renders at most 10,000 line spans.
 
 ## What stays possible
 
