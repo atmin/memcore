@@ -154,9 +154,9 @@ func TestLinksKeepScheme(t *testing.T) {
 	}
 	for _, want := range []string{
 		`<a class="brand" href="memcore:///">`,
-		`<nav id="crumbs" class="crumbs" aria-label="Path"></nav>
-  <a id="permalink" class="permalink" href="memcore:///" aria-label="Copy link">`,
-		`<a id="review" class="review" href="memcore://app/review">`,
+		`<nav id="memcore.crumbs" class="crumbs" aria-label="Path"></nav>
+  <a id="memcore.permalink" class="permalink" href="memcore:///" aria-label="Copy link">`,
+		`<a id="memcore.review" class="review" href="memcore://app/review">`,
 		`<a class="search" href="memcore://app/search">`,
 	} {
 		if !strings.Contains(string(page), want) {
@@ -361,6 +361,29 @@ func TestHighlightAfterCleaning(t *testing.T) {
 			if strings.Contains(src, bad) {
 				t.Errorf("%s holds %s", name, bad)
 			}
+		}
+	}
+}
+
+// TestPageIdsAreNoSlugs checks that each id of the page itself starts with memcore., outside the letters of a slug of
+// a heading, so the fragment of a heading never names an element of the page.
+func TestPageIdsAreNoSlugs(t *testing.T) {
+	page, err := static.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := static.ReadFile("static/wiki.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := regexp.MustCompile(`\bid="([^"]*)"`).FindAllStringSubmatch(string(page), -1)
+	ids = append(ids, regexp.MustCompile(`(?:getElementById\(|\bid: |"aria-controls": )"([^"]*)"`).FindAllStringSubmatch(string(js), -1)...)
+	if len(ids) < 8 {
+		t.Fatalf("found %d ids, want the ids of index.html and wiki.js", len(ids))
+	}
+	for _, m := range ids {
+		if !strings.HasPrefix(m[1], "memcore.") && m[1] != "user-content-" {
+			t.Errorf("the id %q does not start with memcore.", m[1])
 		}
 	}
 }

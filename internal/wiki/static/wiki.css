@@ -8,6 +8,7 @@
   --add: #e3f6e8;
   --del: #fbe4e4;
   --hunk: #2f5f9e;
+  --selected: #fff3c4;
   --t-comment: #57606a;
   --t-keyword: #cf222e;
   --t-string: #0a3069;
@@ -32,6 +33,7 @@
     --add: #12301c;
     --del: #3a1616;
     --hunk: #8fb4e8;
+    --selected: #3a3313;
     --t-comment: #8b949e;
     --t-keyword: #ff7b72;
     --t-string: #a5d6ff;
@@ -84,7 +86,12 @@ main { padding: 16px 24px 48px; }
 .doc pre { position: relative; background: var(--surface); border-radius: var(--radius); padding: 34px 10px 8px; overflow-x: auto; font: 13px/1.5 var(--mono); }
 .doc pre .copy { position: absolute; top: 6px; right: 6px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--muted); font: 12px var(--sans); cursor: pointer; }
 .doc pre .copy:hover, .doc pre .copy:focus-visible { color: var(--fg); }
-.line { display: block; }
+.line { display: block; scroll-margin-top: 60px; }
+.line.selected { background: var(--selected); }
+.doc :is(h1, h2, h3, h4, h5, h6) { scroll-margin-top: 60px; }
+.doc .anchor { margin-left: 8px; color: var(--muted); text-decoration: none; opacity: 0; }
+.doc .anchor::before { content: "#"; }
+.doc :is(h1, h2, h3, h4, h5, h6):hover .anchor, .doc .anchor:focus-visible { opacity: 1; }
 
 .t-comment, .t-prolog, .t-doctype, .t-cdata, .t-shebang { color: var(--t-comment); font-style: italic; }
 .t-keyword, .t-atrule, .t-important, .t-rule, .t-boolean { color: var(--t-keyword); }

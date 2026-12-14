@@ -3,12 +3,12 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
 import { renderDiff } from "./diff.js";
 import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
 
 (function () {
-  const main = document.getElementById("main");
+  const main = document.getElementById("memcore.main");
 
   // el builds an element with attributes and children. A string child is text, never HTML.
   function el(tag, attrs, ...kids) {
@@ -99,8 +99,64 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
     fixLinks(parsed.content);
     const article = el("div", {}, parsed.content);
     highlightCode(article);
+    anchorHeadings(article);
     box.append(article);
     return box;
+  }
+
+  // anchorHeadings gives each heading of root the id user-content-<slug>, and an empty link to #<slug>. Each id of
+  // the page itself starts with memcore., and the dot keeps it apart from every slug, so the browser finds no
+  // element of the page for the fragment of a heading.
+  function anchorHeadings(root) {
+    const heads = [...root.querySelectorAll("h1, h2, h3, h4, h5, h6")];
+    const slugs = headingSlugs(heads.map((h) => h.textContent));
+    heads.forEach((h, i) => {
+      h.setAttribute("id", "user-content-" + slugs[i]);
+      h.append(el("a", { class: "anchor", href: "#" + slugs[i], "aria-label": "Link to this heading" }));
+    });
+  }
+
+  // selectedLine is the line that reveal marked last, or null.
+  let selectedLine = null;
+
+  // reveal scrolls to the target of the fragment of the address: the heading user-content-<fragment> of the
+  // document, or else the line <fragment> of the source, which it marks. It looks each up by id, never by a selector,
+  // and takes only a heading or a line of main, so a fragment never reaches the header.
+  function reveal() {
+    if (selectedLine) selectedLine.classList.remove("selected");
+    selectedLine = null;
+    const target = fragmentTarget(location.hash);
+    if (!target) return;
+    const heading = document.getElementById("user-content-" + target);
+    if (heading && main.contains(heading) && /^H[1-6]$/.test(heading.tagName)) {
+      heading.scrollIntoView();
+      return;
+    }
+    const line = document.getElementById(target);
+    if (line && main.contains(line) && line.classList.contains("line")) {
+      line.classList.add("selected");
+      selectedLine = line;
+      line.scrollIntoView();
+    }
+  }
+
+  // sameFragment takes a plain click on a link to this path and query whose fragment equals the current one. The
+  // browser fires no hashchange then, so the page reveals the target itself. Every other click goes to the browser.
+  function sameFragment(e) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.target instanceof Element ? e.target.closest("a[href]") : null;
+    if (!a) return;
+    const href = a.getAttribute("href");
+    let url;
+    try {
+      url = new URL(httpHref(href) ?? href, location.href);
+    } catch (err) {
+      return;
+    }
+    if (url.origin !== location.origin || url.pathname !== location.pathname || url.search !== location.search) return;
+    if (!url.hash || url.hash !== location.hash) return;
+    e.preventDefault();
+    reveal();
   }
 
   // highlightCode colours the code of each fence in root, after the cleaning and fixLinks. The fences of one article
@@ -269,7 +325,7 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
     const rowOf = (row, i) => {
       const { node, depth } = row;
       const isOpen = node.folder && state.open.has(node.path);
-      const attrs = { class: "row", role: "treeitem", id: "tree-row-" + rowIds++, "aria-level": String(depth + 1), "aria-selected": String(i === state.index) };
+      const attrs = { class: "row", role: "treeitem", id: "memcore.tree-row-" + rowIds++, "aria-level": String(depth + 1), "aria-selected": String(i === state.index) };
       if (node.folder) attrs["aria-expanded"] = String(isOpen);
       if (node.error) attrs.class += " muted";
       const twisty = el("span", { class: isOpen ? "twisty open" : "twisty", "aria-hidden": "true" }, node.folder ? "›" : "");
@@ -342,7 +398,7 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
   // crumbs shows the path as a crumb for each folder above it, and the name of a document as text.
   function crumbs(p, isDocument) {
     closeMenu(false);
-    const nav = document.getElementById("crumbs");
+    const nav = document.getElementById("memcore.crumbs");
     nav.replaceChildren(crumbButton("~", ""));
     const parts = p ? p.split("/") : [];
     parts.forEach((part, i) => {
@@ -358,7 +414,7 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
     if (!folders.length) return;
     const b = el("button", { type: "button", class: "crumb more", "aria-haspopup": "tree", "aria-expanded": "false", "aria-label": "Folders below" }, "›");
     b.addEventListener("click", () => openMenu(b, async () => folders));
-    document.getElementById("crumbs").append(b);
+    document.getElementById("memcore.crumbs").append(b);
   }
 
   // isMac reports whether the page runs on macOS or iOS, where Cmd+K opens the box. Other systems use Ctrl+K.
@@ -407,8 +463,8 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
       return;
     }
     closeMenu(false);
-    const input = el("input", { type: "text", class: "finder-input", placeholder: "Go to a document or a folder", "aria-label": "Go to a document or a folder", autocomplete: "off", spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "finder-list", "aria-autocomplete": "list" });
-    const list = el("ul", { id: "finder-list", class: "finder-list", role: "listbox", "aria-label": "Paths" });
+    const input = el("input", { type: "text", class: "finder-input", placeholder: "Go to a document or a folder", "aria-label": "Go to a document or a folder", autocomplete: "off", spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "memcore.finder-list", "aria-autocomplete": "list" });
+    const list = el("ul", { id: "memcore.finder-list", class: "finder-list", role: "listbox", "aria-label": "Paths" });
     const note = el("p", { class: "finder-note muted" });
     const box = el("div", { class: "finder", role: "dialog", "aria-modal": "true", "aria-label": "Go to" }, input, note, list);
     const back = el("div", { class: "finder-back" }, box);
@@ -457,7 +513,7 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
           ? [el("span", { class: "finder-path" }, markedPath(m.path, m.positions)), el("span", { class: "finder-text muted" }, m.text)]
           : [markedPath(m.path, m.positions), m.folder ? "/" : ""];
         const a = el("a", { href: schemeOf(m.path), tabindex: "-1" }, ...kids);
-        return el("li", { id: "finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
+        return el("li", { id: "memcore.finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
       }));
       const sel = list.children[index];
       if (sel) {
@@ -548,7 +604,7 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
 
   // permalinkIcon is the icon after the crumbs. It links to the address of the scheme memcore of the page, so a drag
   // of it to the bookmarks gives that address.
-  const permalinkIcon = document.getElementById("permalink");
+  const permalinkIcon = document.getElementById("memcore.permalink");
 
   // permalink sets the icon after the crumbs to the address href of the page.
   function permalink(href) {
@@ -583,6 +639,7 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
   // the scheme to memcore.app, which opens the default browser. The href keeps the scheme, so a drag, a copy or a
   // bookmark of the link gives it. A click with Shift or Alt goes to the browser as it is.
   function follow(e) {
+    if (e.defaultPrevented) return;
     const a = e.target instanceof Element ? e.target.closest("a[href]") : null;
     if (!a) return;
     const to = httpHref(a.getAttribute("href"));
@@ -618,6 +675,7 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
     crumbs(p, true);
     if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
     else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
+    reveal();
   }
 
   // reviewLoad holds the one fetch of /-/api/review of the page, so the count of the header and the review page show
@@ -722,13 +780,15 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
   async function reviewCount() {
     const { review } = await loadReview();
     const n = review ? review.waiting.length : 0;
-    if (n > 0) document.getElementById("review").textContent = `Review (${n})`;
+    if (n > 0) document.getElementById("memcore.review").textContent = `Review (${n})`;
   }
 
   document.addEventListener("DOMContentLoaded", () => {
     reviewCount();
+    document.addEventListener("click", sameFragment);
     document.addEventListener("click", follow);
     document.addEventListener("auxclick", follow);
+    window.addEventListener("hashchange", reveal);
     const p = pathOf(location.pathname);
     if (p === "-" || p.startsWith("-/")) {
       const name = p.slice(2);
