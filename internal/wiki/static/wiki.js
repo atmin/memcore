@@ -501,12 +501,37 @@ import { renderDiff } from "./diff.js";
     openFinder();
   });
 
-  // schemeLink shows the address of the scheme memcore of the page, to drag to the bookmarks or to copy.
-  function schemeLink(href) {
-    const a = document.getElementById("scheme");
-    a.setAttribute("href", href);
-    a.textContent = href;
+  // permalinkIcon is the icon after the crumbs. It links to the address of the scheme memcore of the page, so a drag
+  // of it to the bookmarks gives that address.
+  const permalinkIcon = document.getElementById("permalink");
+
+  // permalink sets the icon after the crumbs to the address href of the page.
+  function permalink(href) {
+    permalinkIcon.setAttribute("href", href);
+    permalinkIcon.setAttribute("title", "Copy " + href);
+    permalinkIcon.classList.remove("copied");
   }
+
+  // A plain click on the icon copies the address, and shows the check for 1500 ms. It never reaches follow. Every
+  // other click goes to follow, so a click with Cmd or Ctrl opens the page in a new tab.
+  let copiedTimer = 0;
+  permalinkIcon.addEventListener("click", async (e) => {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const href = permalinkIcon.getAttribute("href");
+    clearTimeout(copiedTimer);
+    permalinkIcon.classList.remove("copied");
+    try {
+      await navigator.clipboard.writeText(href);
+    } catch (err) {
+      permalinkIcon.setAttribute("title", `The copy failed: Copy Link of the context menu copies ${href}`);
+      return;
+    }
+    permalinkIcon.setAttribute("title", "Copy " + href);
+    permalinkIcon.classList.add("copied");
+    copiedTimer = setTimeout(() => permalinkIcon.classList.remove("copied"), 1500);
+  });
 
   // follow opens the HTTP address of a link of the scheme memcore in this browser. A plain click opens it in the same
   // tab, and a click with Cmd or Ctrl, or with the middle button, in a new tab. The system would give the address of
@@ -531,7 +556,7 @@ import { renderDiff } from "./diff.js";
   }
 
   async function showPath(p) {
-    schemeLink(schemeOf(p));
+    permalink(schemeOf(p));
     document.title = p ? p + " - memcore" : "memcore";
     const { page, error } = await loadPage(p);
     if (error) {
@@ -588,7 +613,7 @@ import { renderDiff } from "./diff.js";
     const results = el("div", {});
     main.replaceChildren(el("h1", {}, "Search"), input, results);
     input.focus();
-    schemeLink("memcore://app/search");
+    permalink("memcore://app/search");
     if (!q.trim()) return;
     let resp;
     try {
@@ -617,7 +642,7 @@ import { renderDiff } from "./diff.js";
   // copy to a terminal, where only the person runs it.
   pages.review = async function () {
     document.title = "Review - memcore";
-    schemeLink("memcore://app/review");
+    permalink("memcore://app/review");
     const head = el("h1", {}, "Review");
     main.replaceChildren(head, el("p", { class: "muted" }, "Loading."));
     const { review, error } = await loadReview();
@@ -663,7 +688,7 @@ import { renderDiff } from "./diff.js";
     if (p === "-" || p.startsWith("-/")) {
       const name = p.slice(2);
       crumbs("", false);
-      schemeLink("memcore://app/" + name);
+      permalink("memcore://app/" + name);
       if (pages[name]) pages[name]();
       else fail(`No page at memcore://app/${name}.`);
       return;

@@ -102,10 +102,19 @@ func TestLinksKeepScheme(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`<a class="brand" href="memcore:///">`, `<a id="review" class="review" href="memcore://app/review">`, `<a class="search" href="memcore://app/search">`} {
+	for _, want := range []string{
+		`<a class="brand" href="memcore:///">`,
+		`<nav id="crumbs" class="crumbs" aria-label="Path"></nav>
+  <a id="permalink" class="permalink" href="memcore:///" aria-label="Copy link">`,
+		`<a id="review" class="review" href="memcore://app/review">`,
+		`<a class="search" href="memcore://app/search">`,
+	} {
 		if !strings.Contains(string(page), want) {
 			t.Errorf("index.html holds no %s", want)
 		}
+	}
+	if strings.Contains(string(page), "<footer") {
+		t.Error("index.html holds a footer")
 	}
 	if strings.Contains(string(js), "href: hrefOf(") {
 		t.Error("wiki.js writes a link with an HTTP address")
@@ -207,5 +216,47 @@ func TestFullWidth(t *testing.T) {
 		if regexp.MustCompile(`margin(-[a-z]+)?:[^;]*\bauto\b`).MatchString(rule) {
 			t.Errorf("%s has an auto margin: %s", selector, rule)
 		}
+	}
+}
+
+// TestPermalinkCopies checks that a plain click on the icon after the crumbs copies the address of the scheme of the
+// page, and that the handler keeps the click from follow. Every other click goes to follow, so the icon still opens
+// a new tab, and a drag gives the address.
+func TestPermalinkCopies(t *testing.T) {
+	data, err := static.ReadFile("static/wiki.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(data)
+	if strings.Contains(js, "schemeLink") || !strings.Contains(js, "function permalink(href) {") {
+		t.Error("wiki.js sets the address of the page by schemeLink, or holds no permalink")
+	}
+	start := strings.Index(js, `permalinkIcon.addEventListener("click", async (e) => {`)
+	if start < 0 {
+		t.Fatal("wiki.js attaches no click handler to the icon")
+	}
+	if strings.Count(js, "permalinkIcon.addEventListener(") != 1 {
+		t.Error("wiki.js attaches a listener to the icon more than once")
+	}
+	end := strings.Index(js[start:], "\n  });\n")
+	if end < 0 {
+		t.Fatal("the click handler of the icon has no end")
+	}
+	body := js[start : start+end]
+	for _, want := range []string{
+		"if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;",
+		"e.preventDefault();",
+		"e.stopPropagation();",
+		"await navigator.clipboard.writeText(href);",
+		`permalinkIcon.classList.add("copied");`,
+		"1500",
+		"Copy Link",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the click handler of the icon holds no %s", want)
+		}
+	}
+	if strings.Index(body, "e.stopPropagation();") > strings.Index(body, "navigator.clipboard") {
+		t.Error("the click handler of the icon copies before it stops the click")
 	}
 }
