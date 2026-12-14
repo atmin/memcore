@@ -87,6 +87,12 @@ main { padding: 16px 24px 48px; }
 .doc pre .copy { position: absolute; top: 6px; right: 6px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--muted); font: 12px var(--sans); cursor: pointer; }
 .doc pre .copy:hover, .doc pre .copy:focus-visible { color: var(--fg); }
 .line { display: block; scroll-margin-top: 60px; }
+.docbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 12px; }
+.docbar button, .docbar a { padding: 2px 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--muted); font: 13px var(--sans); text-decoration: none; cursor: pointer; }
+.docbar button:hover, .docbar a:hover, .docbar button:focus-visible, .docbar a:focus-visible { color: var(--fg); }
+.docbar button[aria-pressed=true] { background: var(--surface); color: var(--fg); }
+.source .ln { display: inline-block; min-width: 5ch; margin-right: 16px; color: var(--muted); text-align: right; text-decoration: none; user-select: none; }
+.source .ln::before { content: attr(data-line); }
 .line.selected { background: var(--selected); }
 .doc :is(h1, h2, h3, h4, h5, h6) { scroll-margin-top: 60px; }
 .doc .anchor { margin-left: 8px; color: var(--muted); text-decoration: none; opacity: 0; }

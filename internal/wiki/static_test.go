@@ -387,3 +387,48 @@ func TestPageIdsAreNoSlugs(t *testing.T) {
 		}
 	}
 }
+
+// TestSourceIsRawText checks that the views of a document come from one answer: the page shows page.raw in Source,
+// never fetches /-/raw/, replaces the entry of the history on a change of view, and renders again on popstate.
+func TestSourceIsRawText(t *testing.T) {
+	data, err := static.ReadFile("static/wiki.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(data)
+	for _, want := range []string{
+		`typeof page.raw === "string"`,
+		`sourceView(p, page.raw)`,
+		`highlightLines(raw, isMarkdown(p) ? "markdown" : languageOf(p, raw), globalThis.Prism)`,
+		`lines === null ? raw : renderLines(el, lines, true)`,
+		`history.replaceState(`,
+		`window.addEventListener("popstate", () => {`,
+		`if (name !== view) setView(name);`,
+		`if (b) b.focus();`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("wiki.js holds no %s", want)
+		}
+	}
+	start := strings.Index(js, "async function showPath(p) {")
+	if start < 0 {
+		t.Fatal("wiki.js holds no showPath")
+	}
+	show := js[start : start+strings.Index(js[start:], "\n  }\n")]
+	if n := strings.Count(show, "loadPage("); n != 1 {
+		t.Errorf("showPath calls loadPage %d times, want once:\n%s", n, show)
+	}
+	if regexp.MustCompile(`fetch\([^)]*-/raw`).MatchString(js) || strings.Contains(js, `"/-/raw/"`) {
+		t.Error("wiki.js fetches the raw text")
+	}
+	if strings.Contains(js, "history.pushState(") {
+		t.Error("wiki.js pushes an entry to the history")
+	}
+	css, err := static.ReadFile("static/wiki.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(css), ".source .ln::before { content: attr(data-line); }") {
+		t.Error("wiki.css does not draw the number of a line from data-line")
+	}
+}

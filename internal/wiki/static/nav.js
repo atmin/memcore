@@ -56,6 +56,15 @@ export function schemeHref(href, base) {
 // document, such as a script, as plain text.
 export const isMarkdown = (p) => p.endsWith(".md");
 
+// viewOf returns the view of a document for the query search of the address: rendered or source. A document with
+// no raw text has no views, and gives null. A Markdown document shows rendered, and source for view=source. Any
+// other document shows source.
+export function viewOf(search, markdown, hasRaw) {
+  if (!hasRaw) return null;
+  if (!markdown) return "source";
+  return new URLSearchParams(search).get("view") === "source" ? "source" : "rendered";
+}
+
 // visibleRows flattens a tree into the rows on screen, each with its depth. A node is { path, name, folder,
 // children }, and children is undefined until the folder loads. The set open holds the path of each open folder,
 // and the rows of an open folder follow it, one level deeper.

@@ -3,9 +3,9 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
 import { renderDiff } from "./diff.js";
-import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
+import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MAX_LINES } from "./tokens.js";
 
 (function () {
   const main = document.getElementById("memcore.main");
@@ -673,9 +673,59 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
       return;
     }
     crumbs(p, true);
-    if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
-    else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
+    current = { p, page };
+    renderView();
+  }
+
+  // current holds the path and the answer of the open document, so a change of view needs no request.
+  let current = null;
+
+  // renderView shows the open document in the view of the address. A document with no raw text shows its text, as
+  // rendered Markdown or as plain text, with no bar. A document with raw text gets a bar above it.
+  function renderView() {
+    const { p, page } = current;
+    const view = viewOf(location.search, isMarkdown(p), typeof page.raw === "string");
+    if (view === null) {
+      if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
+      else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
+      reveal();
+      return;
+    }
+    const bar = el("div", { class: "docbar" });
+    if (isMarkdown(p)) bar.append(viewButton("Rendered", "rendered", view), viewButton("Source", "source", view));
+    main.replaceChildren(bar, view === "source" ? sourceView(p, page.raw) : renderDocument(page.text || ""));
     reveal();
+  }
+
+  // viewButton returns the button of the view name, pressed when it is the view shown. A click on the view shown
+  // does nothing, so it keeps the fragment and the selected line.
+  function viewButton(label, name, view) {
+    const b = el("button", { type: "button", "aria-pressed": String(name === view), "data-view": name }, label);
+    b.addEventListener("click", () => {
+      if (name !== view) setView(name);
+    });
+    return b;
+  }
+
+  // setView shows the view name. It keeps the path and the other parameters of the address, drops the fragment, and
+  // replaces the current entry of the history, so Back leaves the document.
+  function setView(name) {
+    const params = new URLSearchParams(location.search);
+    if (name === "source") params.set("view", "source");
+    else params.delete("view");
+    const query = params.toString();
+    history.replaceState(history.state, "", location.pathname + (query ? "?" + query : ""));
+    renderView();
+    // The render replaced the bar, so the focus moves to the button of the new view.
+    const b = [...main.querySelectorAll(".docbar button")].find((x) => x.getAttribute("data-view") === name);
+    if (b) b.focus();
+  }
+
+  // sourceView returns the raw text of the document at p in numbered lines, highlighted as Markdown or by the path
+  // and the shebang. A text over the limits shows whole as one text node, with no numbers.
+  function sourceView(p, raw) {
+    const lines = highlightLines(raw, isMarkdown(p) ? "markdown" : languageOf(p, raw), globalThis.Prism);
+    return el("pre", { class: "source" }, el("code", {}, lines === null ? raw : renderLines(el, lines, true)));
   }
 
   // reviewLoad holds the one fetch of /-/api/review of the page, so the count of the header and the review page show
@@ -789,6 +839,11 @@ import { fenceLanguage, renderFence, MAX_LINES } from "./tokens.js";
     document.addEventListener("click", follow);
     document.addEventListener("auxclick", follow);
     window.addEventListener("hashchange", reveal);
+    // Back and Forward between two entries of one document, such as a view and a line of it, show the view of the
+    // address again, and write nothing to the history.
+    window.addEventListener("popstate", () => {
+      if (current) renderView();
+    });
     const p = pathOf(location.pathname);
     if (p === "-" || p.startsWith("-/")) {
       const name = p.slice(2);

@@ -283,3 +283,18 @@ test("renderFence counts the last line feed of a fence", () => {
   const plain = renderFence(make, over, "go", prism, Infinity);
   assert.deepEqual(plain, { nodes: [over], used: 0 });
 });
+
+test("a source over the bytes alone shows numbered plain lines", () => {
+  // Source calls renderLines(el, lines, true) for every text that highlightLines does not refuse.
+  const text = ("a".repeat(99) + "\n").repeat(2700);
+  assert.deepEqual(fits(text), { lines: 2701, linesFit: true, bytesFit: false });
+  const prism = fakePrism("go");
+  const lines = highlightLines(text, "go", prism);
+  assert.equal(prism.calls, 0);
+  const nodes = renderLines(make, lines, true);
+  assert.equal(nodes.length, 2701);
+  assert.equal(textOf(nodes), text);
+  assert.deepEqual(nodes[2699].attrs, { class: "line", id: "L2700" });
+  assert.equal(nodes[2699].kids[0].attrs["data-line"], "2700");
+  assert.ok(nodes.every((n) => n.kids.slice(1).every((k) => typeof k === "string")));
+});

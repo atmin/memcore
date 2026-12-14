@@ -1,7 +1,7 @@
 // The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows, acceptLine } from "../static/nav.js";
+import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows, acceptLine } from "../static/nav.js";
 
 test("pathOf", () => {
   const cases = [
@@ -309,4 +309,20 @@ test("headingSlugs of many equal headings", () => {
   assert.equal(slugs[19999], "a-19999");
   assert.deepEqual(slugs.slice(20000), ["a-1-1", "a-19999-1", "a-20000"]);
   assert.equal(new Set(slugs).size, slugs.length);
+});
+
+test("viewOf", () => {
+  const cases = [
+    ["", true, false, null],
+    ["?view=source", true, false, null],
+    ["?view=source", false, false, null],
+    ["", true, true, "rendered"],
+    ["?view=source", true, true, "source"],
+    ["?a=b&view=source", true, true, "source"],
+    ["?view=rendered", true, true, "rendered"],
+    ["?view=other", true, true, "rendered"],
+    ["", false, true, "source"],
+    ["?view=rendered", false, true, "source"],
+  ];
+  for (const [search, markdown, hasRaw, want] of cases) assert.equal(viewOf(search, markdown, hasRaw), want, `${search} ${markdown} ${hasRaw}`);
 });
