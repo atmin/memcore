@@ -104,6 +104,19 @@ func TestNoInlineScript(t *testing.T) {
 	if strings.Contains(string(js), "eval(") || strings.Contains(string(js), "new Function") {
 		t.Error("wiki.js evaluates text as code")
 	}
+	// tokens.js turns tokens into elements only through the factory that wiki.js passes, and each run is text.
+	tokens, err := static.ReadFile("static/tokens.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function"} {
+		if strings.Contains(string(tokens), bad) {
+			t.Errorf("tokens.js holds %s", bad)
+		}
+	}
+	if regexp.MustCompile(`\bdocument\.\w`).Match(tokens) {
+		t.Error("tokens.js uses the DOM")
+	}
 	// The only HTML that the page writes is the cleaned Markdown of a document.
 	if n := strings.Count(string(js), "innerHTML"); n != 1 || !strings.Contains(string(js), "innerHTML = DOMPurify.sanitize(") {
 		t.Errorf("wiki.js sets innerHTML %d times, want once, with the output of DOMPurify", n)
