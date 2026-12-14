@@ -3,11 +3,12 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
 import { renderDiff } from "./diff.js";
+import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MAX_LINES } from "./tokens.js";
 
 (function () {
-  const main = document.getElementById("main");
+  const main = document.getElementById("memcore.main");
 
   // el builds an element with attributes and children. A string child is text, never HTML.
   function el(tag, attrs, ...kids) {
@@ -24,6 +25,11 @@ import { renderDiff } from "./diff.js";
     renderer: {
       html(token) {
         return esc(token.text);
+      },
+      // A fence keeps its language in data-lang, since the cleaning removes the class of marked. Its text stays
+      // whole, each line feed included, and is escaped once: marked marks a text that it escaped already.
+      code(token) {
+        return `<pre><code data-lang="${esc(fenceLanguage(token.lang))}">${token.escaped ? token.text : esc(token.text)}</code></pre>\n`;
       },
     },
   });
@@ -91,8 +97,103 @@ import { renderDiff } from "./diff.js";
     const parsed = document.createElement("template");
     parsed.innerHTML = DOMPurify.sanitize(marked.parse(body), PURIFY);
     fixLinks(parsed.content);
-    box.append(el("div", {}, parsed.content));
+    const article = el("div", {}, parsed.content);
+    highlightCode(article);
+    anchorHeadings(article);
+    box.append(article);
     return box;
+  }
+
+  // anchorHeadings gives each heading of root the id user-content-<slug>, and an empty link to #<slug>. Each id of
+  // the page itself starts with memcore., and the dot keeps it apart from every slug, so the browser finds no
+  // element of the page for the fragment of a heading.
+  function anchorHeadings(root) {
+    const heads = [...root.querySelectorAll("h1, h2, h3, h4, h5, h6")];
+    const slugs = headingSlugs(heads.map((h) => h.textContent));
+    heads.forEach((h, i) => {
+      h.setAttribute("id", "user-content-" + slugs[i]);
+      h.append(el("a", { class: "anchor", href: "#" + slugs[i], "aria-label": "Link to this heading" }));
+    });
+  }
+
+  // selectedLine is the line that reveal marked last, or null.
+  let selectedLine = null;
+
+  // reveal scrolls to the target of the fragment of the address: the heading user-content-<fragment> of the
+  // document, or else the line <fragment> of the source, which it marks. It looks each up by id, never by a selector,
+  // and takes only a heading or a line of main, so a fragment never reaches the header.
+  function reveal() {
+    if (selectedLine) selectedLine.classList.remove("selected");
+    selectedLine = null;
+    const target = fragmentTarget(location.hash);
+    if (!target) return;
+    const heading = document.getElementById("user-content-" + target);
+    if (heading && main.contains(heading) && /^H[1-6]$/.test(heading.tagName)) {
+      heading.scrollIntoView();
+      return;
+    }
+    const line = document.getElementById(target);
+    if (line && main.contains(line) && line.classList.contains("line")) {
+      line.classList.add("selected");
+      selectedLine = line;
+      line.scrollIntoView();
+    }
+  }
+
+  // sameFragment takes a plain click on a link to this path and query whose fragment equals the current one. The
+  // browser fires no hashchange then, so the page reveals the target itself. Every other click goes to the browser.
+  function sameFragment(e) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.target instanceof Element ? e.target.closest("a[href]") : null;
+    if (!a) return;
+    const href = a.getAttribute("href");
+    let url;
+    try {
+      url = new URL(httpHref(href) ?? href, location.href);
+    } catch (err) {
+      return;
+    }
+    if (url.origin !== location.origin || url.pathname !== location.pathname || url.search !== location.search) return;
+    if (!url.hash || url.hash !== location.hash) return;
+    e.preventDefault();
+    reveal();
+  }
+
+  // highlightCode colours the code of each fence in root, after the cleaning and fixLinks. The fences of one article
+  // share MAX_LINES line spans, so a fence past them stays one text node. Each run enters the page as text. Each
+  // fence gets a button that copies its whole code.
+  function highlightCode(root) {
+    let remaining = MAX_LINES;
+    for (const code of root.querySelectorAll("pre > code")) {
+      const text = code.textContent;
+      const { nodes, used } = renderFence(el, text, code.getAttribute("data-lang") || "", globalThis.Prism, remaining);
+      remaining -= used;
+      code.replaceChildren(...nodes);
+      code.parentElement.append(copyButton(text, "The copy failed: select the code, and copy it with the keys."));
+    }
+  }
+
+  // copyButton returns a button Copy, which copies the whole text, and shows Copied for 1500 ms. On a failure, it
+  // keeps its label, and its title is failure, which says what to select. A fence and the bar of a document use it.
+  function copyButton(text, failure) {
+    const b = el("button", { type: "button", class: "copy" }, "Copy");
+    let timer = 0;
+    b.addEventListener("click", async () => {
+      clearTimeout(timer);
+      b.textContent = "Copy";
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (e) {
+        b.setAttribute("title", failure);
+        return;
+      }
+      b.removeAttribute("title");
+      b.textContent = "Copied";
+      timer = setTimeout(() => {
+        b.textContent = "Copy";
+      }, 1500);
+    });
+    return b;
   }
 
   const headings = {
@@ -224,7 +325,7 @@ import { renderDiff } from "./diff.js";
     const rowOf = (row, i) => {
       const { node, depth } = row;
       const isOpen = node.folder && state.open.has(node.path);
-      const attrs = { class: "row", role: "treeitem", id: "tree-row-" + rowIds++, "aria-level": String(depth + 1), "aria-selected": String(i === state.index) };
+      const attrs = { class: "row", role: "treeitem", id: "memcore.tree-row-" + rowIds++, "aria-level": String(depth + 1), "aria-selected": String(i === state.index) };
       if (node.folder) attrs["aria-expanded"] = String(isOpen);
       if (node.error) attrs.class += " muted";
       const twisty = el("span", { class: isOpen ? "twisty open" : "twisty", "aria-hidden": "true" }, node.folder ? "›" : "");
@@ -297,7 +398,7 @@ import { renderDiff } from "./diff.js";
   // crumbs shows the path as a crumb for each folder above it, and the name of a document as text.
   function crumbs(p, isDocument) {
     closeMenu(false);
-    const nav = document.getElementById("crumbs");
+    const nav = document.getElementById("memcore.crumbs");
     nav.replaceChildren(crumbButton("~", ""));
     const parts = p ? p.split("/") : [];
     parts.forEach((part, i) => {
@@ -313,7 +414,7 @@ import { renderDiff } from "./diff.js";
     if (!folders.length) return;
     const b = el("button", { type: "button", class: "crumb more", "aria-haspopup": "tree", "aria-expanded": "false", "aria-label": "Folders below" }, "›");
     b.addEventListener("click", () => openMenu(b, async () => folders));
-    document.getElementById("crumbs").append(b);
+    document.getElementById("memcore.crumbs").append(b);
   }
 
   // isMac reports whether the page runs on macOS or iOS, where Cmd+K opens the box. Other systems use Ctrl+K.
@@ -362,8 +463,8 @@ import { renderDiff } from "./diff.js";
       return;
     }
     closeMenu(false);
-    const input = el("input", { type: "text", class: "finder-input", placeholder: "Go to a document or a folder", "aria-label": "Go to a document or a folder", autocomplete: "off", spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "finder-list", "aria-autocomplete": "list" });
-    const list = el("ul", { id: "finder-list", class: "finder-list", role: "listbox", "aria-label": "Paths" });
+    const input = el("input", { type: "text", class: "finder-input", placeholder: "Go to a document or a folder", "aria-label": "Go to a document or a folder", autocomplete: "off", spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "memcore.finder-list", "aria-autocomplete": "list" });
+    const list = el("ul", { id: "memcore.finder-list", class: "finder-list", role: "listbox", "aria-label": "Paths" });
     const note = el("p", { class: "finder-note muted" });
     const box = el("div", { class: "finder", role: "dialog", "aria-modal": "true", "aria-label": "Go to" }, input, note, list);
     const back = el("div", { class: "finder-back" }, box);
@@ -412,7 +513,7 @@ import { renderDiff } from "./diff.js";
           ? [el("span", { class: "finder-path" }, markedPath(m.path, m.positions)), el("span", { class: "finder-text muted" }, m.text)]
           : [markedPath(m.path, m.positions), m.folder ? "/" : ""];
         const a = el("a", { href: schemeOf(m.path), tabindex: "-1" }, ...kids);
-        return el("li", { id: "finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
+        return el("li", { id: "memcore.finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
       }));
       const sel = list.children[index];
       if (sel) {
@@ -501,18 +602,44 @@ import { renderDiff } from "./diff.js";
     openFinder();
   });
 
-  // schemeLink shows the address of the scheme memcore of the page, to drag to the bookmarks or to copy.
-  function schemeLink(href) {
-    const a = document.getElementById("scheme");
-    a.setAttribute("href", href);
-    a.textContent = href;
+  // permalinkIcon is the icon after the crumbs. It links to the address of the scheme memcore of the page, so a drag
+  // of it to the bookmarks gives that address.
+  const permalinkIcon = document.getElementById("memcore.permalink");
+
+  // permalink sets the icon after the crumbs to the address href of the page.
+  function permalink(href) {
+    permalinkIcon.setAttribute("href", href);
+    permalinkIcon.setAttribute("title", "Copy " + href);
+    permalinkIcon.classList.remove("copied");
   }
+
+  // A plain click on the icon copies the address, and shows the check for 1500 ms. It never reaches follow. Every
+  // other click goes to follow, so a click with Cmd or Ctrl opens the page in a new tab.
+  let copiedTimer = 0;
+  permalinkIcon.addEventListener("click", async (e) => {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const href = permalinkIcon.getAttribute("href");
+    clearTimeout(copiedTimer);
+    permalinkIcon.classList.remove("copied");
+    try {
+      await navigator.clipboard.writeText(href);
+    } catch (err) {
+      permalinkIcon.setAttribute("title", `The copy failed: Copy Link of the context menu copies ${href}`);
+      return;
+    }
+    permalinkIcon.setAttribute("title", "Copy " + href);
+    permalinkIcon.classList.add("copied");
+    copiedTimer = setTimeout(() => permalinkIcon.classList.remove("copied"), 1500);
+  });
 
   // follow opens the HTTP address of a link of the scheme memcore in this browser. A plain click opens it in the same
   // tab, and a click with Cmd or Ctrl, or with the middle button, in a new tab. The system would give the address of
   // the scheme to memcore.app, which opens the default browser. The href keeps the scheme, so a drag, a copy or a
   // bookmark of the link gives it. A click with Shift or Alt goes to the browser as it is.
   function follow(e) {
+    if (e.defaultPrevented) return;
     const a = e.target instanceof Element ? e.target.closest("a[href]") : null;
     if (!a) return;
     const to = httpHref(a.getAttribute("href"));
@@ -531,7 +658,7 @@ import { renderDiff } from "./diff.js";
   }
 
   async function showPath(p) {
-    schemeLink(schemeOf(p));
+    permalink(schemeOf(p));
     document.title = p ? p + " - memcore" : "memcore";
     const { page, error } = await loadPage(p);
     if (error) {
@@ -546,8 +673,81 @@ import { renderDiff } from "./diff.js";
       return;
     }
     crumbs(p, true);
-    if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
-    else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
+    current = { p, page, wrap: false };
+    renderView();
+  }
+
+  // current holds the path and the answer of the open document, so a change of view needs no request. It also
+  // holds the state of Wrap, so a render of the source keeps it.
+  let current = null;
+
+  // renderView shows the open document in the view of the address. A document with no raw text shows its text, as
+  // rendered Markdown or as plain text, with no bar. A document with raw text gets a bar above it.
+  function renderView() {
+    const { p, page } = current;
+    const view = viewOf(location.search, isMarkdown(p), typeof page.raw === "string");
+    if (view === null) {
+      if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
+      else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
+      reveal();
+      return;
+    }
+    const bar = el("div", { class: "docbar" });
+    if (isMarkdown(p)) bar.append(viewButton("Rendered", "rendered", view), viewButton("Source", "source", view));
+    const body = view === "source" ? sourceView(p, page.raw) : renderDocument(page.text || "");
+    if (view === "source") bar.append(wrapButton(body));
+    // Raw and Download read the document at the time of the click. Copy gives the raw text of the kept answer.
+    bar.append(
+      el("a", { href: rawOf(p) }, "Raw"),
+      el("a", { href: httpHref(rawOf(p)), download: p.slice(p.lastIndexOf("/") + 1) }, "Download"),
+      copyButton(page.raw, "The copy failed: select the text in Source, and copy it with the keys.")
+    );
+    main.replaceChildren(bar, body);
+    reveal();
+  }
+
+  // wrapButton returns the button Wrap, which breaks the long lines of the source box, also inside a long token.
+  // It shows the state of Wrap of the open document, and changes it.
+  function wrapButton(box) {
+    const b = el("button", { type: "button", "aria-pressed": String(current.wrap) }, "Wrap");
+    box.classList.toggle("wrap", current.wrap);
+    b.addEventListener("click", () => {
+      current.wrap = !current.wrap;
+      box.classList.toggle("wrap", current.wrap);
+      b.setAttribute("aria-pressed", String(current.wrap));
+    });
+    return b;
+  }
+
+  // viewButton returns the button of the view name, pressed when it is the view shown. A click on the view shown
+  // does nothing, so it keeps the fragment and the selected line.
+  function viewButton(label, name, view) {
+    const b = el("button", { type: "button", "aria-pressed": String(name === view), "data-view": name }, label);
+    b.addEventListener("click", () => {
+      if (name !== view) setView(name);
+    });
+    return b;
+  }
+
+  // setView shows the view name. It keeps the path and the other parameters of the address, drops the fragment, and
+  // replaces the current entry of the history, so Back leaves the document.
+  function setView(name) {
+    const params = new URLSearchParams(location.search);
+    if (name === "source") params.set("view", "source");
+    else params.delete("view");
+    const query = params.toString();
+    history.replaceState(history.state, "", location.pathname + (query ? "?" + query : ""));
+    renderView();
+    // The render replaced the bar, so the focus moves to the button of the new view.
+    const b = [...main.querySelectorAll(".docbar button")].find((x) => x.getAttribute("data-view") === name);
+    if (b) b.focus();
+  }
+
+  // sourceView returns the raw text of the document at p in numbered lines, highlighted as Markdown or by the path
+  // and the shebang. A text over the limits shows whole as one text node, with no numbers.
+  function sourceView(p, raw) {
+    const lines = highlightLines(raw, isMarkdown(p) ? "markdown" : languageOf(p, raw), globalThis.Prism);
+    return el("pre", { class: "source" }, el("code", {}, lines === null ? raw : renderLines(el, lines, true)));
   }
 
   // reviewLoad holds the one fetch of /-/api/review of the page, so the count of the header and the review page show
@@ -588,7 +788,7 @@ import { renderDiff } from "./diff.js";
     const results = el("div", {});
     main.replaceChildren(el("h1", {}, "Search"), input, results);
     input.focus();
-    schemeLink("memcore://app/search");
+    permalink("memcore://app/search");
     if (!q.trim()) return;
     let resp;
     try {
@@ -617,7 +817,7 @@ import { renderDiff } from "./diff.js";
   // copy to a terminal, where only the person runs it.
   pages.review = async function () {
     document.title = "Review - memcore";
-    schemeLink("memcore://app/review");
+    permalink("memcore://app/review");
     const head = el("h1", {}, "Review");
     main.replaceChildren(head, el("p", { class: "muted" }, "Loading."));
     const { review, error } = await loadReview();
@@ -652,18 +852,25 @@ import { renderDiff } from "./diff.js";
   async function reviewCount() {
     const { review } = await loadReview();
     const n = review ? review.waiting.length : 0;
-    if (n > 0) document.getElementById("review").textContent = `Review (${n})`;
+    if (n > 0) document.getElementById("memcore.review").textContent = `Review (${n})`;
   }
 
   document.addEventListener("DOMContentLoaded", () => {
     reviewCount();
+    document.addEventListener("click", sameFragment);
     document.addEventListener("click", follow);
     document.addEventListener("auxclick", follow);
+    window.addEventListener("hashchange", reveal);
+    // Back and Forward between two entries of one document, such as a view and a line of it, show the view of the
+    // address again, and write nothing to the history.
+    window.addEventListener("popstate", () => {
+      if (current) renderView();
+    });
     const p = pathOf(location.pathname);
     if (p === "-" || p.startsWith("-/")) {
       const name = p.slice(2);
       crumbs("", false);
-      schemeLink("memcore://app/" + name);
+      permalink("memcore://app/" + name);
       if (pages[name]) pages[name]();
       else fail(`No page at memcore://app/${name}.`);
       return;

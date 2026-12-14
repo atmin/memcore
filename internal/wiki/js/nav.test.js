@@ -1,7 +1,7 @@
 // The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathOf, hrefOf, schemeOf, httpHref, schemeHref, isMarkdown, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows, acceptLine } from "../static/nav.js";
+import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows, acceptLine } from "../static/nav.js";
 
 test("pathOf", () => {
   const cases = [
@@ -49,7 +49,13 @@ test("httpHref", () => {
     ["memcore:///", "/"],
     ["memcore://", "/"],
     ["MEMCORE:///x.md", "/x.md"],
-    ["memcore:///x.md?a=b#c", "/x.md"],
+    ["memcore:///x.md?a=b#c", "/x.md#c"],
+    ["memcore:///work/memories/hostile.md#review", "/work/memories/hostile.md#review"],
+    ["memcore:///x.md#%D0%B7%D0%B0", "/x.md#%D0%B7%D0%B0"],
+    ["memcore:///x.md#за", "/x.md#%D0%B7%D0%B0"],
+    ["memcore:///x.md#", "/x.md#"],
+    ["memcore:///x.md?a=b#", "/x.md#"],
+    ["memcore://app/review#top", "/-/review#top"],
     ["memcore://app", "/"],
     ["memcore://app/", "/"],
     ["memcore://APP/search", "/-/search"],
@@ -70,7 +76,12 @@ test("schemeHref", () => {
     ["fact.md", "memcore:///work/memories/fact.md"],
     ["../notes/a b.md", "memcore:///work/notes/a%20b.md"],
     ["/work/memories/fact.md", "memcore:///work/memories/fact.md"],
-    ["/work/memories/fact.md#part", "memcore:///work/memories/fact.md"],
+    ["/work/memories/fact.md#part", null],
+    ["guide.md#review", null],
+    ["http://localhost:6362/work/memories/guide.md#review", null],
+    ["#review", null],
+    ["fact.md#", null],
+    ["fact.md?", null],
     ["http://localhost:6362/work", "memcore:///work"],
     ["/", "memcore:///"],
     ["/-/search", "memcore://app/search"],
@@ -255,4 +266,79 @@ test("finderRows", () => {
 test("acceptLine", () => {
   assert.equal(acceptLine(["0123456789ab"]), "memcore accept 0123456789ab");
   assert.equal(acceptLine(["0123456789ab", "ba9876543210"]), "memcore accept 0123456789ab ba9876543210");
+});
+
+test("headingSlugs", () => {
+  const cases = [
+    [["!!!", "section", "A", "A-1", "A"], ["section", "section-1", "a", "a-1", "a-2"]],
+    [["Hello, World!"], ["hello-world"]],
+    [["two  spaces"], ["two--spaces"]],
+    [["snake_case and-dash"], ["snake_case-and-dash"]],
+    [["Заглавие Две"], ["заглавие-две"]],
+    [[""], ["section"]],
+    [["Review", "review", "Review"], ["review", "review-1", "review-2"]],
+    [["a-1", "a", "a"], ["a-1", "a", "a-2"]],
+    [["Café 2"], ["café-2"]],
+    [["٣ digits"], ["٣-digits"]],
+    [["Ⅻ ½ x"], ["--x"]],
+  ];
+  for (const [input, want] of cases) assert.deepEqual(headingSlugs(input), want, input.join("|"));
+});
+
+test("fragmentTarget", () => {
+  const cases = [
+    ["", ""],
+    ["#", ""],
+    ["#review", "review"],
+    ["#%D0%B7%D0%B0", "за"],
+    ["#%25D0", "%D0"],
+    ["#%E0%A4%A", ""],
+    ["#%", ""],
+    ["#L12", "L12"],
+  ];
+  for (const [input, want] of cases) assert.equal(fragmentTarget(input), want, input);
+});
+
+test("headingSlugs of many equal headings", () => {
+  const texts = new Array(20000).fill("A");
+  texts.push("a-1", "a-19999", "A");
+  const start = Date.now();
+  const slugs = headingSlugs(texts);
+  assert.ok(Date.now() - start < 1000, "headingSlugs took over a second");
+  assert.equal(slugs[0], "a");
+  assert.equal(slugs[19999], "a-19999");
+  assert.deepEqual(slugs.slice(20000), ["a-1-1", "a-19999-1", "a-20000"]);
+  assert.equal(new Set(slugs).size, slugs.length);
+});
+
+test("viewOf", () => {
+  const cases = [
+    ["", true, false, null],
+    ["?view=source", true, false, null],
+    ["?view=source", false, false, null],
+    ["", true, true, "rendered"],
+    ["?view=source", true, true, "source"],
+    ["?a=b&view=source", true, true, "source"],
+    ["?view=rendered", true, true, "rendered"],
+    ["?view=other", true, true, "rendered"],
+    ["", false, true, "source"],
+    ["?view=rendered", false, true, "source"],
+  ];
+  for (const [search, markdown, hasRaw, want] of cases) assert.equal(viewOf(search, markdown, hasRaw), want, `${search} ${markdown} ${hasRaw}`);
+});
+
+test("rawOf", () => {
+  const cases = [
+    ["work/bin/tool.sh", "memcore://app/raw/work/bin/tool.sh", "/-/raw/work/bin/tool.sh"],
+    ["work/notes/a b.md", "memcore://app/raw/work/notes/a%20b.md", "/-/raw/work/notes/a%20b.md"],
+    ["work/c#d.md", "memcore://app/raw/work/c%23d.md", "/-/raw/work/c%23d.md"],
+    ["work/e?f.md", "memcore://app/raw/work/e%3Ff.md", "/-/raw/work/e%3Ff.md"],
+    ["work/g%h.md", "memcore://app/raw/work/g%25h.md", "/-/raw/work/g%25h.md"],
+    ["work/заметка.md", "memcore://app/raw/work/%D0%B7%D0%B0%D0%BC%D0%B5%D1%82%D0%BA%D0%B0.md", "/-/raw/work/%D0%B7%D0%B0%D0%BC%D0%B5%D1%82%D0%BA%D0%B0.md"],
+  ];
+  for (const [p, scheme, http] of cases) {
+    assert.equal(rawOf(p), scheme, p);
+    assert.equal(httpHref(rawOf(p)), http, p);
+    assert.equal(pathOf(httpHref(rawOf(p)).slice("/-/raw".length)), p, p);
+  }
 });

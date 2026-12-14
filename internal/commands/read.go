@@ -244,11 +244,41 @@ func findDoc(s *sqlstore.Store, a docArg) (string, error) {
 		}
 		return "", noDocument(a.path)
 	}
-	hs, err := s.HeadsAt([]string{level})
+	live, forgotten, err := docsAtPath(s, level, kind, name)
 	if err != nil {
 		return "", err
 	}
-	var live, forgotten []string
+	return docAt(a.path, live, forgotten)
+}
+
+// docAt returns the document that the path p names, from the documents with a live and a forgotten head there, as
+// docsAtPath gives them: the one live document, or with none, the one forgotten document. Every other case is an
+// input error.
+func docAt(p string, live, forgotten []string) (string, error) {
+	switch {
+	case len(live) == 1:
+		return live[0], nil
+	case len(live) == 0 && len(forgotten) == 1:
+		return forgotten[0], nil
+	case len(live) == 0 && len(forgotten) == 0:
+		return "", noDocument(p)
+	}
+	docs := slices.Clone(live)
+	if len(docs) == 0 {
+		docs = slices.Clone(forgotten)
+	}
+	slices.Sort(docs)
+	return "", inputErrf("%d documents hold %s, so the path names none of them: name one as doc:<id>, of %s", len(docs), p, strings.Join(docs, ", "))
+}
+
+// docsAtPath returns the ids of the documents with a head at the path of level, kind and name, each once, in the
+// order of HeadsAt. live holds each document with a head there that is not a forget, and forgotten each document
+// with a forget there. A document with both heads is in both.
+func docsAtPath(s *sqlstore.Store, level, kind, name string) (live, forgotten []string, err error) {
+	hs, err := s.HeadsAt([]string{level})
+	if err != nil {
+		return nil, nil, err
+	}
 	for _, h := range hs {
 		if h.Kind != kind || h.Name != name {
 			continue
@@ -261,20 +291,7 @@ func findDoc(s *sqlstore.Store, a docArg) (string, error) {
 			live = append(live, h.Doc)
 		}
 	}
-	switch {
-	case len(live) == 1:
-		return live[0], nil
-	case len(live) == 0 && len(forgotten) == 1:
-		return forgotten[0], nil
-	case len(live) == 0 && len(forgotten) == 0:
-		return "", noDocument(a.path)
-	}
-	docs := live
-	if len(docs) == 0 {
-		docs = forgotten
-	}
-	slices.Sort(docs)
-	return "", inputErrf("%d documents hold %s, so the path names none of them: name one as doc:<id>, of %s", len(docs), a.path, strings.Join(docs, ", "))
+	return live, forgotten, nil
 }
 
 // docByID returns the one document whose id starts with prefix.

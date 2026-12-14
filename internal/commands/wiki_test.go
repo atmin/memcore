@@ -2,8 +2,11 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -374,5 +377,255 @@ func TestWikiReviewOfAConflict(t *testing.T) {
 	}
 	if len(got.Waiting) != 0 || len(got.Notices) != 1 || !strings.HasPrefix(got.Notices[0], "The store has 1 conflicts:\n") {
 		t.Errorf("the review of a conflict is %#v, want no held version and one notice", got)
+	}
+}
+
+// wikiGet sends a GET of target to the wiki of the real backend, and returns the recorded answer.
+func wikiGet(t *testing.T, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest("GET", "http://localhost:6362"+target, nil)
+	r.Host = "localhost:6362"
+	w := httptest.NewRecorder()
+	(&wiki.Server{Backend: WikiBackend(), Port: 6362}).Handler().ServeHTTP(w, r)
+	return w
+}
+
+// TestWikiRaw checks each row of the table of the raw text: a conflict and a held change give wiki.ErrNoRaw with
+// their cause, a path with no live document gives wiki.ErrNotFound, and one version gives the print of show.
+func TestWikiRaw(t *testing.T) {
+	tests := []struct {
+		name  string
+		path  string
+		setup func(t *testing.T, s *sqlstore.Store)
+		err   error  // nil for the text of show
+		cause string // a part of the error
+	}{
+		{"a missing script", "bin/none", func(t *testing.T, s *sqlstore.Store) { acceptVersionsT(t, s, writeCheck(t, s)) }, wiki.ErrNotFound, "bin/none"},
+		{"a missing memory", "memories/none.md", func(t *testing.T, s *sqlstore.Store) { writeFact(t, s, factOne) }, wiki.ErrNotFound, "memories/none.md"},
+		{"a forgotten memory", "memories/fact.md", func(t *testing.T, s *sqlstore.Store) {
+			writeVersionT(t, s, forgetChange(writeFact(t, s, factOne)))
+		}, wiki.ErrNotFound, "memories/fact.md"},
+		{"an accepted forget", "bin/check", func(t *testing.T, s *sqlstore.Store) {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			acceptVersionsT(t, s, writeVersionT(t, s, forgetChange(a)))
+		}, wiki.ErrNotFound, "bin/check"},
+		{"the old end of a held move", "bin/check", func(t *testing.T, s *sqlstore.Store) {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			moveCheck(t, s, a)
+		}, wiki.ErrNoRaw, "which moves it to bin/run"},
+		{"the new end of a held move", "bin/run", func(t *testing.T, s *sqlstore.Store) {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			moveCheck(t, s, a)
+		}, wiki.ErrNoRaw, "which moves it here from bin/check"},
+		{"a held forget", "bin/check", func(t *testing.T, s *sqlstore.Store) {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			writeVersionT(t, s, forgetChange(a))
+		}, wiki.ErrNoRaw, "which forgets it"},
+		{"a held forget with a replacement", "bin/check", func(t *testing.T, s *sqlstore.Store) {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			writeVersionT(t, s, forgetChange(a))
+			acceptVersionsT(t, s, writeOtherCheck(t, s))
+		}, wiki.ErrNoRaw, "a conflict of accepted versions"},
+		{"an accepted forget with a replacement", "bin/check", func(t *testing.T, s *sqlstore.Store) {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			gone := writeVersionT(t, s, forgetChange(a))
+			acceptVersionsT(t, s, writeOtherCheck(t, s), gone)
+		}, nil, ""},
+		{"a held revise", "bin/check", func(t *testing.T, s *sqlstore.Store) {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			nextCheck(t, s, a)
+		}, wiki.ErrNoRaw, "which changes it"},
+		{"a first script", "bin/check", func(t *testing.T, s *sqlstore.Store) { writeCheck(t, s) }, wiki.ErrNoRaw, "which is its first version"},
+		{"a revise before the first accept", "bin/check", func(t *testing.T, s *sqlstore.Store) { nextCheck(t, s, writeCheck(t, s)) }, wiki.ErrNoRaw, "which belongs to a document with no accepted version"},
+		{"a held move to a name with no path", "bin/check", func(t *testing.T, s *sqlstore.Store) {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			writeVersionT(t, s, sqlstore.Change{Parents: []string{a.ID}, Kind: "script", Name: "a/b", Exec: true, Body: []byte(checkOne)})
+		}, wiki.ErrNoRaw, `which moves it to the script "a/b"`},
+		{"a held merge of conflicting accepts onto an accepted forget", "bin/run", func(t *testing.T, s *sqlstore.Store) {
+			other := writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "run", Exec: true, Body: []byte(checkTwo)})
+			acceptVersionsT(t, s, other)
+			acceptVersionsT(t, s, writeVersionT(t, s, forgetChange(other)))
+			a, b := acceptedConflict(t, s)
+			writeVersionT(t, s, sqlstore.Change{Parents: []string{a.ID, b.ID}, Kind: "script", Name: "run", Exec: true, Body: []byte(checkOne)})
+		}, wiki.ErrNoRaw, "a conflict of accepted versions"},
+		{"a conflict of heads", "memories/fact.md", func(t *testing.T, s *sqlstore.Store) {
+			a := writeFact(t, s, factOne)
+			writeVersionT(t, s, nextChange(a, factTwo))
+			writeVersionT(t, s, forgetChange(a))
+		}, wiki.ErrNoRaw, "has 2 heads"},
+		{"a conflict of paths", "memories/fact.md", func(t *testing.T, s *sqlstore.Store) {
+			writeFact(t, s, factOne)
+			writeFact(t, s, factTwo)
+		}, wiki.ErrNoRaw, "2 documents hold it"},
+		{"a conflict of accepts", "bin/check", func(t *testing.T, s *sqlstore.Store) { acceptedConflict(t, s) }, wiki.ErrNoRaw, "a conflict of accepted versions"},
+		{"an accepted script", "bin/check", func(t *testing.T, s *sqlstore.Store) { acceptVersionsT(t, s, writeCheck(t, s)) }, nil, ""},
+		{"a memory", "memories/fact.md", func(t *testing.T, s *sqlstore.Store) { writeFact(t, s, factOne) }, nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, s := reviewStore(t)
+			tt.setup(t, s)
+			// The page of every state answers, or gives 404.
+			if _, err := WikiBackend().Page(context.Background(), tt.path); err != nil && !errors.Is(err, wiki.ErrNotFound) {
+				t.Errorf("the page failed: %v", err)
+			}
+			got, err := WikiBackend().Raw(context.Background(), tt.path)
+			if tt.err == nil {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := showT(t, tt.path); got != want {
+					t.Errorf("the raw text is\n%s\nwant the print of show\n%s", got, want)
+				}
+				return
+			}
+			if !errors.Is(err, tt.err) || !strings.Contains(err.Error(), tt.cause) || !strings.Contains(err.Error(), tt.path) {
+				t.Errorf("the raw text gave %q, %v; want %v with %q and the path", got, err, tt.err, tt.cause)
+			}
+			if errors.Is(tt.err, wiki.ErrNoRaw) && !strings.Contains(err.Error(), "memcore review") && !strings.Contains(err.Error(), "memcore show") {
+				t.Errorf("the error %q names neither memcore review nor memcore show", err)
+			}
+		})
+	}
+}
+
+// TestWikiRawPaths checks that a path that names no document gives wiki.ErrNotFound, and that the raw text of a
+// script keeps each [[name]].
+func TestWikiRawPaths(t *testing.T) {
+	wikiTree(t)
+	b := WikiBackend()
+	for _, p := range []string{"", "work", "work/README.md", "README.md", "work/notes/ideas", "work/notes/ideas/README.md", "skills/check", "skills/check/scripts", "skills/check/run.py/x", "work/memories/missing.md", "../work", "/work", "work/", "work//memories/fact.md", "work/./memories/fact.md", "-/x"} {
+		if got, err := b.Raw(context.Background(), p); !errors.Is(err, wiki.ErrNotFound) {
+			t.Errorf("the raw text of %q gave %q, %v; want wiki.ErrNotFound", p, got, err)
+		}
+	}
+	for _, p := range []string{"skills/check/scripts/lint.sh", "tools/bin/helper.sh", "work/memories/fact.md"} {
+		got, err := b.Raw(context.Background(), p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := showT(t, p); got != want {
+			t.Errorf("the raw text of %s is\n%s\nwant the print of show\n%s", p, got, want)
+		}
+	}
+	if got, _ := b.Raw(context.Background(), "tools/bin/helper.sh"); !strings.Contains(got, "[[ -f x ]] && [[fact]]") {
+		t.Errorf("the raw text of the helper changed its [[name]]:\n%s", got)
+	}
+}
+
+// TestWikiRawOfAnUnavailableBody checks the answers of the raw route with the real backend: a body that is purged
+// or has not arrived and two memories at one path give 409, and a missing path gives 404.
+func TestWikiRawOfAnUnavailableBody(t *testing.T) {
+	t.Run("purged", func(t *testing.T) {
+		_, s := reviewStore(t)
+		v := writeFact(t, s, factOne)
+		if err := s.Purge(v.Body, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := WikiBackend().Raw(context.Background(), "memories/fact.md"); !errors.Is(err, wiki.ErrNoRaw) || !strings.Contains(err.Error(), "The body of the version "+v.ID+" is purged.") {
+			t.Errorf("the raw text of a purged body gave %v, want wiki.ErrNoRaw with the line of show", err)
+		}
+		if w := wikiGet(t, "/-/raw/memories/fact.md"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "is purged") {
+			t.Errorf("the raw route of a purged body got %d %s, want 409", w.Code, w.Body)
+		}
+	})
+	t.Run("not arrived", func(t *testing.T) {
+		source, err := sqlstore.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer source.Close()
+		v := writeFact(t, source, factOne)
+		_, s := reviewStore(t)
+		// An incomplete fetch can bring a version before the object with its body.
+		if _, _, err := s.IngestPass([]sqlstore.IngestObject{{Name: "live/rows", Rows: sqlstore.RowSet{Versions: []sqlstore.Version{v}}}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := WikiBackend().Raw(context.Background(), "memories/fact.md"); !errors.Is(err, wiki.ErrNoRaw) || !strings.Contains(err.Error(), "The body of the version "+v.ID+" has not arrived.") {
+			t.Errorf("the raw text of a body that has not arrived gave %v, want wiki.ErrNoRaw with the line of show", err)
+		}
+		if w := wikiGet(t, "/-/raw/memories/fact.md"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "has not arrived") {
+			t.Errorf("the raw route of a body that has not arrived got %d %s, want 409", w.Code, w.Body)
+		}
+	})
+	t.Run("two memories and a missing path", func(t *testing.T) {
+		_, s := reviewStore(t)
+		writeFact(t, s, factOne)
+		writeFact(t, s, factTwo)
+		if w := wikiGet(t, "/-/raw/memories/fact.md"); w.Code != http.StatusConflict {
+			t.Errorf("the raw route of two memories at one path got %d %s, want 409", w.Code, w.Body)
+		}
+		if w := wikiGet(t, "/-/raw/memories/none.md"); w.Code != http.StatusNotFound {
+			t.Errorf("the raw route of a missing path got %d %s, want 404", w.Code, w.Body)
+		}
+	})
+}
+
+// wikiPageJSON returns the answer of /-/api/page for p with the real backend, as its decoded page and its body.
+func wikiPageJSON(t *testing.T, p string) (wiki.Page, string) {
+	t.Helper()
+	w := wikiGet(t, "/-/api/page?path="+p)
+	if w.Code != http.StatusOK {
+		t.Fatalf("the page of %s got %d %s", p, w.Code, w.Body)
+	}
+	var page wiki.Page
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	return page, w.Body.String()
+}
+
+// TestWikiPageRaw checks that a page of one version carries its text twice, as Text and as Raw, and that only Text
+// turns [[name]] into links. A page of a held change, of a folder, and of a text that is no valid UTF-8 carries no
+// Raw.
+func TestWikiPageRaw(t *testing.T) {
+	_, s := reviewStore(t)
+	writeFact(t, s, factOne)
+	writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "memory", Name: "user", Body: []byte(memoryText("user", "Read when you need the user.", "See [[fact]]."))})
+	check := writeCheck(t, s)
+	empty := writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "empty", Exec: true})
+	broken := writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "broken", Exec: true, Body: []byte("echo \xff\n")})
+	acceptVersionsT(t, s, check, empty, broken)
+
+	page, _ := wikiPageJSON(t, "memories/user.md")
+	if page.Raw == nil || *page.Raw != showT(t, "memories/user.md") || !strings.Contains(*page.Raw, "See [[fact]].") {
+		t.Errorf("the raw text of the memory is %v, want the print of show with [[fact]]", page.Raw)
+	}
+	if !strings.Contains(page.Text, "See [fact](</memories/fact.md>).") {
+		t.Errorf("the text of the memory has no link:\n%s", page.Text)
+	}
+	page, _ = wikiPageJSON(t, "bin/check")
+	if page.Raw == nil || *page.Raw != checkOne || page.Text != checkOne {
+		t.Errorf("the script gave the text %q and the raw text %v, want %q twice", page.Text, page.Raw, checkOne)
+	}
+	if _, body := wikiPageJSON(t, "bin/empty"); !strings.Contains(body, `"text":""`) || !strings.Contains(body, `"raw":""`) {
+		t.Errorf("the empty script gave %s, want an empty text and an empty raw text", body)
+	}
+	if page, body := wikiPageJSON(t, "bin"); page.Kind != wiki.KindFolder || strings.Contains(body, `"raw"`) {
+		t.Errorf("the folder gave %s, want a folder with no raw text", body)
+	}
+	if _, body := wikiPageJSON(t, "bin/broken"); strings.Contains(body, `"raw"`) {
+		t.Errorf("the script with no valid UTF-8 gave %s, want no raw text", body)
+	}
+	if w := wikiGet(t, "/-/raw/bin/broken"); w.Code != http.StatusOK || w.Body.String() != "echo \xff\n" {
+		t.Errorf("the raw route of the script with no valid UTF-8 got %d %q, want its bytes", w.Code, w.Body)
+	}
+
+	next := nextCheck(t, s, check)
+	page, body := wikiPageJSON(t, "bin/check")
+	if strings.Contains(body, `"raw"`) || !strings.Contains(page.Text, notAcceptedLine("bin/check", next)) {
+		t.Errorf("the page of a held revise gave %s, want the text of show and no raw text", body)
+	}
+	acceptVersionsT(t, s, next)
+	if page, _ := wikiPageJSON(t, "bin/check"); page.Raw == nil || *page.Raw != checkTwo || page.Text != checkTwo {
+		t.Errorf("the page after the accept gave the text %q and the raw text %v, want %q twice", page.Text, page.Raw, checkTwo)
 	}
 }

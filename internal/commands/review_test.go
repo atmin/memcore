@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1028,5 +1029,161 @@ func TestReviewPartsMatchTheText(t *testing.T) {
 	}
 	if joined := items[0].text() + "\n" + items[1].text(); text != joined {
 		t.Errorf("review prints\n%s\nbut its parts join to\n%s", text, joined)
+	}
+}
+
+// moveCheck writes a version after v that moves the script check to bin/run.
+func moveCheck(t *testing.T, s *sqlstore.Store, v sqlstore.Version) sqlstore.Version {
+	t.Helper()
+	return writeVersionT(t, s, sqlstore.Change{Parents: []string{v.ID}, Kind: "script", Name: "run", Exec: true, Body: []byte(checkOne)})
+}
+
+// writeOtherCheck writes the first version of a second document at bin/check.
+func writeOtherCheck(t *testing.T, s *sqlstore.Store) sqlstore.Version {
+	t.Helper()
+	return writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "check", Exec: true, Body: []byte(checkTwo)})
+}
+
+// idsOf returns the ids of vs, in their order.
+func idsOf(vs ...sqlstore.Version) []string {
+	var ids []string
+	for _, v := range vs {
+		ids = append(ids, v.ID)
+	}
+	return ids
+}
+
+// byDoc returns vs ordered by their document ids.
+func byDoc(vs ...sqlstore.Version) []sqlstore.Version {
+	return slices.SortedFunc(slices.Values(vs), func(a, b sqlstore.Version) int { return strings.Compare(a.Doc, b.Doc) })
+}
+
+func TestWaitingAt(t *testing.T) {
+	type want struct {
+		docs     []string
+		accepted []string // the ids of the accepted versions, in the order of the print
+		conflict sqlstore.ConflictType
+		held     []string // the ids of the held heads, in the order of the print
+	}
+	tests := []struct {
+		name  string
+		path  string
+		setup func(t *testing.T, s *sqlstore.Store) want
+	}{
+		{"a missing path", "bin/none", func(t *testing.T, s *sqlstore.Store) want {
+			acceptVersionsT(t, s, writeCheck(t, s))
+			return want{}
+		}},
+		{"two live documents", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a, b := writeCheck(t, s), writeOtherCheck(t, s)
+			acceptVersionsT(t, s, a, b)
+			return want{docs: []string{a.Doc, b.Doc}, accepted: idsOf(byDoc(a, b)...), conflict: sqlstore.ConflictOfAcceptedPaths}
+		}},
+		{"a live replacement", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			acceptVersionsT(t, s, writeVersionT(t, s, forgetChange(a)))
+			b := writeOtherCheck(t, s)
+			return want{docs: []string{a.Doc, b.Doc}, held: idsOf(b)}
+		}},
+		{"a forgotten document", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			gone := writeVersionT(t, s, forgetChange(a))
+			acceptVersionsT(t, s, gone)
+			return want{docs: []string{a.Doc}, accepted: idsOf(gone)}
+		}},
+		{"the old end of a held move", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			moved := moveCheck(t, s, a)
+			return want{docs: []string{a.Doc}, accepted: idsOf(a), held: idsOf(moved)}
+		}},
+		{"the new end of a held move", "bin/run", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			moved := moveCheck(t, s, a)
+			return want{docs: []string{a.Doc}, accepted: idsOf(a), held: idsOf(moved)}
+		}},
+		{"a first write", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeCheck(t, s)
+			return want{docs: []string{a.Doc}, held: idsOf(a)}
+		}},
+		{"a held revise", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			b := nextCheck(t, s, a)
+			return want{docs: []string{a.Doc}, accepted: idsOf(a), held: idsOf(b)}
+		}},
+		{"two held heads", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			b := nextCheck(t, s, a)
+			c := writeVersionT(t, s, nextChange(a, "#!/bin/sh\n# Run when you check.\necho three\n"))
+			return want{docs: []string{a.Doc}, accepted: idsOf(a), held: idsOf(c, b)}
+		}},
+		{"two held first writes", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a, b := writeCheck(t, s), writeOtherCheck(t, s)
+			return want{docs: []string{a.Doc, b.Doc}, held: idsOf(byDoc(a, b)...)}
+		}},
+		{"conflicting accepts", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a, b := acceptedConflict(t, s)
+			return want{docs: []string{a.Doc}, accepted: idsOf(b, a), conflict: sqlstore.ConflictOfAcceptedVersions}
+		}},
+		{"a held forget with a replacement", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			gone := writeVersionT(t, s, forgetChange(a))
+			b := writeOtherCheck(t, s)
+			acceptVersionsT(t, s, b)
+			return want{docs: []string{a.Doc, b.Doc}, accepted: idsOf(byDoc(a, b)...), conflict: sqlstore.ConflictOfAcceptedPaths, held: idsOf(gone)}
+		}},
+		{"an accepted forget with a replacement", "bin/check", func(t *testing.T, s *sqlstore.Store) want {
+			a := writeCheck(t, s)
+			acceptVersionsT(t, s, a)
+			gone := writeVersionT(t, s, forgetChange(a))
+			b := writeOtherCheck(t, s)
+			acceptVersionsT(t, s, b, gone)
+			return want{docs: []string{a.Doc, b.Doc}, accepted: idsOf(b)}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, s := reviewStore(t)
+			w := tt.setup(t, s)
+			level, kind, name, err := sqlstore.ParsePath(tt.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := waitingAt(s, level, kind, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := sortedIDs(w.docs...); !slices.Equal(got.docs, want) {
+				t.Errorf("the documents are %v, want %v", got.docs, want)
+			}
+			if ids := idsOf(got.accepted...); !slices.Equal(ids, w.accepted) {
+				t.Errorf("the accepted versions are %v, want %v", ids, w.accepted)
+			}
+			var conflict sqlstore.ConflictType
+			if got.conflict != nil {
+				conflict = got.conflict.Type
+			}
+			if conflict != w.conflict {
+				t.Errorf("the conflict is %q, want %q", conflict, w.conflict)
+			}
+			if ids := idsOf(got.held...); !slices.Equal(ids, w.held) {
+				t.Errorf("the held heads are %v, want %v", ids, w.held)
+			}
+			for _, doc := range got.docs {
+				heads, err := docHeads(s, doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ids := idsOf(got.heads[doc]...); !slices.Equal(ids, idsOf(heads...)) {
+					t.Errorf("the heads of %s are %v, want %v", doc, ids, idsOf(heads...))
+				}
+			}
+		})
 	}
 }

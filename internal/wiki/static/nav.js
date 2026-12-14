@@ -18,21 +18,28 @@ export const hrefOf = (p) => "/" + p.split("/").map(encodeURIComponent).join("/"
 // schemeOf returns the address of the scheme memcore of a path of the store.
 export const schemeOf = (p) => "memcore:///" + p.split("/").map(encodeURIComponent).join("/");
 
+// rawOf returns the address of the scheme memcore of the raw text of the document at the path p, each part escaped
+// as schemeOf escapes it.
+export const rawOf = (p) => "memcore://app/raw/" + p.split("/").map(encodeURIComponent).join("/");
+
 // httpHref returns the HTTP address of a link of the scheme memcore, or null for every other link. The empty host
-// names a document, and the host app names memcore itself, under the reserved prefix /-/.
+// names a document, and the host app names memcore itself, under the reserved prefix /-/. The query drops, and the
+// fragment stays, escaped as an address escapes it.
 export function httpHref(href) {
-  const m = /^memcore:\/\/([^/?#]*)(\/[^?#]*)?/i.exec(href);
+  const m = /^memcore:\/\/([^/?#]*)(\/[^?#]*)?(?:\?[^#]*)?(#.*)?$/is.exec(href);
   if (!m) return null;
   const host = m[1].toLowerCase();
   const rest = (m[2] || "/").replace(/^\/+/, "");
-  if (host === "") return "/" + rest;
-  if (host === "app") return rest ? "/-/" + rest : "/";
+  // An empty fragment stays, as the URL of a browser keeps it.
+  const fragment = !m[3] ? "" : m[3] === "#" ? "#" : new URL("http://h/" + m[3]).hash;
+  if (host === "") return "/" + rest + fragment;
+  if (host === "app") return (rest ? "/-/" + rest : "/") + fragment;
   return null;
 }
 
 // schemeHref returns the address of the scheme memcore of a link of the page, resolved against the address base of
 // the page, so a copy or a bookmark of the link names no port. It returns null for a link of another origin, an
-// address of the scheme, a link within the page, and a link with a query. A fragment drops, as the scheme drops it.
+// address of the scheme, a link within the page, and a link with a query or a fragment. Such a link stays HTTP.
 export function schemeHref(href, base) {
   if (href.startsWith("#")) return null;
   let url;
@@ -41,7 +48,8 @@ export function schemeHref(href, base) {
   } catch (e) {
     return null;
   }
-  if (!/^https?:$/.test(url.protocol) || url.origin !== new URL(base).origin || url.search) return null;
+  // url.search and url.hash are empty for an empty query or fragment, so the serialized URL decides.
+  if (!/^https?:$/.test(url.protocol) || url.origin !== new URL(base).origin || /[?#]/.test(url.href)) return null;
   const p = pathOf(url.pathname);
   if (p === "-") return "memcore://app";
   if (p.startsWith("-/")) return "memcore://app/" + p.slice(2).split("/").map(encodeURIComponent).join("/");
@@ -51,6 +59,15 @@ export function schemeHref(href, base) {
 // isMarkdown reports whether the document at the path p is Markdown: its path ends in .md. The page shows any other
 // document, such as a script, as plain text.
 export const isMarkdown = (p) => p.endsWith(".md");
+
+// viewOf returns the view of a document for the query search of the address: rendered or source. A document with
+// no raw text has no views, and gives null. A Markdown document shows rendered, and source for view=source. Any
+// other document shows source.
+export function viewOf(search, markdown, hasRaw) {
+  if (!hasRaw) return null;
+  if (!markdown) return "source";
+  return new URLSearchParams(search).get("view") === "source" ? "source" : "rendered";
+}
 
 // visibleRows flattens a tree into the rows on screen, each with its depth. A node is { path, name, folder,
 // children }, and children is undefined until the folder loads. The set open holds the path of each open folder,
@@ -254,3 +271,32 @@ function wordPositions(query, path) {
 
 // acceptLine returns the command that accepts the versions, for the person to copy to a terminal.
 export const acceptLine = (versions) => ["memcore accept", ...versions].join(" ");
+
+// headingSlugs returns a slug for each heading text, in order, each different from the others. A slug keeps the
+// letters and decimal digits of the text in lower case, its spaces as -, and its - and _. An empty slug is section.
+// A slug that came before gets the first free suffix -1, -2 and so on. Each base remembers its next suffix, so many
+// equal headings take linear time.
+export function headingSlugs(texts) {
+  const taken = new Set();
+  const next = new Map();
+  return texts.map((text) => {
+    const base = text.toLowerCase().replace(/[^\p{L}\p{Nd} _-]/gu, "").replace(/ /g, "-") || "section";
+    let n = next.get(base) || 0;
+    let slug = n ? `${base}-${n}` : base;
+    while (taken.has(slug)) slug = `${base}-${++n}`;
+    next.set(base, n + 1);
+    taken.add(slug);
+    return slug;
+  });
+}
+
+// fragmentTarget returns the fragment of hash with no #, decoded once. An empty fragment, or one with a broken
+// escape, gives "".
+export function fragmentTarget(hash) {
+  const raw = hash.replace(/^#/, "");
+  try {
+    return decodeURIComponent(raw);
+  } catch (e) {
+    return "";
+  }
+}

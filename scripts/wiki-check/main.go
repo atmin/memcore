@@ -1,7 +1,8 @@
 // Command wiki-check serves a store with a hostile document in the wiki, for a check by hand in a browser. No test
 // of Go runs a browser, so a person checks that the page runs no script of a document, loads no remote image, and
 // opens the right page for a relative link, a [[name]] link and a link of the scheme memcore. The person also checks
-// a script as text, the menus of the crumbs and the box of Cmd+K.
+// a script as text, the menus of the crumbs and the box of Cmd+K. Last, the person checks the highlighted code, the
+// views of a document, the anchors of headings and the raw text.
 //
 //	go run ./scripts/wiki-check
 //
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 
 	"github.com/atmin/memcore/internal/commands"
 	"github.com/atmin/memcore/internal/sqlstore"
@@ -35,6 +37,8 @@ type: reference
 ---
 
 A fact. The links of the hostile document lead here.
+
+[the heading review of the hostile document](hostile.md#review)
 `, false},
 	{"work", "memory", "hostile", `---
 name: hostile
@@ -61,7 +65,57 @@ A name link: [[fact]].
 [a link of the scheme](memcore:///work/memories/fact.md)
 
 [the start page of the scheme](memcore://app)
-`, false},
+
+[the heading review](#review)
+
+~~~go
+package main
+
+// main prints a greeting.
+func main() { fmt.Println("<b>not bold</b>") }
+~~~
+
+~~~unknownlanguage
+plain text of a language that the page does not know
+~~~
+
+~~~html
+<script>document.title = "PWNED by a fence"</script>
+~~~
+
+## review
+
+The heading review. A link to #review reaches it, and never the link Review of the header.
+
+## !!!
+
+A heading with no letter.
+
+## A
+
+The first heading A.
+
+## A-1
+
+A heading whose slug the second A could take.
+
+## A
+
+The second heading A.
+
+## Notes
+
+The first heading Notes.
+
+## Notes
+
+The second heading Notes.
+
+## Заглавие
+
+A heading in Cyrillic. The lines of filler below let each heading reach the top of a tall window.
+
+` + strings.Repeat("A line of filler.\n\n", 60), false},
 	{"work", "script", "run.sh", `#!/bin/sh
 # A script of the check. The wiki shows it as text, not as Markdown.
 [[ -f x ]] && [[fact]]
@@ -113,6 +167,29 @@ func heldRevise(st *sqlstore.Store) error {
 	return nil
 }
 
+// longLines is the count of the lines of long.sh between its markers, so long.sh holds more than 10,000 lines.
+const longLines = 10001
+
+// acceptedScripts writes and accepts tool.sh, with a token wider than the window, and long.sh, with more than
+// 10,000 lines and a marker on its first and last lines. long.sh ends with no line feed, so its marker is the last
+// line.
+func acceptedScripts(st *sqlstore.Store) error {
+	tool := "#!/bin/sh\n# A tool of the check. Wrap breaks its long token.\necho \"" + strings.Repeat("averylongtoken", 40) + "\"\nfor i in 1 2 3; do echo \"$i\"; done\n"
+	long := "# FIRST MARKER\n" + strings.Repeat("echo line\n", longLines) + "# LAST MARKER"
+	var ids []string
+	for _, f := range []struct{ name, text string }{{"tool.sh", tool}, {"long.sh", long}} {
+		v, err := st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "script", Name: f.name, Exec: true, Body: []byte(f.text)})
+		if err != nil {
+			return fmt.Errorf("write the script %s of the check: %w", f.name, err)
+		}
+		ids = append(ids, v.ID)
+	}
+	if err := st.Accept(ids); err != nil {
+		return fmt.Errorf("accept the scripts of the check: %w", err)
+	}
+	return nil
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "wiki-check: %v\n", err)
@@ -143,6 +220,10 @@ func run() error {
 		st.Close()
 		return err
 	}
+	if err := acceptedScripts(st); err != nil {
+		st.Close()
+		return err
+	}
 	if err := st.Close(); err != nil {
 		return fmt.Errorf("close the store: %w", err)
 	}
@@ -167,9 +248,9 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 5. The name link "fact" opens %[1]s/work/memories/fact.md in the same tab.
 6. The link "a link of the scheme" opens %[1]s/work/memories/fact.md in the same tab.
 7. The link "the start page of the scheme" opens %[1]s/ in the same tab.
-8. The foot of the page shows memcore:///work/memories/hostile.md. A plain click on it reloads the page in the
-   same tab, and a drag of it to the bookmarks bar keeps memcore:///work/memories/hostile.md. A click on the
-   bookmark opens the page.
+8. The content starts 24 px from the left. A click on the icon after the crumbs shows a check, and copies
+   memcore:///work/memories/hostile.md. A drag of the icon to the bookmarks bar keeps that address. Do not open
+   the bookmark: it would use the installed launcher and its store.
 9. %[1]s/work shows the folder, with the memories fact and hostile. A hover on fact shows
    memcore:///work/memories/fact.md.
 10. %[1]s/work/bin/run.sh shows the script as plain text, in one box, after two lines that say that it waits
@@ -196,6 +277,23 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     the tab does not start with PWNED. The colours read in the light and the dark scheme of the system.
 20. One click on a line memcore accept <version> selects the whole line. The page starts with one line that
     accepts both versions. The page shows no button, apart from the crumbs.
+21. On %[1]s/work/memories/hostile.md, in the light and the dark scheme, the fence go shows colours, and the
+    fence unknownlanguage stays plain. The fence html shows its script tag as text. Each Copy of a fence gives the
+    whole block. Source shows [[fact]] as it is. The network panel shows no request for the raw text at a change
+    of view or at Copy.
+22. The link "the heading review" reaches the heading review, also on a second click after a scroll. The link
+    Review of the header still opens its page. The link from fact.md, each repeated heading, !!! and the Cyrillic
+    heading each reach their heading, also after a reload.
+23. From %[1]s/work/memories, open hostile.md, choose Source, click the number of a line, and choose Rendered.
+    The first Back shows Source, and the second shows the folder. %[1]s/work/memories/hostile.md?view=source#L3
+    shows line 3 below the header. A copy of some lines holds no number.
+24. %[1]s/work/bin/tool.sh opens in Source, highlighted. Wrap breaks its long token, and the number stays at the
+    start of the line. %[1]s/work/bin/long.sh shows plain text with no numbers. Copy and Download of long.sh give
+    both markers.
+25. Raw, Download and Copy work for hostile.md, tool.sh and long.sh, and Download saves each under its name.
+    %[1]s/-/raw/work/memories/hostile.md shows the tags as text, and the title never starts with PWNED. No
+    request goes to example.com. run.sh and work/skills/check/SKILL.md show their notes with no bar, and
+    %[1]s/-/raw/work/bin/run.sh and %[1]s/-/raw/work/skills/check/SKILL.md give 409.
 
 Ctrl-C ends the check.
 `, base)

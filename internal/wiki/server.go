@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -36,6 +37,10 @@ var static embed.FS
 // ErrNotFound marks an error of the backend for a path that holds nothing. The server answers it with 404.
 var ErrNotFound = errors.New("not found")
 
+// ErrNoRaw marks an error of the backend for a path whose document has no one version to give: a conflict, a held
+// change, or a body that is purged or has not arrived. The server answers it with 409.
+var ErrNoRaw = errors.New("no raw text")
+
 // Backend gives the server the data of the store.
 type Backend interface {
 	// Page returns the content at the path p of the store, as the page shows it. p has no leading slash, and ""
@@ -48,6 +53,10 @@ type Backend interface {
 	Paths(ctx context.Context) ([]Path, error)
 	// Review returns what waits for the accept of the person, as memcore review prints it.
 	Review(ctx context.Context) (Review, error)
+	// Raw returns the text of the one version of the document at the path p, as memcore show prints it. It returns
+	// an error that wraps ErrNotFound for a path that holds no document, and ErrNoRaw for a document with no one
+	// version to give.
+	Raw(ctx context.Context, p string) (string, error)
 }
 
 // Review is the answer of /-/api/review: each held version, and the other blocks of memcore review.
@@ -94,11 +103,12 @@ type Hit struct {
 
 // Page is the content of one path: a document, or the list of a folder.
 type Page struct {
-	Path  string `json:"path"`            // the path, with no leading slash; "" for the root
-	Kind  string `json:"kind"`            // KindDocument or KindFolder
-	Title string `json:"title,omitempty"` // the title of a folder, such as ~/dev
-	Text  string `json:"text"`            // the Markdown of a document, empty for a folder
-	Lines []Line `json:"lines,omitempty"` // the lines of a folder
+	Path  string  `json:"path"`            // the path, with no leading slash; "" for the root
+	Kind  string  `json:"kind"`            // KindDocument or KindFolder
+	Title string  `json:"title,omitempty"` // the title of a folder, such as ~/dev
+	Text  string  `json:"text"`            // the Markdown of a document, empty for a folder
+	Raw   *string `json:"raw,omitempty"`   // the text of the one version of a document, as Raw gives it; nil when it has none or no valid UTF-8
+	Lines []Line  `json:"lines,omitempty"` // the lines of a folder
 }
 
 // The kinds of a page.
@@ -235,8 +245,12 @@ func (s *Server) sites(next http.Handler) http.Handler {
 	})
 }
 
+// rawPrefix is the prefix of the HTTP address of the raw text of a document.
+const rawPrefix = Prefix + "raw/"
+
 // routes serves the paths of the wiki. Each path outside the reserved prefix gets the page, which asks for the
-// content of its path under the prefix.
+// content of its path under the prefix. An address of the raw text that names no clean path gets a plain 404 before
+// the mux, which would redirect it to a clean path.
 func (s *Server) routes() http.Handler {
 	files, err := fs.Sub(static, "static")
 	if err != nil {
@@ -281,6 +295,19 @@ func (s *Server) routes() http.Handler {
 		}
 		reply(w)(rv, err)
 	})
+	mux.HandleFunc("GET "+rawPrefix+"{path...}", func(w http.ResponseWriter, r *http.Request) {
+		text, err := s.Backend.Raw(r.Context(), r.PathValue("path"))
+		if err != nil {
+			reply(w)(nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.Itoa(len(text)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		io.WriteString(w, text)
+	})
 	mux.HandleFunc("GET "+Prefix+"version", func(w http.ResponseWriter, r *http.Request) {
 		reply(w)(Version{Version: s.Version, Store: s.Store}, nil)
 	})
@@ -299,7 +326,28 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		servePage(w, r, page)
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (r.URL.Path == strings.TrimSuffix(rawPrefix, "/") || strings.HasPrefix(r.URL.Path, rawPrefix)) && !cleanRaw(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// cleanRaw reports whether the address of a raw text names a path: one or more parts after the prefix, none of
+// them empty, . or .., as the path of a document has them.
+func cleanRaw(p string) bool {
+	rest, ok := strings.CutPrefix(p, rawPrefix)
+	if !ok || rest == "" {
+		return false
+	}
+	for _, part := range strings.Split(rest, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // servePage sends the page of the wiki. It never redirects by the name of the path, as ServeFileFS does for a path
@@ -315,6 +363,8 @@ func reply(w http.ResponseWriter) func(any, error) {
 		switch {
 		case errors.Is(err, ErrNotFound):
 			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, ErrNoRaw):
+			http.Error(w, err.Error(), http.StatusConflict)
 		case err != nil:
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		default:
