@@ -114,7 +114,7 @@ The page loads Prism with `data-manual`, so Prism highlights nothing by itself. 
 The page is plain JavaScript with no build step. `wiki.js` imports five ES modules.
 
 - `nav.js` holds the pure functions of the page. They give the paths, the views, the slugs of headings, the rows of a tree and its keys. They also give the fuzzy match and the rows of the box of Cmd+K.
-- `diff.js` holds the line and word comparison and calculates the paths of the bands. A table of cases in `internal/wiki/js` pins Unified and `review` to the same lines.
+- `diff.js` holds the line and word comparison and the geometry of Side by side. A table of cases in `internal/wiki/js` pins Unified and `review` to the same lines.
 - `tokens.js` chooses the language of a text, applies the limits, and splits the tokens of Prism into lines. It builds elements only through the factory that `wiki.js` gives it.
 - `history.js` gives the addresses, local dates, row selection and states of the two sides of a diff.
 - `history-view.js` reads the lists and individual versions and displays them. It keeps each history view in its browser entry.
@@ -125,13 +125,17 @@ The page is plain JavaScript with no build step. `wiki.js` imports five ES modul
 
 `wiki.js` reaches a highlighter only through `highlightLines` of `tokens.js`. So another highlighter can replace that one function, and keep its tests.
 
-`wiki.js` reaches the diff only through `renderDiff` of `diff.js`. It passes an element factory, the two version names and the two texts. Five arguments give the Unified element. A sixth argument of `"split"` gives `{ element, bands }` for Side by side. Each column gives its lines indices and places an end marker after its last line. Each changed line identifies its block.
+`wiki.js` passes an element factory, the two version names and the two texts to `renderDiff`. Five arguments give the Unified element. A sixth argument of `"split"` gives `{ element, blocks }` for Side by side. Each column gives its lines indices and places an end marker after its last line. Each changed line identifies its block.
 
-`bands` takes the measures of each side and the width of the gap. Each side gives an array or a lookup function by index. The index names a line or its end marker. Each measure gives `{ top, bottom }` relative to the SVG. The callback gives plain path data as `{ kind, block, d }`.
+`splitLayout` uses each column's height and measurements of the changed ranges and paired lines. Each measurement gives `{ top, bottom }` relative to its column. The shared distance grows by the greater height of each unchanged run, pair or unpaired range. `splitOffsets` maps the visible center on that distance back to both columns and clamps their ends. `bandPath` uses the same offsets to draw each block's band in the gap.
 
-`wiki.js` measures the boundaries that the bands need and draws them as SVG in the gap. The SVG stays out of the layout. The page redraws the bands when the columns or gap resize, and when fonts finish loading.
+`bandsOf` computes band paths from static measurements. The tests use it to check the paths of additions, removals and replacements.
 
-Leaving Side by side disconnects the observer of the columns and gap, and removes the font, click and key listeners. The comparison's disposer also disconnects the width observer and removes the view button listeners. Unloading the page releases the comparisons.
+`mountSplit` measures again when the viewport, columns or gap resize, and when fonts finish loading. On scroll it uses the cached geometry to move the columns and update the existing SVG paths in one animation frame. It accounts for the sticky header and the bounds of the active scroll container. Keyboard jumps use the same shared distance.
+
+During alignment, `mountSplit` checks new selections within one column made without a pointer. If alignment would hide the selection, `splitSelection` gives the destination for one scroll correction. That includes Find when the browser exposes its match as a DOM selection. The native Find bar may highlight matches without exposing them as selections.
+
+Leaving Side by side cancels any pending frame and releases the geometry observer and listeners. Disposing of the comparison also disconnects the width observer and removes the view button listeners. History disposes of a comparison when it replaces the preview or mounts another history entry. Review keeps its comparisons for the life of the page.
 
 A diff library can replace `diff.js` and keep its tests. Such a library is a new dependency. It is vendored, pinned by SHA-256, and served from the origin of the wiki, as DOMPurify is.
 
@@ -192,6 +196,8 @@ Choose a row to inspect its Diff or Version. On a narrow screen, the detail open
 
 Choose Timeline to put the track above the comparison. In Level, the documents share a local date axis. A move out of the scope leaves its previous path on the row. The comparison names the paths of the versions it uses.
 
+Side by side keeps corresponding lines at the center as you scroll a long diff. In List, scroll the detail panel. In Timeline, scroll the page. For the shared bands and keyboard controls, see [The review page](#the-review-page).
+
 Level shows 50 document rows at first. Show earlier adds 50 more. Below 720 CSS px in the timeline, path labels sit above their tracks.
 
 The hollow dot marks the earlier version, and the filled dot marks the selected version. If the earlier version falls outside the scope, its caption gives the path once the wiki reads it. Open a count of overlapping dots to choose by local time and short id. A `!` marks a version whose first parent has a later write time.
@@ -216,13 +222,15 @@ The review page at `memcore://app/review` shows what `review` prints. A held ver
 
 A comparison has two buttons, **Side by side** and **Unified**. It opens in Side by side when both texts fit the limits and the comparison is at least 720 CSS px wide. Below that width, the comparison shows Unified and disables Side by side. When the width returns, the comparison restores your last choice.
 
-Side by side names both versions and shows their lines with their original numbers. Long lines wrap, and both columns scroll together. Signs and bands mark added, removed and changed lines. Marks within replacement lines show the words that differ.
+Side by side names both versions and shows their lines with their original numbers. Long lines wrap. Signs and bands mark added, removed and changed lines. Marks within replacement lines show the words that differ.
+
+Scroll the page to move both columns. In a long comparison, they move at different speeds to keep corresponding text at the center of the visible area. A long addition holds the old insertion point at the center while the new lines pass it. A removal holds the point on the new side. Near the ends, both columns let you reach their first and last lines. When both columns fit in the scroll window, the comparison keeps its natural height.
 
 An addition tapers to its insertion point on the old side. A removal tapers to its former position on the new side. A first version has an empty old column, and a held forget has an empty new column.
 
 Unified matches the diff of `memcore review`, with up to 3 kept lines around each change.
 
-Click the comparison or reach it with Tab to focus it. In Side by side, Down starts at the first changed block and Up starts at the last. Further presses move one block at a time and stop at either end. The page marks the active block's lines and band, and scrolls the first changed line into view. Menu keys, text selection and browser shortcuts keep their usual behaviour.
+Click the comparison or reach it with Tab to focus it. In Side by side, Down starts at the first changed block and Up starts at the last. Further presses move one block at a time and stop at either end. The page marks the active block's lines and band and centers the block when there is room. Menu keys, text selection and browser shortcuts keep their usual behaviour.
 
 The header of each page links to Review at `memcore://app/review`. It shows `Review (<n>)` when `n` versions are held. One read request gives the header count and all review entries.
 

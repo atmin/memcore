@@ -2,7 +2,7 @@
 // of Go runs a browser, so a person checks that the page runs no script of a document, loads no remote image, and
 // opens the right page for a relative link, a [[name]] link and a link of the scheme memcore. The person also checks
 // a script as text, the menus of the crumbs and the box of Cmd+K. Last, the person checks the highlighted code, the
-// views of a document, the anchors of headings, the raw text, both views of Review and History in List and Timeline.
+// views of a document, the anchors of headings, the raw text and long comparisons in Review and History.
 //
 //	go run ./scripts/wiki-check
 //
@@ -167,13 +167,162 @@ Read the short` + skillExample + `
 Look at the diff.
 Use the older example.
 Keep the notes.
-`
+` + skillPrepare + skillCurrent + "Run the smoke test against staging.\n" + skillEvidence + skillStaging + skillResults
 	skillTwo = skillHead + `Read the page twice.
 Keep the title visible.
 Read the long` + skillExample + `
 Look at the diff.
 Keep the notes.
 <script>document.title = "PWNED by a diff"</script>
+` + skillPrepare + skillDisposable + skillCurrent + "Run the smoke test against a disposable store.\n" + skillEvidence + skillResults
+
+	skillPrepare = `
+## Prepare the release
+
+- Check that the release branch is clean.
+- Record the git commit used for the build.
+- Confirm the version in the release notes.
+- Check the minimum version of Go.
+- Build for each supported system.
+- Save the build log for each target.
+- List the binaries in the release bundle.
+- Compute their SHA-256 checksums.
+- Verify the signing key fingerprint.
+- Confirm that the source bundle matches the tag.
+
+## Check the test inputs
+
+- Keep a clean copy of the oldest supported store.
+- Save a separate copy for each test run.
+- Add a memory and revise it once.
+- Add a plan and forget it.
+- Include a held skill and a held script.
+- Include a note with a link to a heading.
+- Record the expected result of each check.
+- Check that the fixture has no credentials.
+- Keep any transcripts out of the bundle.
+- Confirm the port for the disposable wiki.
+
+## Start the checks
+
+- Save the system versions with the results.
+- Run the checks in a fresh shell.
+- Check the exit code of each command.
+- Save both stdout and stderr.
+- Record a failure before retrying it.
+- Run the same checks against each binary.
+- Keep the working copy until the review ends.
+- Use a separate port for each run.
+- Confirm the command points to the fixture.
+- Record when the run started.
+
+`
+	skillDisposable = `## Checks with a disposable store
+
+- Make a temporary folder for the run.
+- Put the sample database in that folder.
+- Keep its home directory there too.
+- Point the CLI at the temporary store.
+- Choose a free loopback port for the wiki.
+- Start the wiki with the release binary.
+- Save the address with the run log.
+- Open the root and follow its level links.
+- Use History to inspect the forgotten plan.
+- Open the held skill and check its summary.
+- Compare the held skill with its first version.
+- Check that a held script has no Raw link.
+- Check that the source of a memory loads.
+- Open the link to a heading from another note.
+- Search for a word that occurs in both notes.
+- Check the result links in a second browser.
+- Compare the previous and current source text.
+- Save the version ids in the run log.
+- Repeat the checks with the older store.
+- Verify that the binary can open both stores.
+- Stop the temporary wiki after the final check.
+- Save the log beside the build checksums.
+- Check that every run used the intended binary.
+- Keep only the outputs required for review.
+- Remove the temporary home after copying the outputs.
+- Check the recorded port before sharing the log.
+
+`
+	skillCurrent = `## Current state
+
+`
+	skillEvidence = `
+Save the smoke test output beside the build log.
+Record the first failure with its command and exit code.
+
+`
+	skillStaging = `## Staging sign-off
+
+- Ask for a window on the staging machine.
+- Check the queue for other release runs.
+- Confirm the staging credentials still work.
+- Check the deployed version before updating it.
+- Ask the operator to keep the staging store.
+- Save its location in the run log.
+- Confirm there is space for the backup.
+- Copy the current binary to the rollback folder.
+- Check that the copy runs.
+- Upload the release candidate.
+- Check its checksum on the staging machine.
+- Unpack the candidate in a separate folder.
+- Start the staging wiki on the reserved port.
+- Record the version that the server reports.
+- Open a memory from the staging store.
+- Check that the staged plan still appears.
+- Open the review queue and record its count.
+- Ask the operator to confirm the result.
+- Copy the staging log to the shared tracker.
+- Link the tracker from the release notes.
+- Stop the staging wiki.
+- Restore the previous binary.
+- Confirm the previous wiki still starts.
+- Tell the operator that the port is free.
+- Clear the staging credentials from the shell.
+- Close the reservation once staging is back.
+
+`
+	skillResults = `## Record the result
+
+- Put the test log with the build artifacts.
+- Keep the checksum manifest.
+- Confirm that every binary has a result.
+- Name the versions used for the comparison.
+- Save a screenshot of each distinct failure.
+- Record the tests that the release skips.
+- Link the notes for any skipped test.
+- Check the issue list for known failures.
+- Separate release faults from fixture faults.
+- Recheck each fault against the build log.
+
+## Prepare the handoff
+
+- Attach the signed checksums.
+- Link the build notes to the release tag.
+- Link the test results to the same tag.
+- Make sure the bundle has the licence.
+- Add the list of supported systems.
+- Check the instructions for a fresh install.
+- Check the instructions for an upgrade.
+- Confirm how to undo a failed upgrade.
+- Include the path to the saved test store.
+- Ask the reviewer to check the release notes.
+
+## Close the check
+
+- Read the notes before tagging the release.
+- Confirm that the tag names the tested commit.
+- Save the test results with the final version.
+- Keep the oldest store fixture for the next run.
+- Close each temporary wiki.
+- Remove the working copies of the stores.
+- Keep the release log with the archive.
+- Check that the archive can be read.
+- Record where to find the test artifacts.
+- Close the release checklist.
 `
 	renameOne = `#!/bin/sh
 echo "Start the check"
@@ -501,11 +650,11 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     Check that the marks in changed lines match the words that differ. A whole addition or removal tapers to its empty side.
     The line <script>document.title = "PWNED by a diff"</script> shows as text. The tab title never starts with PWNED.
 20. Resize while the comparison stays at least 720 CSS px wide. The long line in the skill wraps.
-    Scroll the page. Both columns move together, and each band meets the same lines as before.
+    Scroll the page. The columns move at different speeds through long changes, and the bands stay attached.
     Below 720 CSS px, the comparisons show Unified and disable Side by side.
     Widen them again. They restore Side by side.
 21. Give the skill comparison focus with Tab or a click. Press Down twice, then Up.
-    Each key visits a changed block, marks its lines and band, and scrolls the block into view.
+    Each key visits a changed block, marks its lines and band, and centers it where there is room.
     Repeat in the renamed script. Its keys leave the skill's active block alone.
     Try the keys with a text selection, and with a menu open. Try Cmd+P or Ctrl+P.
 22. Choose Unified in the skill. It shows the unified diff with hunk lines. The other comparisons keep Side by side.
@@ -575,6 +724,25 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     selection stays. Below 720 CSS px in the timeline, the path labels stack above the tracks.
 38. Repeat in the light and dark schemes. Check that the dates, selected and earlier endpoints, focus, reason
     and changed lines stay legible. Narrow the comparison to switch to Unified, then widen it again.
+39. In Review, find the Side by side comparison of work/skills/check/SKILL.md. Scroll down through the
+    addition above ## Current state. The old insertion point stays at the center as the new lines pass it.
+    When the heading reaches the center, the two copies meet there. Check the smaller change below it.
+    Continue through the removal of ## Staging sign-off. The new side holds the point where it was removed.
+    Scroll back up through both changes. The same lines meet in reverse, and each band stays attached.
+40. Focus the skill comparison and use Down and Up to visit its changed blocks. Each one centers when
+    there is room. Check that the first and last lines remain reachable on both sides.
+    Drag to select and copy several lines. The copied text keeps the words and omits the line numbers.
+    From the top of the comparison, use the browser's Find to reach "Keep the checksum manifest."
+    A match exposed as selected text in one column stays visible after alignment. The Find bar may only
+    highlight the match. In that case, try window.find("Keep the checksum manifest.") in the browser console
+    where available. Scroll away from the selected match and check that the view stays where you leave it.
+41. Open %[1]s/work/skills/check/SKILL.md and choose History. Select its held version and use Diff in List.
+    Give the comparison at least 720 CSS px. Repeat checks 39 and 40 while scrolling the detail panel.
+    Choose Timeline and repeat them while scrolling the page.
+42. In each of the three views, resize the comparison while it stays at least 720 CSS px wide.
+    Check that the wrapped lines and the bands still meet. Check both the light and dark schemes.
+    Switch to Unified and back to Side by side twice. Repeat a keyboard jump after switching back.
+    Narrow below 720 CSS px, then widen it again. The last choice of split or unified view returns.
 
 Ctrl-C ends the check.
 `, base, binary, cli, revised.ID)
