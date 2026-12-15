@@ -8,6 +8,10 @@
   --add: #e3f6e8;
   --del: #fbe4e4;
   --hunk: #2f5f9e;
+  --chg: #fdf3d8;
+  --add-word: #b4e8c1;
+  --del-word: #f6b8b8;
+  --gap: #ecebe6;
   --selected: #fff3c4;
   --t-comment: #57606a;
   --t-keyword: #cf222e;
@@ -33,6 +37,10 @@
     --add: #12301c;
     --del: #3a1616;
     --hunk: #8fb4e8;
+    --chg: #302a12;
+    --add-word: #1f5c33;
+    --del-word: #7a2626;
+    --gap: #232321;
     --selected: #3a3313;
     --t-comment: #8b949e;
     --t-keyword: #ff7b72;
@@ -147,4 +155,30 @@ main { padding: 16px 24px 48px; }
 .diff .del { background: var(--del); }
 .diff .hunk { color: var(--hunk); }
 .diff .file, .diff .note { color: var(--muted); }
+.cmp { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); font: 13px/1.5 var(--mono); overflow: hidden; }
+.cmp-head, .cmp-body { display: grid; grid-template-columns: minmax(0, 1fr) 9% minmax(0, 1fr); }
+.cmp-head { border-bottom: 1px solid var(--border); color: var(--muted); }
+.cmp-name { padding: 4px 10px; min-width: 0; overflow-wrap: anywhere; }
+.cmp-name:first-child { grid-column: 1; }
+.cmp-name:last-child { grid-column: 3; }
+.cmp-side { min-width: 0; }
+.cmp-gap { background: var(--gap); border-left: 1px solid var(--border); border-right: 1px solid var(--border); }
+.cmp-line { display: flex; align-items: flex-start; min-height: 1.5em; }
+.cmp-num, .cmp-sign, .cmp-eof { user-select: none; -webkit-user-select: none; flex: none; }
+.cmp-num { width: 5ch; padding-right: 8px; text-align: right; color: var(--muted); }
+.cmp-num::before { content: attr(data-n); }
+.cmp-sign { width: 2ch; color: var(--muted); }
+.cmp-sign::before { content: attr(data-sign); }
+.cmp-text { flex: 1; min-width: 0; padding-right: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cmp-eof { align-self: center; margin-right: 10px; padding: 0 6px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.cmp-end { height: 0; }
+.cmp-chg { background: var(--chg); }
+.cmp-add { background: var(--add); }
+.cmp-del { background: var(--del); }
+.cmp-word-del { background: var(--del-word); border-radius: 2px; text-decoration: underline dotted; text-underline-offset: 2px; }
+.cmp-word-add { background: var(--add-word); border-radius: 2px; text-decoration: underline solid; text-underline-offset: 2px; }
+@media (forced-colors: active) {
+  .cmp-word-del { outline: 1px dotted; }
+  .cmp-word-add { outline: 1px solid; }
+}
 .accept { font-family: var(--mono); font-size: 13px; padding: 2px 6px; background: var(--surface); border-radius: 4px; -webkit-user-select: all; user-select: all; }

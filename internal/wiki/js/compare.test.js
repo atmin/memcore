@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { changeBlocks, diffOps, splitLines, wordBudget, wordRuns } from "../static/diff.js";
+import { bandsOf, changeBlocks, diffOps, renderDiff, splitLines, wordBudget, wordRuns } from "../static/diff.js";
 
 const shared = JSON.parse(readFileSync(new URL("./diff-cases.json", import.meta.url), "utf8"));
 
@@ -362,4 +362,206 @@ test("a pair of very long lines gets whole-line marks and stops subsequent word 
   // The long pair stops the word work, as the plan says, so the next block has none either.
   assert.equal(blocks[1].pairs[0].oldRuns, null);
   assert.equal(rebuild(a, b, blocks), n + "k\ny\n");
+});
+
+// marks returns fake measures for n lines of height h, and an end marker with no height last.
+const marks = (n, h = 20) => Array.from({ length: n + 1 }, (_, i) => ({ top: i * h, bottom: i === n ? i * h : (i + 1) * h }));
+
+test("bandsOf gives a smooth cubic band for each block, from the measured edges", () => {
+  const cases = [
+    ["replacement", "a\nb\nc\n", "a\nB\nc\n", "change", "M0 20C15 20 15 20 30 20L30 40C15 40 15 40 0 40Z"],
+    ["addition tapers to the insertion point", "a\nc\n", "a\nb\nc\n", "add", "M0 20C15 20 15 20 30 20L30 40C15 40 15 20 0 20Z"],
+    ["removal tapers to the deletion point", "a\nb\nc\n", "a\nc\n", "del", "M0 20C15 20 15 20 30 20L30 20C15 20 15 40 0 40Z"],
+    ["addition at the end of the text", "a\n", "a\nb\n", "add", "M0 20C15 20 15 20 30 20L30 40C15 40 15 20 0 20Z"],
+    ["addition to an empty side", "", "a\nb\n", "add", "M0 0C15 0 15 0 30 0L30 40C15 40 15 0 0 0Z"],
+    ["removal of the first line", "a\nb\n", "b\n", "del", "M0 0C15 0 15 0 30 0L30 0C15 0 15 20 0 20Z"],
+  ];
+  for (const [name, o, n, kind, d] of cases) {
+    const a = splitLines(o);
+    const b = splitLines(n);
+    const got = bandsOf(changeBlocks(a, b), marks(a.length), marks(b.length), 30);
+    assert.deepEqual(got, [{ kind, block: 0, d }], name);
+  }
+});
+
+test("bandsOf joins both intervals of an unequal replacement and keeps the block order", () => {
+  const a = splitLines("k\nx\ny\nz\nk\nl\n");
+  const b = splitLines("k\nX\nk\nL\n");
+  const got = bandsOf(changeBlocks(a, b), marks(a.length), marks(b.length), 10);
+  assert.deepEqual(got.map((g) => [g.kind, g.block]), [["change", 0], ["change", 1]]);
+  assert.equal(got[0].d, "M0 20C5 20 5 20 10 20L10 40C5 40 5 80 0 80Z");
+});
+
+test("bandsOf follows uneven heights of wrapped lines, and drops a band with a measure that is not finite", () => {
+  const a = splitLines("a\nb\n");
+  const b = splitLines("a\nB\n");
+  const tall = [{ top: 0, bottom: 20 }, { top: 20, bottom: 80 }, { top: 80, bottom: 80 }];
+  assert.equal(bandsOf(changeBlocks(a, b), tall, marks(2), 8)[0].d, "M0 20C4 20 4 20 8 20L8 40C4 40 4 80 0 80Z");
+  for (const bad of [NaN, Infinity, undefined]) {
+    const broken = marks(2);
+    broken[1] = { top: bad, bottom: 40 };
+    assert.deepEqual(bandsOf(changeBlocks(a, b), broken, marks(2), 8), []);
+  }
+  assert.deepEqual(bandsOf(changeBlocks(a, b), marks(2), marks(2), NaN), []);
+  assert.deepEqual(bandsOf(changeBlocks(a, b), [], [], 8), []);
+});
+
+// fake is a factory of elements for the tests: a plain object for each element, with its children flattened.
+const fake = (tag, attrs, children) => ({ tag, attrs: attrs || {}, kids: [].concat(children ?? []) });
+
+// find returns the elements below node, and node, for which test is true, in order.
+function find(node, test) {
+  if (typeof node === "string") return [];
+  return [...(test(node) ? [node] : []), ...node.kids.flatMap((k) => find(k, test))];
+}
+
+// textOf returns the text of the strings below node.
+const textOf = (node) => (typeof node === "string" ? node : node.kids.map(textOf).join(""));
+
+const hasClass = (name) => (el) => (el.attrs.class || "").split(" ").includes(name);
+
+// split renders two texts in the split view with the fake factory.
+const split = (o, n, oldName = "old.txt", newName = "new.txt") => renderDiff(fake, oldName, newName, o, n, "split");
+
+test("renderDiff keeps the unified element for five arguments, and returns the element and the bands for split", () => {
+  const unified = renderDiff(fake, "a", "b", "x\n", "y\n");
+  assert.equal(unified.tag, "pre");
+  assert.equal(unified.attrs.class, "diff");
+  const r = split("x\n", "y\n");
+  assert.deepEqual(Object.keys(r).sort(), ["bands", "element"]);
+  assert.equal(r.element.tag, "div");
+  assert.equal(r.element.attrs.class, "cmp");
+  assert.equal(typeof r.bands, "function");
+  assert.equal(renderDiff(fake, "a", "b", "x\n", "y\n", "other").tag, "pre");
+});
+
+test("split gives both names, a gap, and both columns with an end marker", () => {
+  const { element } = split("a\nb\n", "a\nc\nd\n", "one/old.txt", "one/new.txt");
+  const head = find(element, hasClass("cmp-name")).map(textOf);
+  assert.deepEqual(head, ["one/old.txt", "one/new.txt"]);
+  assert.equal(find(element, hasClass("cmp-gap")).length, 1);
+  assert.deepEqual(find(element, hasClass("cmp-old-side")).map((s) => s.kids.length), [3]);
+  assert.deepEqual(find(element, hasClass("cmp-new-side")).map((s) => s.kids.length), [4]);
+  assert.deepEqual(find(element, hasClass("cmp-end")).map((e) => [e.attrs.class, e.attrs["data-index"]]), [
+    ["cmp-end cmp-old-end", "2"],
+    ["cmp-end cmp-new-end", "3"],
+  ]);
+});
+
+test("split puts line numbers and signs outside the text, and marks the kind of each line", () => {
+  const cases = [
+    ["replacement", "a\nb\nc\n", "a\nB\nc\n", ["same", "chg", "same"], ["same", "chg", "same"], [" ", "-", " "], [" ", "+", " "]],
+    ["addition", "a\nc\n", "a\nb\nc\n", ["same", "same"], ["same", "add", "same"], [" ", " "], [" ", "+", " "]],
+    ["removal", "a\nb\nc\n", "a\nc\n", ["same", "del", "same"], ["same", "same"], [" ", "-", " "], [" ", " "]],
+  ];
+  for (const [name, o, n, oldKinds, newKinds, oldSigns, newSigns] of cases) {
+    const { element } = split(o, n);
+    for (const [side, lines, kinds, signs] of [["old", splitLines(o), oldKinds, oldSigns], ["new", splitLines(n), newKinds, newSigns]]) {
+      const rows = find(element, (e) => hasClass("cmp-line")(e) && hasClass("cmp-" + side)(e));
+      assert.deepEqual(rows.map((r) => r.attrs.class.split(" ")[2]), kinds.map((k) => "cmp-" + k), name + " " + side);
+      assert.deepEqual(rows.map((r) => r.attrs["data-index"]), lines.map((_, i) => String(i)), name);
+      assert.deepEqual(rows.map((r) => find(r, hasClass("cmp-num"))[0].attrs["data-n"]), lines.map((_, i) => String(i + 1)), name);
+      assert.deepEqual(rows.map((r) => find(r, hasClass("cmp-sign"))[0].attrs["data-sign"]), signs, name);
+      // The number and the sign hold no text, and the text of a line is the line without its newline.
+      assert.deepEqual(rows.map((r) => textOf(find(r, hasClass("cmp-num"))[0]) + textOf(find(r, hasClass("cmp-sign"))[0])), lines.map(() => ""), name);
+      assert.deepEqual(rows.map((r) => textOf(find(r, hasClass("cmp-text"))[0])), lines.map((l) => l.replace(/\n$/, "")), name);
+    }
+  }
+});
+
+test("split marks the changed words of a replacement on each side", () => {
+  const { element } = split("let x = 1;\n", "let y = 1;\n");
+  const words = (side) => find(element, (e) => hasClass("cmp-word-" + side)(e)).map(textOf);
+  assert.deepEqual(words("del"), ["x"]);
+  assert.deepEqual(words("add"), ["y"]);
+  assert.equal(find(element, hasClass("cmp-word")).length, 2);
+  // A whole addition has no word marks.
+  assert.equal(find(split("", "a b\n").element, hasClass("cmp-word")).length, 0);
+});
+
+test("split keeps an empty line and tells a missing final newline in the line", () => {
+  const { element } = split("a\n\nb", "a\n\nb\n");
+  const text = (side) => find(element, (e) => hasClass("cmp-line")(e) && hasClass("cmp-" + side)(e)).map((r) => find(r, hasClass("cmp-text"))[0]);
+  assert.deepEqual(text("old").map(textOf), ["a", "", "b"]);
+  assert.deepEqual(text("old")[1].kids, []);
+  assert.deepEqual(find(element, hasClass("cmp-eof")).map(textOf), ["No newline at end of file"]);
+  const lastOld = find(element, hasClass("cmp-old")).filter(hasClass("cmp-line")).pop();
+  assert.equal(find(lastOld, hasClass("cmp-eof")).length, 1);
+  const lastNew = find(element, hasClass("cmp-new")).filter(hasClass("cmp-line")).pop();
+  assert.equal(find(lastNew, hasClass("cmp-eof")).length, 0);
+});
+
+test("split of equal texts has no changed line and no band, and a final newline alone is one band", () => {
+  const same = split("a\nb\n", "a\nb\n");
+  assert.equal(find(same.element, (e) => /cmp-(chg|add|del)/.test(e.attrs.class || "") && hasClass("cmp-line")(e)).length, 0);
+  assert.deepEqual(same.bands(marks(2), marks(2), 30), []);
+  const alone = split("a", "a\n");
+  assert.equal(find(alone.element, hasClass("cmp-eof")).length, 1);
+  assert.equal(find(alone.element, hasClass("cmp-chg")).length, 2);
+  assert.deepEqual(alone.bands(marks(1), marks(1), 30).map((g) => g.kind), ["change"]);
+});
+
+test("split passes hostile text to the factory only as strings", () => {
+  const oldLine = "<img src=x onerror=alert(1)>";
+  const newLine = "<script>alert(1)</script>";
+  const names = [oldLine, "</pre><b>"];
+  const { element } = split(oldLine + "\n", newLine + "\n", ...names);
+  const walk = (n) => {
+    if (typeof n === "string") return;
+    assert.equal(typeof n.tag, "string");
+    assert.ok(["div", "span"].includes(n.tag), "only harmless tags: " + n.tag);
+    for (const v of Object.values(n.attrs)) assert.ok(!/[<>]/.test(v), "an attribute holds markup");
+    assert.ok(Array.isArray(n.kids));
+    // Every child is a string or a factory element, never a parsed fragment.
+    n.kids.forEach((k) => assert.ok(typeof k === "string" || (k && typeof k.tag === "string")));
+    n.kids.forEach(walk);
+  };
+  walk(element);
+  assert.deepEqual(find(element, hasClass("cmp-name")).map(textOf), names);
+  for (const [side, want] of [["old", oldLine], ["new", newLine]]) {
+    const rows = find(element, (e) => hasClass("cmp-line")(e) && hasClass("cmp-" + side)(e));
+    assert.equal(rows.length, 1);
+    const text = find(rows[0], hasClass("cmp-text"))[0];
+    assert.equal(textOf(text), want, side + " line text");
+    // Direct children are strings, or word spans that hold only strings.
+    for (const k of text.kids) {
+      if (typeof k !== "string") assert.ok(hasClass("cmp-word")(k) && k.kids.every((c) => typeof c === "string"));
+    }
+  }
+});
+
+test("split labels the unpaired excess lines of an unequal replacement as removed or added", () => {
+  const cases = [
+    ["more old lines", "k\na\nb\nc\nk\n", "k\nX\nk\n", "old", ["same", "chg", "del", "del", "same"], [" ", "-", "-", "-", " "], ["", "Changed, old line", "Removed line", "Removed line", ""]],
+    ["more new lines", "k\nX\nk\n", "k\na\nb\nc\nk\n", "new", ["same", "chg", "add", "add", "same"], [" ", "+", "+", "+", " "], ["", "Changed, new line", "Added line", "Added line", ""]],
+  ];
+  for (const [name, o, n, side, kinds, signs, labels] of cases) {
+    const { element } = split(o, n);
+    const rows = find(element, (e) => hasClass("cmp-line")(e) && hasClass("cmp-" + side)(e));
+    assert.deepEqual(rows.map((r) => r.attrs.class.split(" ")[2]), kinds.map((k) => "cmp-" + k), name);
+    const marks = rows.map((r) => find(r, hasClass("cmp-sign"))[0].attrs);
+    assert.deepEqual(marks.map((m) => m["data-sign"]), signs, name);
+    assert.deepEqual(marks.map((m) => m["aria-label"] || ""), labels, name);
+  }
+});
+
+test("split keeps cmp-chg without word spans for a pair over the word budget", () => {
+  const o = manyWords("a", 3000);
+  const n = manyWords("b", 3000);
+  const { element } = split(o + "k\n", n + "k\n");
+  for (const side of ["old", "new"]) {
+    const rows = find(element, (e) => hasClass("cmp-line")(e) && hasClass("cmp-" + side)(e));
+    assert.ok(hasClass("cmp-chg")(rows[0]), side);
+    assert.equal(find(rows[0], hasClass("cmp-word")).length, 0, side + " has no word spans");
+    assert.ok(rows[0].kids.length > 0);
+    assert.equal(find(rows[0], hasClass("cmp-text"))[0].kids.length, 1, side + " text is one string");
+  }
+});
+
+test("split keeps the CR of a CRLF line in cmp-text", () => {
+  const { element } = split("a\r\nk\n", "b\r\nk\n");
+  for (const [side, want] of [["old", "a\r"], ["new", "b\r"]]) {
+    const rows = find(element, (e) => hasClass("cmp-line")(e) && hasClass("cmp-" + side)(e));
+    assert.equal(textOf(find(rows[0], hasClass("cmp-text"))[0]), want, side);
+  }
 });

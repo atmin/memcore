@@ -104,18 +104,29 @@ func TestNoInlineScript(t *testing.T) {
 	if strings.Contains(string(js), "eval(") || strings.Contains(string(js), "new Function") {
 		t.Error("wiki.js evaluates text as code")
 	}
-	// tokens.js turns tokens into elements only through the factory that wiki.js passes, and each run is text.
-	tokens, err := static.ReadFile("static/tokens.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function"} {
-		if strings.Contains(string(tokens), bad) {
-			t.Errorf("tokens.js holds %s", bad)
+	// tokens.js and diff.js turn text into elements only through the factory that wiki.js passes, and each run is text.
+	for _, name := range []string{"tokens.js", "diff.js"} {
+		module, err := static.ReadFile("static/" + name)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if regexp.MustCompile(`\bdocument\.\w`).Match(tokens) {
-		t.Error("tokens.js uses the DOM")
+		for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"} {
+			if strings.Contains(string(module), bad) {
+				t.Errorf("%s holds %s", name, bad)
+			}
+		}
+		if regexp.MustCompile(`\b(document|window)\.\w|createElement`).Match(module) {
+			t.Errorf("%s uses the DOM", name)
+		}
+		// Reaching the DOM through another global, or running a string as code, is the same break.
+		for _, bad := range []*regexp.Regexp{
+			regexp.MustCompile(`\b(globalThis|self|top|parent|frames)\s*(\.\s*document\b|\[\s*["'\x60]document["'\x60]\s*\])`),
+			regexp.MustCompile(`\b(setTimeout|setInterval|setImmediate)\s*\(\s*["'\x60]`),
+		} {
+			if loc := bad.Find(module); loc != nil {
+				t.Errorf("%s holds %q", name, loc)
+			}
+		}
 	}
 	// The only HTML that the page writes is the cleaned Markdown of a document.
 	if n := strings.Count(string(js), "innerHTML"); n != 1 || !strings.Contains(string(js), "innerHTML = DOMPurify.sanitize(") {

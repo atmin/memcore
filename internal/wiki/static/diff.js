@@ -229,9 +229,111 @@ export function diffRows(oldName, newName, oldText, newText) {
   return rows;
 }
 
+// edge returns the measure at index i of a side, or null when it is missing or not finite.
+function edge(measures, i) {
+  const m = Array.isArray(measures) ? measures[i] : null;
+  return m && Number.isFinite(m.top) && Number.isFinite(m.bottom) ? m : null;
+}
+
+// bandsOf returns the bands between the changed blocks, as [{ kind, block, d }] in block order. The measures of a side
+// have { top, bottom } for each line, then an end marker after the last line. d is the path of a closed band that goes
+// from the old side at x 0 to the new side at x gap, with smooth cubic curves. An empty interval is the point where its
+// side is cut: the top of the line at its index, or of the end marker. A block with a missing or non-finite measure, and
+// all blocks for a gap that is not finite, give no band. It draws nothing: the page turns d into an SVG path.
+export function bandsOf(blocks, oldMeasures, newMeasures, gap) {
+  const bands = [];
+  if (!Number.isFinite(gap)) return bands;
+  const mid = gap / 2;
+  blocks.forEach((block, index) => {
+    const side = (measures, { from, to }) => {
+      const first = edge(measures, from);
+      const last = from === to ? first : edge(measures, to - 1);
+      if (!first || !last) return null;
+      return from === to ? { top: first.top, bottom: first.top } : { top: first.top, bottom: last.bottom };
+    };
+    const o = side(oldMeasures, block.old);
+    const n = side(newMeasures, block.new);
+    if (!o || !n) return;
+    const d = `M0 ${o.top}C${mid} ${o.top} ${mid} ${n.top} ${gap} ${n.top}L${gap} ${n.bottom}C${mid} ${n.bottom} ${mid} ${o.bottom} 0 ${o.bottom}Z`;
+    bands.push({ kind: block.kind, block: index, d });
+  });
+  return bands;
+}
+
+// textRuns returns the children of the text of a line: the line without its newline, with a span for each changed run.
+// The kind is del or add. The runs are null for a line with no word marks.
+function textRuns(make, line, runs, kind) {
+  const body = line.endsWith("\n") ? line.slice(0, -1) : line;
+  if (!runs) return body === "" ? [] : [body];
+  const out = [];
+  let left = body.length;
+  for (const run of runs) {
+    const text = run.text.slice(0, left);
+    left -= text.length;
+    if (text === "") continue;
+    out.push(run.changed ? make("span", { class: `cmp-word cmp-word-${kind}` }, text) : text);
+  }
+  return out;
+}
+
+// splitSide returns the column of one side: a row for each line, then an end marker. info has the kind and the runs of
+// the lines that a block changes.
+function splitSide(make, side, lines, info) {
+  const sign = side === "old" ? "-" : "+";
+  const word = side === "old" ? "del" : "add";
+  const rows = lines.map((line, i) => {
+    const at = info.get(i);
+    const kind = at ? at.kind : "same";
+    const num = make("span", { class: "cmp-num", "data-n": String(i + 1), "aria-hidden": "true" }, []);
+    const label = kind === "chg" ? (side === "old" ? "Changed, old line" : "Changed, new line") : side === "old" ? "Removed line" : "Added line";
+    const mark = kind === "same" ? make("span", { class: "cmp-sign", "data-sign": " ", "aria-hidden": "true" }, []) : make("span", { class: "cmp-sign", "data-sign": sign, role: "img", "aria-label": label }, []);
+    const text = make("span", { class: "cmp-text" }, textRuns(make, line, at ? at.runs : null, word));
+    const kids = [num, mark, text];
+    if (!line.endsWith("\n")) kids.push(make("span", { class: "cmp-eof" }, "No newline at end of file"));
+    return make("div", { class: `cmp-line cmp-${side} cmp-${kind}`, "data-index": String(i) }, kids);
+  });
+  rows.push(make("div", { class: `cmp-end cmp-${side}-end`, "data-index": String(lines.length), "aria-hidden": "true" }, []));
+  return make("div", { class: `cmp-side cmp-${side}-side` }, rows);
+}
+
+// splitView returns { element, bands } for the two columns of the split view. Each line has a data-index, the number
+// and the sign are empty elements that the style draws from data attributes, so they are not copied with the text.
+function splitView(make, oldName, newName, oldText, newText) {
+  const a = splitLines(oldText);
+  const b = splitLines(newText);
+  const blocks = changeBlocks(a, b);
+  const oldInfo = new Map();
+  const newInfo = new Map();
+  for (const block of blocks) {
+    const oldKind = block.kind === "change" ? "del" : block.kind;
+    const newKind = block.kind === "change" ? "add" : block.kind;
+    for (let i = block.old.from; i < block.old.to; i++) oldInfo.set(i, { kind: oldKind, runs: null });
+    for (let i = block.new.from; i < block.new.to; i++) newInfo.set(i, { kind: newKind, runs: null });
+    for (const pair of block.pairs) {
+      const o = oldInfo.get(pair.old);
+      const n = newInfo.get(pair.new);
+      o.kind = "chg";
+      o.runs = pair.oldRuns;
+      n.kind = "chg";
+      n.runs = pair.newRuns;
+    }
+  }
+  const element = make("div", { class: "cmp" }, [
+    make("div", { class: "cmp-head" }, [make("span", { class: "cmp-name" }, oldName), make("span", { class: "cmp-name" }, newName)]),
+    make("div", { class: "cmp-body" }, [
+      splitSide(make, "old", a, oldInfo),
+      make("div", { class: "cmp-gap", "aria-hidden": "true" }, []),
+      splitSide(make, "new", b, newInfo),
+    ]),
+  ]);
+  return { element, bands: (oldMeasures, newMeasures, gap) => bandsOf(blocks, oldMeasures, newMeasures, gap) };
+}
+
 // renderDiff returns the element of the diff from oldText to newText: a pre with the class diff, and a span for each
 // row, with the class of its kind. make builds an element as el of wiki.js does: a string child is text, never
-// HTML. This is the one entry of the page.
-export function renderDiff(make, oldName, newName, oldText, newText) {
+// HTML. With the sixth argument "split" it returns { element, bands } for two columns, and bands turns the measured
+// line edges of both sides and the width of the gap into the paths of the bands. This is the one entry of the page.
+export function renderDiff(make, oldName, newName, oldText, newText, view) {
+  if (view === "split") return splitView(make, oldName, newName, oldText, newText);
   return make("pre", { class: "diff" }, diffRows(oldName, newName, oldText, newText).map((row) => make("span", { class: row.kind }, row.text + "\n")));
 }
