@@ -231,15 +231,16 @@ export function diffRows(oldName, newName, oldText, newText) {
 
 // edge returns the measure at index i of a side, or null when it is missing or not finite.
 function edge(measures, i) {
-  const m = Array.isArray(measures) ? measures[i] : null;
+  let m;
+  if (Array.isArray(measures)) m = measures[i];
+  else if (typeof measures === "function") m = measures(i);
   return m && Number.isFinite(m.top) && Number.isFinite(m.bottom) ? m : null;
 }
 
-// bandsOf returns the bands between the changed blocks, as [{ kind, block, d }] in block order. The measures of a side
-// have { top, bottom } for each line, then an end marker after the last line. d is the path of a closed band that goes
-// from the old side at x 0 to the new side at x gap, with smooth cubic curves. An empty interval is the point where its
-// side is cut: the top of the line at its index, or of the end marker. A block with a missing or non-finite measure, and
-// all blocks for a gap that is not finite, give no band. It draws nothing: the page turns d into an SVG path.
+// bandsOf returns the bands between the changed blocks, as [{ kind, block, d }] in block order. Each side gives an
+// array or a lookup function. The index names a line or the end marker after the last line. Its measure gives
+// { top, bottom }. An empty interval uses the top at its index. A missing or non-finite measure gives no band.
+// Each d is a closed path from x 0 on the old side to x gap on the new side. A non-finite gap gives no paths.
 export function bandsOf(blocks, oldMeasures, newMeasures, gap) {
   const bands = [];
   if (!Number.isFinite(gap)) return bands;
@@ -247,9 +248,10 @@ export function bandsOf(blocks, oldMeasures, newMeasures, gap) {
   blocks.forEach((block, index) => {
     const side = (measures, { from, to }) => {
       const first = edge(measures, from);
-      const last = from === to ? first : edge(measures, to - 1);
-      if (!first || !last) return null;
-      return from === to ? { top: first.top, bottom: first.top } : { top: first.top, bottom: last.bottom };
+      if (!first) return null;
+      if (from === to) return { top: first.top, bottom: first.top };
+      const last = from === to - 1 ? first : edge(measures, to - 1);
+      return last && { top: first.top, bottom: last.bottom };
     };
     const o = side(oldMeasures, block.old);
     const n = side(newMeasures, block.new);
@@ -290,7 +292,9 @@ function splitSide(make, side, lines, info) {
     const text = make("span", { class: "cmp-text" }, textRuns(make, line, at ? at.runs : null, word));
     const kids = [num, mark, text];
     if (!line.endsWith("\n")) kids.push(make("span", { class: "cmp-eof" }, "No newline at end of file"));
-    return make("div", { class: `cmp-line cmp-${side} cmp-${kind}`, "data-index": String(i) }, kids);
+    const attrs = { class: `cmp-line cmp-${side} cmp-${kind}`, "data-index": String(i) };
+    if (at) attrs["data-block"] = String(at.block);
+    return make("div", attrs, kids);
   });
   rows.push(make("div", { class: `cmp-end cmp-${side}-end`, "data-index": String(lines.length), "aria-hidden": "true" }, []));
   return make("div", { class: `cmp-side cmp-${side}-side` }, rows);
@@ -304,11 +308,11 @@ function splitView(make, oldName, newName, oldText, newText) {
   const blocks = changeBlocks(a, b);
   const oldInfo = new Map();
   const newInfo = new Map();
-  for (const block of blocks) {
+  blocks.forEach((block, index) => {
     const oldKind = block.kind === "change" ? "del" : block.kind;
     const newKind = block.kind === "change" ? "add" : block.kind;
-    for (let i = block.old.from; i < block.old.to; i++) oldInfo.set(i, { kind: oldKind, runs: null });
-    for (let i = block.new.from; i < block.new.to; i++) newInfo.set(i, { kind: newKind, runs: null });
+    for (let i = block.old.from; i < block.old.to; i++) oldInfo.set(i, { kind: oldKind, runs: null, block: index });
+    for (let i = block.new.from; i < block.new.to; i++) newInfo.set(i, { kind: newKind, runs: null, block: index });
     for (const pair of block.pairs) {
       const o = oldInfo.get(pair.old);
       const n = newInfo.get(pair.new);
@@ -317,7 +321,7 @@ function splitView(make, oldName, newName, oldText, newText) {
       n.kind = "chg";
       n.runs = pair.newRuns;
     }
-  }
+  });
   const element = make("div", { class: "cmp" }, [
     make("div", { class: "cmp-head" }, [make("span", { class: "cmp-name" }, oldName), make("span", { class: "cmp-name" }, newName)]),
     make("div", { class: "cmp-body" }, [
@@ -331,8 +335,8 @@ function splitView(make, oldName, newName, oldText, newText) {
 
 // renderDiff returns the element of the diff from oldText to newText: a pre with the class diff, and a span for each
 // row, with the class of its kind. make builds an element as el of wiki.js does: a string child is text, never
-// HTML. With the sixth argument "split" it returns { element, bands } for two columns, and bands turns the measured
-// line edges of both sides and the width of the gap into the paths of the bands. This is the one entry of the page.
+// HTML. With the sixth argument "split" it returns { element, bands } for two columns. bands takes each side's
+// measures by array or lookup function and the width of the gap. It returns paths as bandsOf does.
 export function renderDiff(make, oldName, newName, oldText, newText, view) {
   if (view === "split") return splitView(make, oldName, newName, oldText, newText);
   return make("pre", { class: "diff" }, diffRows(oldName, newName, oldText, newText).map((row) => make("span", { class: row.kind }, row.text + "\n")));

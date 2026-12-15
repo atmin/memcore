@@ -203,9 +203,8 @@ func TestEmptyRootNamesImport(t *testing.T) {
 	}
 }
 
-// TestReviewPageWritesNothing checks that the review page only reads: the page fetches the review once, with no
-// method, and the body of pages.review holds no button, no form and no use of the clipboard. The page reaches the diff only through renderDiff, so a diff library
-// can replace diff.js. The test reads only the body of pages.review, so the buttons of the crumbs stay.
+// TestReviewPageWritesNothing checks the single review request, the read-only review page and the local comparison.
+// The comparison reaches diff.js only through renderDiff and holds its own view buttons.
 func TestReviewPageWritesNothing(t *testing.T) {
 	data, err := static.ReadFile("static/wiki.js")
 	if err != nil {
@@ -238,8 +237,101 @@ func TestReviewPageWritesNothing(t *testing.T) {
 	if !strings.Contains(js, `resp = await fetch("/-/api/review");`) {
 		t.Error("loadReview fetches the review with options")
 	}
-	if !strings.Contains(body, "renderDiff(el, w.old_name, w.new_name, w.old, w.new)") {
-		t.Error("pages.review renders no diff through renderDiff with el")
+	if !strings.Contains(body, "appendReviewChange(item, el, w)") || strings.Contains(body, "renderDiff(") || strings.Contains(body, "comparison(") {
+		t.Error("pages.review does not use appendReviewChange, or calls renderDiff or comparison itself")
+	}
+	// The helper lives before the browser IIFE, which Node imports without a DOM. The IIFE starts with a guard.
+	iife := strings.Index(js, "\n(function () {\n")
+	if iife < 0 || !strings.HasPrefix(js[iife:], "\n(function () {\n  if (typeof document === \"undefined\") return;\n") {
+		t.Fatal("the IIFE of wiki.js does not start with the guard for a missing document")
+	}
+	helper := js[:iife]
+	change := regexp.MustCompile(`(?ms)^export function appendReviewChange\(item, el, w\) \{.*?^\}`).FindString(helper)
+	if !strings.Contains(change, `for (const note of w.notes) item.append(el("p", { class: "muted" }, note));`) {
+		t.Error("appendReviewChange does not append the notes as text")
+	}
+	if !strings.Contains(change, "if (w.diff) item.append(comparison(el, w.old_name, w.new_name, w.old, w.new).element)") {
+		t.Error("appendReviewChange does not render the comparison only when the diff is available")
+	}
+	for _, want := range []string{
+		"export function comparison(el, oldName, newName, oldText, newText) {",
+		"export function viewFor(", "export function keyStep(", "export function nextBlock(", "export function shouldFocus(",
+		"export const SPLIT_MIN_WIDTH = 720;",
+		"renderDiff(", "fits(", "new ResizeObserver(", "document.fonts", "loadingdone", "document.createElementNS(", "scrollIntoView(",
+		`"Side by side"`, `"Unified"`, "aria-pressed", "dispose",
+	} {
+		if !strings.Contains(helper, want) {
+			t.Errorf("the helper of wiki.js holds no %s", want)
+		}
+	}
+	if !regexp.MustCompile(`import \{[^}]*\bfits\b[^}]*\} from "./tokens.js";`).MatchString(js) {
+		t.Error("wiki.js does not import fits from tokens.js")
+	}
+	// The helper may hold its view buttons and local listeners, and nothing that writes, sends or waits.
+	for _, bad := range []string{
+		"fetch(", "navigator.clipboard", "innerHTML", "outerHTML", "insertAdjacentHTML", "XMLHttpRequest", "sendBeacon", "WebSocket",
+		`"form"`, `"input"`, "method", "setTimeout", "setInterval", "requestAnimationFrame", "eval(", "new Function", "location.", "history.",
+	} {
+		if strings.Contains(helper, bad) {
+			t.Errorf("the helper of wiki.js holds %s", bad)
+		}
+	}
+	// Only the page creates SVG elements, in one place, with the namespace of SVG.
+	if n := strings.Count(js, "createElementNS("); n == 0 || n != strings.Count(js, "createElementNS(SVG_NS, ") ||
+		strings.Count(js, `const SVG_NS = "http://www.w3.org/2000/svg";`) != 1 || strings.Contains(js, `createElement("svg`) {
+		t.Error("wiki.js creates an SVG element other than through createElementNS(SVG_NS, ...), or has no single SVG_NS")
+	}
+}
+
+// TestComparisonStyles checks the rules of the style for the bands: the SVG fills the inner gap out of layout, the
+// outlines are thin and crisp, and each colour of an outline has a value in the light and in the dark theme.
+func TestComparisonStyles(t *testing.T) {
+	gap, ok := cssRule(t, ".cmp-gap")
+	if !ok || !regexp.MustCompile(`position:\s*relative`).MatchString(gap) {
+		t.Errorf(".cmp-gap is not a positioned box for the SVG: %s", gap)
+	}
+	svg, ok := cssRule(t, ".cmp-bands")
+	if !ok {
+		t.Fatal("wiki.css holds no rule for .cmp-bands")
+	}
+	for _, want := range []string{`position:\s*absolute`, `inset:\s*0`, `width:\s*100%`, `height:\s*100%`, `pointer-events:\s*none`} {
+		if !regexp.MustCompile(want).MatchString(svg) {
+			t.Errorf(".cmp-bands lacks %s: %s", want, svg)
+		}
+	}
+	data, err := static.ReadFile("static/wiki.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	css := string(data)
+	dark := strings.Index(css, "@media (prefers-color-scheme: dark)")
+	if dark < 0 {
+		t.Fatal("wiki.css holds no dark theme")
+	}
+	for _, kind := range []string{"add", "del", "change"} {
+		rule, ok := cssRule(t, ".cmp-band-"+kind)
+		if !ok {
+			t.Errorf("wiki.css holds no rule for .cmp-band-%s", kind)
+			continue
+		}
+		for _, want := range []string{`fill:\s*var\(--`, `stroke:\s*var\(--`, `stroke-width:\s*1px`, `vector-effect:\s*non-scaling-stroke`} {
+			if !regexp.MustCompile(want).MatchString(rule) {
+				t.Errorf(".cmp-band-%s lacks %s: %s", kind, want, rule)
+			}
+		}
+		// The variable of the outline is set in the light theme before the dark block, and again in it.
+		m := regexp.MustCompile(`stroke:\s*var\((--[a-z-]+)\)`).FindStringSubmatch(rule)
+		if m == nil {
+			continue
+		}
+		if !strings.Contains(css[:dark], m[1]+":") || !strings.Contains(css[dark:], m[1]+":") {
+			t.Errorf("the outline %s has no value in both themes", m[1])
+		}
+	}
+	for _, selector := range []string{".cmp-active", ".cmp-focus:focus-visible"} {
+		if _, ok := cssRule(t, selector); !ok && !strings.Contains(css, selector+",") && !strings.Contains(css, selector+" ") {
+			t.Errorf("wiki.css holds no rule for %s", selector)
+		}
 	}
 }
 

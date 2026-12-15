@@ -5,9 +5,211 @@
 // vendored scripts with defer, and nav.js holds its pure functions.
 import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
 import { renderDiff } from "./diff.js";
-import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MAX_LINES } from "./tokens.js";
+import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MAX_LINES, fits } from "./tokens.js";
+
+export const SPLIT_MIN_WIDTH = 720;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+export function viewFor({ fits, width, choice = "split" }) {
+  return fits && width >= SPLIT_MIN_WIDTH && choice === "split" ? "split" : "unified";
+}
+
+function hasModifiers(e) {
+  return e.ctrlKey || e.metaKey || e.altKey || e.shiftKey;
+}
+
+function hasSelection(selection) {
+  return selection && !selection.isCollapsed;
+}
+
+export function keyStep(e, selection) {
+  if (e.target !== e.currentTarget || e.defaultPrevented || e.isComposing || hasModifiers(e) || hasSelection(selection)) return 0;
+  if (e.key === "ArrowDown") return 1;
+  if (e.key === "ArrowUp") return -1;
+  return 0;
+}
+
+export function nextBlock(count, current, step) {
+  if (!count) return -1;
+  if (current === -1) return step > 0 ? 0 : count - 1;
+  return Math.max(0, Math.min(count - 1, current + step));
+}
+
+export function shouldFocus(e, selection) {
+  if (e.button !== 0 || e.defaultPrevented || hasModifiers(e) || hasSelection(selection)) return false;
+  return !e.target.closest?.("a, button, input, select, textarea, [contenteditable], [tabindex]:not(.cmp-focus)");
+}
+
+function measureAt(rows, offset) {
+  return (index) => {
+    const row = rows[index];
+    if (!row) return null;
+    const { top, bottom } = row.getBoundingClientRect();
+    return { top: top - offset, bottom: bottom - offset };
+  };
+}
+
+// mountSplit measures the two columns against the SVG and keeps the focus and active block local to the comparison.
+function mountSplit(content, { element, bands }) {
+  element.classList.add("cmp-focus");
+  element.setAttribute("tabindex", "0");
+  element.setAttribute("role", "group");
+  element.setAttribute("aria-label", "Side-by-side comparison");
+  const columns = [...element.querySelectorAll(".cmp-side")];
+  const sides = columns.map((col) => [...col.querySelectorAll(".cmp-line"), col.querySelector(".cmp-end")]);
+  const blocks = new Map();
+  for (const row of sides.flat()) {
+    const id = row.getAttribute("data-block");
+    if (id === null) continue;
+    const block = Number(id);
+    if (!blocks.has(block)) blocks.set(block, []);
+    blocks.get(block).push(row);
+  }
+  const gap = element.querySelector(".cmp-gap");
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "cmp-bands");
+  svg.setAttribute("aria-hidden", "true");
+  gap.append(svg);
+  content.replaceChildren(element);
+
+  const paths = new Map();
+  let active = -1;
+  let disposed = false;
+  function drawBands() {
+    if (disposed) return;
+    const { top, width, height } = svg.getBoundingClientRect();
+    paths.clear();
+    if (!Number.isFinite(top) || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      svg.removeAttribute("viewBox");
+      svg.replaceChildren();
+      return;
+    }
+    const [old, newer] = sides.map((rows) => measureAt(rows, top));
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    for (const { kind, block, d } of bands(old, newer, width)) {
+      const path = document.createElementNS(SVG_NS, "path");
+      path.setAttribute("class", `cmp-band cmp-band-${kind}`);
+      path.setAttribute("data-block", String(block));
+      path.setAttribute("d", d);
+      path.classList.toggle("cmp-active", active === block);
+      paths.set(block, path);
+    }
+    svg.replaceChildren(...paths.values());
+  }
+
+  function markBlock(block, selected) {
+    for (const row of blocks.get(block) || []) row.classList.toggle("cmp-active", selected);
+    paths.get(block)?.classList.toggle("cmp-active", selected);
+  }
+
+  function keydown(e) {
+    const step = keyStep(e, document.getSelection());
+    if (!step || !blocks.size) return;
+    e.preventDefault();
+    markBlock(active, false);
+    active = nextBlock(blocks.size, active, step);
+    markBlock(active, true);
+    blocks.get(active)[0].scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  function click(e) {
+    if (shouldFocus(e, document.getSelection())) element.focus({ preventScroll: true });
+  }
+
+  const geometry = new ResizeObserver(drawBands);
+  for (const column of columns) geometry.observe(column);
+  geometry.observe(gap);
+  const fonts = document.fonts;
+  fonts?.addEventListener("loadingdone", drawBands);
+  element.addEventListener("keydown", keydown);
+  element.addEventListener("click", click);
+  drawBands();
+
+  return () => {
+    disposed = true;
+    geometry.disconnect();
+    fonts?.removeEventListener("loadingdone", drawBands);
+    element.removeEventListener("keydown", keydown);
+    element.removeEventListener("click", click);
+  };
+}
+
+export function comparison(el, oldName, newName, oldText, newText) {
+  const bothFit = [oldText, newText].every((text) => {
+    const { linesFit, bytesFit } = fits(text);
+    return linesFit && bytesFit;
+  });
+  const side = el("button", { type: "button", "aria-pressed": "false", disabled: "" }, "Side by side");
+  const unified = el("button", { type: "button", "aria-pressed": "true" }, "Unified");
+  const controls = el("div", { class: "docbar cmp-controls" }, side, unified);
+  const content = el("div");
+  const element = el("div", { class: "cmp-comparison" }, controls, content);
+  const state = { fits: bothFit, width: 0, choice: "split" };
+  let view;
+  let disposeSplit;
+  let disposed = false;
+
+  function update() {
+    const next = viewFor(state);
+    side.disabled = !state.fits || !(state.width >= SPLIT_MIN_WIDTH);
+    if (next === view) return;
+    disposeSplit?.();
+    disposeSplit = undefined;
+    view = next;
+    side.setAttribute("aria-pressed", String(view === "split"));
+    unified.setAttribute("aria-pressed", String(view === "unified"));
+    if (view === "split") {
+      disposeSplit = mountSplit(content, renderDiff(el, oldName, newName, oldText, newText, "split"));
+    } else {
+      content.replaceChildren(renderDiff(el, oldName, newName, oldText, newText));
+    }
+  }
+
+  function chooseSplit() {
+    if (side.disabled) return;
+    state.choice = "split";
+    update();
+  }
+
+  function chooseUnified() {
+    state.choice = "unified";
+    update();
+  }
+
+  side.addEventListener("click", chooseSplit);
+  unified.addEventListener("click", chooseUnified);
+  let widthObserver;
+  if (state.fits && typeof ResizeObserver !== "undefined") {
+    widthObserver = new ResizeObserver(([entry]) => {
+      if (disposed) return;
+      state.width = entry.contentRect.width;
+      update();
+    });
+    // The controls span the comparison. A change of view leaves their size alone.
+    widthObserver.observe(controls);
+  } else {
+    update();
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    widthObserver?.disconnect();
+    disposeSplit?.();
+    side.removeEventListener("click", chooseSplit);
+    unified.removeEventListener("click", chooseUnified);
+  }
+
+  return { element, dispose };
+}
+
+export function appendReviewChange(item, el, w) {
+  for (const note of w.notes) item.append(el("p", { class: "muted" }, note));
+  if (w.diff) item.append(comparison(el, w.old_name, w.new_name, w.old, w.new).element);
+}
 
 (function () {
+  if (typeof document === "undefined") return;
   const main = document.getElementById("memcore.main");
 
   // el builds an element with attributes and children. A string child is text, never HTML.
@@ -838,8 +1040,7 @@ import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MA
     for (const w of waiting) {
       const item = el("section", { class: "held" }, el("h2", { class: "mono" }, w.header));
       if (w.path) item.append(el("p", {}, el("a", { class: "mono", href: schemeOf(w.path) }, w.path)));
-      for (const note of w.notes) item.append(el("p", { class: "muted" }, note));
-      if (w.diff) item.append(renderDiff(el, w.old_name, w.new_name, w.old, w.new));
+      appendReviewChange(item, el, w);
       item.append(el("p", {}, el("code", { class: "accept" }, acceptLine([w.version]))));
       box.push(item);
     }

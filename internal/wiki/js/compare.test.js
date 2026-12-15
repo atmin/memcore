@@ -565,3 +565,548 @@ test("split keeps the CR of a CRLF line in cmp-text", () => {
     assert.equal(textOf(find(rows[0], hasClass("cmp-text"))[0]), want, side);
   }
 });
+
+// ---- The comparison of the review page: wiki.js, step 3 ----
+//
+// wiki.js starts its browser IIFE with `if (typeof document === "undefined") return;`, so Node imports it, and the
+// import runs before any fake global exists. The tests below call the exported helpers of wiki.js: the pure ones
+// (viewFor, keyStep, nextBlock, shouldFocus) directly, and comparison(el, oldName, newName, oldText, newText) with a
+// small fake DOM. The fake covers only what the helper touches: a factory, listeners, classList, focus,
+// scrollIntoView, rectangles, single-class selectors and observers. The real layout, focus, sizes and disposal belong
+// to the browser check.
+const wiki = await import("../static/wiki.js");
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+test("viewFor shows Side by side only when both texts fit, the comparison is 720 px wide, and the person kept it", () => {
+  assert.equal(wiki.SPLIT_MIN_WIDTH, 720);
+  const v = (fit, width, choice) => wiki.viewFor({ fits: fit, width, choice });
+  assert.equal(v(true, 720, "split"), "split");
+  assert.equal(v(true, 719.9, "split"), "unified");
+  assert.equal(v(true, 2000, "unified"), "unified");
+  assert.equal(v(false, 2000, "split"), "unified");
+  assert.equal(v(true, 0, "split"), "unified");
+  assert.equal(v(true, NaN, "split"), "unified");
+  assert.equal(wiki.viewFor({ fits: true, width: 1000 }), "split", "the default is Side by side");
+});
+
+test("keyStep reads only a plain Up or Down on the focus target, and leaves selections and shortcuts alone", () => {
+  const target = {};
+  const ev = (key, more = {}) => ({ key, target, currentTarget: target, defaultPrevented: false, ...more });
+  const collapsed = { isCollapsed: true };
+  assert.equal(wiki.keyStep(ev("ArrowDown"), collapsed), 1);
+  assert.equal(wiki.keyStep(ev("ArrowUp"), collapsed), -1);
+  assert.equal(wiki.keyStep(ev("ArrowDown"), null), 1, "no selection object");
+  assert.equal(wiki.keyStep(ev("ArrowDown"), { isCollapsed: false }), 0, "a selection keeps its keys");
+  for (const mod of ["ctrlKey", "metaKey", "altKey", "shiftKey"]) assert.equal(wiki.keyStep(ev("ArrowDown", { [mod]: true }), collapsed), 0, mod);
+  assert.equal(wiki.keyStep(ev("ArrowDown", { defaultPrevented: true }), collapsed), 0);
+  assert.equal(wiki.keyStep(ev("ArrowDown", { isComposing: true }), collapsed), 0);
+  assert.equal(wiki.keyStep(ev("ArrowDown", { target: {} }), collapsed), 0, "a key from a child, such as a menu or a button");
+  for (const key of ["ArrowLeft", "PageDown", "Tab", "Enter", " ", "j", "F10", "ContextMenu"]) assert.equal(wiki.keyStep(ev(key), collapsed), 0, key);
+});
+
+test("nextBlock steps to the next or previous change and stops at the ends", () => {
+  assert.equal(wiki.nextBlock(0, -1, 1), -1);
+  assert.equal(wiki.nextBlock(3, -1, 1), 0);
+  assert.equal(wiki.nextBlock(3, -1, -1), 2);
+  assert.equal(wiki.nextBlock(3, 0, 1), 1);
+  assert.equal(wiki.nextBlock(3, 2, 1), 2);
+  assert.equal(wiki.nextBlock(3, 0, -1), 0);
+  assert.equal(wiki.nextBlock(3, 2, -1), 1);
+});
+
+test("shouldFocus focuses on a plain click, and never on a selection, a control or another button", () => {
+  const plain = { button: 0, defaultPrevented: false, target: { closest: () => null } };
+  assert.equal(wiki.shouldFocus(plain, { isCollapsed: true }), true);
+  assert.equal(wiki.shouldFocus(plain, null), true);
+  assert.equal(wiki.shouldFocus(plain, { isCollapsed: false }), false);
+  assert.equal(wiki.shouldFocus({ ...plain, button: 2 }, null), false);
+  assert.equal(wiki.shouldFocus({ ...plain, defaultPrevented: true }, null), false);
+  assert.equal(wiki.shouldFocus({ ...plain, target: { closest: () => ({}) } }, null), false);
+});
+
+// FakeEl is the one fake element. disabled maps to the attribute, as in a browser.
+class FakeEl {
+  constructor(tag, ns) {
+    Object.assign(this, { tag, ns: ns || null, attrs: {}, kids: [], parent: null, listeners: {}, focused: 0, scrolled: [] });
+    const self = this;
+    this.classList = {
+      contains: (c) => (self.attrs.class || "").split(" ").includes(c),
+      add: (...cs) => cs.forEach((c) => !self.classList.contains(c) && (self.attrs.class = ((self.attrs.class || "") + " " + c).trim())),
+      remove: (...cs) => (self.attrs.class = (self.attrs.class || "").split(" ").filter((c) => c && !cs.includes(c)).join(" ")),
+      toggle: (c, on) => (on ?? !self.classList.contains(c) ? self.classList.add(c) : self.classList.remove(c)),
+    };
+  }
+  get disabled() { return "disabled" in this.attrs; }
+  set disabled(v) { if (v) this.attrs.disabled = ""; else delete this.attrs.disabled; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  append(...kids) {
+    for (const k of kids.flat()) {
+      if (k === null || k === undefined) continue;
+      if (typeof k !== "string") k.parent = this;
+      this.kids.push(k);
+    }
+  }
+  replaceChildren(...kids) { this.kids = []; this.append(...kids); }
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
+  focus(opts) { this.focused++; this.focusOpts = opts; }
+  scrollIntoView(opts) { this.scrolled.push(opts); }
+  closest() { return null; }
+  // querySelectorAll supports a chain of single-class selectors: ".a" or ".a .b".
+  querySelectorAll(sel) {
+    const parts = sel.trim().split(/\s+/).map((p) => p.replace(/^\./, ""));
+    const all = find(this, (e) => e !== this);
+    const has = (e, c) => e.classList.contains(c);
+    return all.filter((e) => {
+      if (!has(e, parts[parts.length - 1])) return false;
+      let up = e.parent;
+      for (let i = parts.length - 2; i >= 0; i--) {
+        while (up && !has(up, parts[i])) up = up.parent;
+        if (!up) return false;
+        up = up.parent;
+      }
+      return true;
+    });
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  getBoundingClientRect() { return this.rectOf(this); }
+}
+
+// withEnv runs fn(env) with the fake globals of a browser, then removes them. env.top, width and height give the inner
+// gap, env.lh the height of a line, env.border the border of the gap. The fake rectangles of the lines follow them, so a
+// test changes the layout by changing env and firing an observer or the font event. A request or a timer throws.
+function withEnv(fn) {
+  const saved = new Map(["document", "ResizeObserver", "fetch", "setTimeout", "setInterval"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  const env = { top: 5, width: 30, height: 100, lh: 20, border: 2, lineReads: 0, selection: { isCollapsed: true }, observers: [], fonts: new Set() };
+  env.rectOf = (e) => {
+    const idx = Number(e.attrs["data-index"]);
+    if (e.tag === "svg") return { top: env.top, bottom: env.top + env.height, left: 0, width: env.width, height: env.height };
+    if (e.classList.contains("cmp-gap")) return { top: env.top, bottom: env.top + env.height, left: 0, width: env.width + env.border, height: env.height };
+    if (e.classList.contains("cmp-line")) {
+      env.lineReads++;
+      return { top: env.top + idx * env.lh, bottom: env.top + (idx + 1) * env.lh, width: 100, height: env.lh };
+    }
+    if (e.classList.contains("cmp-end")) return { top: env.top + idx * env.lh, bottom: env.top + idx * env.lh, width: 100, height: 0 };
+    return { top: 0, bottom: 0, left: 0, width: 0, height: 0 };
+  };
+  FakeEl.prototype.rectOf = env.rectOf;
+  class FakeRO {
+    constructor(cb) { this.cb = cb; this.targets = []; this.live = true; env.observers.push(this); }
+    observe(t) { this.targets.push(t); }
+    unobserve(t) { this.targets = this.targets.filter((x) => x !== t); }
+    disconnect() { this.live = false; this.targets = []; }
+  }
+  env.fire = (node, size = { width: 10, height: 10 }) => {
+    const hit = env.observers.filter((o) => o.live && o.targets.includes(node));
+    for (const o of hit) o.cb([{ target: node, contentRect: size }], o);
+    return hit.length;
+  };
+  env.live = () => env.observers.filter((o) => o.live);
+  env.fontEvent = () => [...env.fonts].forEach((f) => f());
+  const doc = {
+    createElementNS: (ns, tag) => new FakeEl(tag, ns),
+    getSelection: () => env.selection,
+    fonts: {
+      addEventListener: (type, fn) => type === "loadingdone" && env.fonts.add(fn),
+      removeEventListener: (type, fn) => type === "loadingdone" && env.fonts.delete(fn),
+    },
+  };
+  const set = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+  set("document", doc);
+  set("ResizeObserver", FakeRO);
+  set("fetch", () => { throw new Error("a request"); });
+  set("setTimeout", () => { throw new Error("a timer"); });
+  set("setInterval", () => { throw new Error("a timer"); });
+  try {
+    return fn(env);
+  } finally {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  }
+}
+
+// make is the factory of wiki.js, as el builds an element with setAttribute.
+function make(tag, attrs, ...kids) {
+  const e = new FakeEl(tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  e.append(...kids);
+  return e;
+}
+
+const SIX = ["a\nb\nc\nd\ne\n", "A\nb\nC\nd\nE\n"]; // three blocks, at the lines 0, 2 and 4.
+
+// mount returns the comparison of two texts, as wide as width, and the elements that the tests use.
+function mount(env, [o, n] = SIX, width = 1000) {
+  const r = wiki.comparison(make, "old.txt", "new.txt", o, n);
+  const controls = r.element.querySelector(".cmp-controls");
+  if (width !== null) env.fire(controls, { width, height: 400 });
+  const tree = {
+    ...r,
+    controls,
+    buttons: () => find(r.element, (e) => e.tag === "button"),
+    button: (label) => find(r.element, (e) => e.tag === "button" && textOf(e) === label)[0],
+    paths: () => find(r.element, (e) => e.tag === "path"),
+    rows: (cls) => find(r.element, (e) => hasClass("cmp-line")(e) && (!cls || hasClass(cls)(e))),
+    focus: () => find(r.element, hasClass("cmp-focus"))[0],
+    columns: () => find(r.element, (e) => hasClass("cmp-old-side")(e) || hasClass("cmp-new-side")(e)),
+    isSplit: () => find(r.element, hasClass("cmp")).length === 1,
+    isUnified: () => find(r.element, hasClass("diff")).length === 1 && find(r.element, hasClass("cmp")).length === 0,
+  };
+  return tree;
+}
+
+// fire runs the listeners of node for an event, as the browser does at its target.
+function fire(node, type, ev = {}) {
+  const e = { type, target: node, currentTarget: node, defaultPrevented: false, button: 0, preventDefault() { this.defaultPrevented = true; }, ...ev };
+  for (const fn of [...(node.listeners[type] || [])]) fn(e);
+  return e;
+}
+
+const pressed = (b) => b.attrs["aria-pressed"];
+
+for (const [name, change] of [
+  ["shows only notes when the body is unavailable", { diff: false, notes: ["The old body is unavailable.", "<b>Waiting for the body</b>"] }],
+  ["shows notes and a comparison when the body is readable", { diff: true, notes: ["It sets the executable flag."], old_name: "a", new_name: "b", old: "a\n", new: "b\n" }],
+]) {
+  test(`a review change ${name}`, () => {
+    withEnv((env) => {
+      const item = make("section");
+      wiki.appendReviewChange(item, make, change);
+      const notes = item.kids.slice(0, change.notes.length);
+      assert.deepEqual(notes.map((p) => [p.tag, p.kids]), change.notes.map((note) => ["p", [note]]));
+      const controls = item.querySelector(".cmp-controls");
+      const buttons = find(item, (node) => node.tag === "button");
+      if (change.diff) {
+        assert.ok(controls);
+        assert.deepEqual(buttons.map(textOf), ["Side by side", "Unified"]);
+        env.fire(controls, { width: 1000, height: 400 });
+        assert.equal(find(item, (node) => node.tag === "path").length, 1);
+      } else {
+        assert.equal(item.kids.length, change.notes.length);
+        assert.equal(controls, null);
+        assert.deepEqual(buttons, []);
+        assert.equal(env.observers.length, 0);
+      }
+    });
+  });
+}
+
+test("comparison returns an element and a disposer, with two local view buttons that name the shown view", () => {
+  withEnv((env) => {
+    const c = mount(env);
+    assert.deepEqual(Object.keys(c).filter((k) => ["element", "dispose"].includes(k)).sort(), ["dispose", "element"]);
+    assert.equal(typeof c.dispose, "function");
+    assert.deepEqual(c.buttons().map(textOf), ["Side by side", "Unified"]);
+    assert.ok(c.buttons().every((b) => b.attrs.type === "button"));
+    assert.deepEqual(c.buttons().map(pressed), ["true", "false"]);
+    assert.ok(c.isSplit());
+    assert.ok(!c.button("Side by side").disabled && !c.button("Unified").disabled);
+    assert.ok(find(c.element, (e) => ["form", "input", "a"].includes(e.tag)).length === 0);
+  });
+});
+
+test("a choice of view sends no request, switches at once, and the other button stays local", () => {
+  withEnv((env) => {
+    const c = mount(env);
+    fire(c.button("Unified"), "click");
+    assert.ok(c.isUnified());
+    assert.deepEqual(c.buttons().map(pressed), ["false", "true"]);
+    fire(c.button("Side by side"), "click");
+    assert.ok(c.isSplit());
+    assert.deepEqual(c.buttons().map(pressed), ["true", "false"]);
+  });
+});
+
+test("a text over either limit gets Unified only, with no split work and no observer", () => {
+  withEnv((env) => {
+    const lines = "a\n".repeat(10001);
+    const bytes = "x".repeat(262145) + "\n";
+    for (const [name, o, n] of [["old lines", lines, lines + "b\n"], ["new lines", "a\n", lines], ["old bytes", bytes, "y\n"], ["new bytes", "y\n", bytes]]) {
+      const c = mount(env, [o, n], null);
+      assert.ok(c.isUnified(), name);
+      assert.ok(c.button("Side by side").disabled, name);
+      assert.equal(pressed(c.button("Side by side")), "false", name);
+      assert.equal(pressed(c.button("Unified")), "true", name);
+      assert.equal(env.live().length, 0, name + ": no observer");
+      assert.equal(env.fonts.size, 0, name + ": no font listener");
+      assert.equal(find(c.element, (e) => e.tag === "svg").length, 0, name);
+      fire(c.button("Side by side"), "click");
+      assert.ok(c.isUnified(), name + ": a click on a disabled button does nothing");
+      c.dispose();
+    }
+  });
+});
+
+test("the width of the comparison decides: 720 px is the least for Side by side", () => {
+  withEnv((env) => {
+    const c = mount(env, SIX, 719);
+    assert.ok(c.isUnified());
+    assert.ok(c.button("Side by side").disabled);
+    assert.deepEqual(c.buttons().map(pressed), ["false", "true"]);
+    env.fire(c.controls, { width: 720, height: 400 });
+    assert.ok(c.isSplit());
+    assert.ok(!c.button("Side by side").disabled);
+    env.fire(c.controls, { width: 719.5, height: 400 });
+    assert.ok(c.isUnified());
+  });
+});
+
+test("a narrow resize shows Unified and a wide one restores the last local choice", () => {
+  withEnv((env) => {
+    // The default is Side by side.
+    const a = mount(env);
+    env.fire(a.controls, { width: 500, height: 400 });
+    assert.ok(a.isUnified());
+    env.fire(a.controls, { width: 1000, height: 400 });
+    assert.ok(a.isSplit());
+    // A choice of Unified at a wide width stays through a narrow and a wide resize.
+    const b = mount(env);
+    fire(b.button("Unified"), "click");
+    env.fire(b.controls, { width: 400, height: 400 });
+    env.fire(b.controls, { width: 1200, height: 400 });
+    assert.ok(b.isUnified());
+    assert.deepEqual(b.buttons().map(pressed), ["false", "true"]);
+    fire(b.button("Side by side"), "click");
+    assert.ok(b.isSplit());
+    // A choice of Unified while narrow is kept too.
+    const c = mount(env, SIX, 300);
+    fire(c.button("Unified"), "click");
+    env.fire(c.controls, { width: 900, height: 400 });
+    assert.ok(c.isUnified());
+  });
+});
+
+test("the bands are SVG paths in the gap, in the SVG namespace, from the measures relative to the SVG", () => {
+  withEnv((env) => {
+    const c = mount(env, ["a\nb\nc\n", "a\nB\nc\n"]);
+    const [svg] = find(c.element, (e) => e.tag === "svg");
+    assert.equal(svg.ns, SVG_NS);
+    assert.ok(hasClass("cmp-gap")(svg.parent), "the SVG sits in the gap");
+    assert.ok(hasClass("cmp-bands")(svg));
+    assert.equal(svg.attrs["aria-hidden"], "true");
+    // The SVG fills the inner gap by its style: its box is 30 wide, while the border box of the gap is 32.
+    assert.equal(svg.attrs.viewBox, "0 0 30 100");
+    assert.ok(!("width" in svg.attrs) && !("height" in svg.attrs), "the style sizes the SVG");
+    const [path] = c.paths();
+    assert.equal(c.paths().length, 1);
+    assert.equal(path.ns, SVG_NS);
+    assert.equal(path.parent, svg);
+    assert.equal(path.attrs.d, "M0 20C15 20 15 20 30 20L30 40C15 40 15 40 0 40Z");
+    assert.ok(hasClass("cmp-band")(path) && hasClass("cmp-band-change")(path));
+    assert.equal(path.attrs["data-block"], "0");
+  });
+});
+
+test("the band for a small change measures only its boundaries in a large comparison", () => {
+  withEnv((env) => {
+    const kept = "same\n".repeat(4999);
+    env.height = 10000 * env.lh;
+    const c = mount(env, [kept + "old\n" + kept, kept + "new\n" + kept]);
+    assert.equal(c.paths().length, 1);
+    assert.ok(env.lineReads <= 4, `read ${env.lineReads} line rectangles`);
+    env.lineReads = 0;
+    env.fontEvent();
+    assert.equal(c.paths().length, 1);
+    assert.ok(env.lineReads <= 4, `read ${env.lineReads} line rectangles after fonts loaded`);
+    c.dispose();
+  });
+});
+
+test("the bands taper for an addition and a removal, and no path is made from a box with no size", () => {
+  withEnv((env) => {
+    const add = mount(env, ["a\nc\n", "a\nb\nc\n"]);
+    assert.equal(add.paths()[0].attrs.d, "M0 20C15 20 15 20 30 20L30 40C15 40 15 20 0 20Z");
+    assert.ok(hasClass("cmp-band-add")(add.paths()[0]));
+    const del = mount(env, ["a\nb\nc\n", "a\nc\n"]);
+    assert.ok(hasClass("cmp-band-del")(del.paths()[0]));
+    // A box that is hidden has no width: no path, and then paths when it has a size.
+    env.width = 0;
+    env.height = 0;
+    const hidden = mount(env, SIX);
+    assert.equal(hidden.paths().length, 0);
+    env.width = 30;
+    env.height = 100;
+    env.fire(hidden.columns()[0]);
+    assert.equal(hidden.paths().length, 3);
+  });
+});
+
+test("the bands follow a resize of a column, and late fonts, and a redirect through a hidden view leaves no stale SVG", () => {
+  withEnv((env) => {
+    const c = mount(env, ["a\nb\nc\n", "a\nB\nc\n"]);
+    const d = () => c.paths().map((p) => p.attrs.d);
+    assert.deepEqual(d(), ["M0 20C15 20 15 20 30 20L30 40C15 40 15 40 0 40Z"]);
+    // Wrapping changes the heights: both columns are observed.
+    env.lh = 30;
+    assert.ok(env.fire(c.columns()[0]) >= 1, "the old column is observed");
+    assert.deepEqual(d(), ["M0 30C15 30 15 30 30 30L30 60C15 60 15 60 0 60Z"]);
+    env.lh = 40;
+    assert.ok(env.fire(c.columns()[1]) >= 1, "the new column is observed");
+    assert.deepEqual(d(), ["M0 40C15 40 15 40 30 40L30 80C15 80 15 80 0 80Z"]);
+    // A font that loads late.
+    env.lh = 20;
+    assert.equal(env.fonts.size, 1);
+    env.fontEvent();
+    assert.deepEqual(d(), ["M0 20C15 20 15 20 30 20L30 40C15 40 15 40 0 40Z"]);
+    // The gap changes its width: the viewBox and the path follow.
+    env.width = 50;
+    env.fontEvent();
+    assert.equal(find(c.element, (e) => e.tag === "svg")[0].attrs.viewBox, "0 0 50 100");
+    assert.equal(d()[0], "M0 20C25 20 25 20 50 20L50 40C25 40 25 40 0 40Z");
+    // Hidden, then shown: a redirect through a hidden view.
+    env.width = 0;
+    env.height = 0;
+    env.fire(c.columns()[0], { width: 0, height: 0 });
+    assert.deepEqual(d(), []);
+    env.width = 30;
+    env.height = 100;
+    env.fire(c.columns()[0]);
+    assert.deepEqual(d(), ["M0 20C15 20 15 20 30 20L30 40C15 40 15 40 0 40Z"]);
+  });
+});
+
+test("a switch of view releases the observers and the font listener of the split view, and dispose releases the rest", () => {
+  withEnv((env) => {
+    const c = mount(env);
+    const splitObservers = env.live().filter((o) => !o.targets.includes(c.controls));
+    assert.ok(splitObservers.length >= 1);
+    assert.equal(env.fonts.size, 1);
+    fire(c.button("Unified"), "click");
+    assert.ok(splitObservers.every((o) => !o.live), "the observers of the columns are disconnected");
+    assert.equal(env.fonts.size, 0);
+    assert.equal(env.live().length, 1, "only the observer of the width stays");
+    assert.ok(env.live()[0].targets.includes(c.controls));
+    fire(c.button("Side by side"), "click");
+    assert.equal(env.fonts.size, 1, "one font listener, not two");
+    assert.ok(env.live().length >= 2);
+    // A narrow resize leaves the split view in the same way.
+    env.fire(c.controls, { width: 300, height: 400 });
+    assert.equal(env.fonts.size, 0);
+    assert.equal(env.live().length, 1);
+    env.fire(c.controls, { width: 1000, height: 400 });
+    assert.equal(env.fonts.size, 1);
+    const kept = c.paths().map((p) => p.attrs.d);
+    c.dispose();
+    assert.equal(env.live().length, 0, "every observer is disconnected");
+    assert.equal(env.fonts.size, 0);
+    assert.equal(c.focus().listeners.keydown.length + c.focus().listeners.click.length, 0, "the handlers are removed");
+    // A stale callback after the disposer changes nothing, and does not throw.
+    for (const o of env.observers) o.cb([{ target: c.controls, contentRect: { width: 300, height: 400 } }], o);
+    assert.deepEqual(c.paths().map((p) => p.attrs.d), kept);
+    assert.ok(c.isSplit());
+    c.dispose();
+  });
+});
+
+test("a click on the comparison focuses its labelled target, and hijacks no selection", () => {
+  withEnv((env) => {
+    const c = mount(env);
+    const f = c.focus();
+    assert.equal(f.attrs.tabindex, "0");
+    assert.equal(f.attrs.role, "group");
+    assert.ok((f.attrs["aria-label"] || "").length > 0, "an accessible name");
+    const row = c.rows("cmp-old")[0];
+    const e = fire(f, "click", { target: row });
+    assert.equal(f.focused, 1);
+    assert.equal(e.defaultPrevented, false, "the click keeps its default");
+    env.selection = { isCollapsed: false };
+    fire(f, "click", { target: row });
+    assert.equal(f.focused, 1, "a selection keeps the focus where it is");
+    env.selection = { isCollapsed: true };
+    fire(f, "click", { target: row, button: 2 });
+    assert.equal(f.focused, 1);
+  });
+});
+
+test("Up and Down visit the changed blocks, select the active one, and scroll it into view", () => {
+  withEnv((env) => {
+    const c = mount(env);
+    const f = c.focus();
+    const active = () => c.rows().filter(hasClass("cmp-active")).map((r) => (hasClass("cmp-old")(r) ? "old" : "new") + r.attrs["data-index"]).sort();
+    const activeBand = () => c.paths().filter(hasClass("cmp-active")).map((p) => p.attrs["data-block"]);
+    assert.deepEqual(active(), [], "nothing is active before a key");
+    const steps = [["ArrowDown", 0], ["ArrowDown", 1], ["ArrowDown", 2], ["ArrowDown", 2], ["ArrowUp", 1], ["ArrowUp", 0], ["ArrowUp", 0]];
+    for (const [key, block] of steps) {
+      const e = fire(f, "keydown", { key });
+      assert.equal(e.defaultPrevented, true, key + " is handled");
+      assert.deepEqual(active(), [`new${block * 2}`, `old${block * 2}`], key + " selects block " + block);
+      assert.deepEqual(activeBand(), [String(block)], "the band of the block is selected");
+    }
+    // The first row of the changed block scrolls into view, nearest, never centred over the page.
+    const scrolled = c.rows().filter((r) => r.scrolled.length);
+    assert.ok(scrolled.length >= 1);
+    assert.ok(scrolled.every((r) => r.scrolled.every((o) => o && o.block === "nearest")));
+    const last = c.rows("cmp-old").find((r) => r.attrs["data-index"] === "0");
+    assert.ok(last.scrolled.length >= 1, "the old row of the first block scrolled");
+    // A resize keeps the active block, and a fresh path carries it.
+    env.lh = 30;
+    env.fire(c.columns()[0]);
+    assert.deepEqual(activeBand(), ["0"]);
+  });
+});
+
+test("keys with a modifier, a selection or another target keep their default, and a key in Unified does nothing", () => {
+  withEnv((env) => {
+    const c = mount(env);
+    const f = c.focus();
+    const quiet = (ev) => {
+      const e = fire(f, "keydown", ev);
+      assert.equal(e.defaultPrevented, false, JSON.stringify(Object.keys(ev)));
+    };
+    quiet({ key: "ArrowDown", ctrlKey: true });
+    quiet({ key: "ArrowDown", metaKey: true });
+    quiet({ key: "ArrowDown", altKey: true });
+    quiet({ key: "ArrowDown", shiftKey: true });
+    quiet({ key: "ArrowDown", target: make("button") });
+    quiet({ key: "ArrowLeft" });
+    quiet({ key: "Tab" });
+    quiet({ key: "ContextMenu" });
+    env.selection = { isCollapsed: false };
+    quiet({ key: "ArrowDown" });
+    assert.deepEqual(c.rows().filter(hasClass("cmp-active")), []);
+    env.selection = { isCollapsed: true };
+    fire(c.button("Unified"), "click");
+    assert.equal(c.focus(), undefined, "the focus target is part of the split view");
+  });
+});
+
+test("each comparison keeps its own active block, observers and choice", () => {
+  withEnv((env) => {
+    const one = mount(env);
+    const two = mount(env, ["x\ny\nz\n", "X\ny\nZ\n"]);
+    fire(one.focus(), "keydown", { key: "ArrowDown" });
+    fire(one.focus(), "keydown", { key: "ArrowDown" });
+    fire(two.focus(), "keydown", { key: "ArrowDown" });
+    const idx = (c) => c.rows("cmp-old").filter(hasClass("cmp-active")).map((r) => r.attrs["data-index"]);
+    assert.deepEqual(idx(one), ["2"]);
+    assert.deepEqual(idx(two), ["0"]);
+    fire(one.button("Unified"), "click");
+    assert.ok(two.isSplit());
+    env.fire(two.controls, { width: 300, height: 400 });
+    assert.ok(two.isUnified());
+    assert.ok(one.isUnified());
+    one.dispose();
+    assert.ok(env.live().some((o) => o.targets.includes(two.controls)), "the other comparison keeps its observer");
+    two.dispose();
+    assert.equal(env.live().length, 0);
+  });
+});
+
+test("equal texts and hostile names give a comparison with no band and no markup", () => {
+  withEnv((env) => {
+    const same = mount(env, ["a\nb\n", "a\nb\n"]);
+    assert.equal(same.paths().length, 0);
+    fire(same.focus(), "keydown", { key: "ArrowDown" });
+    assert.deepEqual(same.rows().filter(hasClass("cmp-active")), []);
+    const r = wiki.comparison(make, "</pre><img src=x onerror=alert(1)>", "<b>", "<script>1</script>\n", "<i>2</i>\n");
+    env.fire(r.element.querySelector(".cmp-controls"), { width: 1000, height: 400 });
+    const walk = (n) => {
+      if (typeof n === "string") return;
+      assert.ok(["div", "span", "button", "svg", "path", "pre"].includes(n.tag), "only harmless tags: " + n.tag);
+      n.kids.forEach(walk);
+    };
+    walk(r.element);
+    r.dispose();
+  });
+});
