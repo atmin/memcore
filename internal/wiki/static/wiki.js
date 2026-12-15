@@ -6,6 +6,8 @@
 import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
 import { renderDiff } from "./diff.js";
 import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MAX_LINES, fits } from "./tokens.js";
+import { historyOf, historyRoute, historyLookup, historyPathResult } from "./history.js";
+import { mountHistory, readHistory } from "./history-view.js";
 
 export const SPLIT_MIN_WIDTH = 720;
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -436,8 +438,7 @@ export function appendReviewChange(item, el, w) {
     return box;
   }
 
-  // loadPage asks the server for the content at the path p. It returns { page }, or { error } with the cause as
-  // the page shows it.
+  // loadPage asks for the content at p. The response includes its HTTP status and the page or a message.
   async function loadPage(p) {
     let resp;
     try {
@@ -445,9 +446,9 @@ export function appendReviewChange(item, el, w) {
     } catch (e) {
       return { error: "The wiki does not answer: memcore ui starts it." };
     }
-    if (resp.status === 404) return { error: `No document and no folder at ${p}.` };
-    if (!resp.ok) return { error: `The wiki failed: ${await resp.text()}` };
-    return { page: await resp.json() };
+    if (resp.status === 404) return { status: 404, error: `No document and no folder at ${p}.` };
+    if (!resp.ok) return { status: resp.status, error: `The wiki failed: ${await resp.text()}` };
+    return { status: resp.status, page: await resp.json() };
   }
 
   // nodesOf returns the nodes of a tree for the lines of a folder.
@@ -859,23 +860,51 @@ export function appendReviewChange(item, el, w) {
     main.replaceChildren(el("p", { class: "muted" }, text));
   }
 
+  function historyCrumb(href) {
+    document.getElementById("memcore.crumbs").append(el("a", { class: "history-crumb", href }, "History"));
+  }
+
+  function loadPathHistory(p) {
+    return readHistory("?path=" + encodeURIComponent(p)).then(historyPathResult);
+  }
+
+  async function appendHistoryMatches(loading) {
+    const box = el("section", { class: "history-matches", hidden: "" });
+    main.append(box);
+    const { docs, error } = await loading;
+    if (!box.isConnected) return;
+    if (error) {
+      box.append(el("p", { class: "muted", role: "status" }, error));
+      box.hidden = false;
+      return;
+    }
+    if (!docs.length) return;
+    box.append(el("h2", {}, "History at this path"), el("ul", { class: "lines" },
+      docs.map((id) => el("li", {}, el("a", { href: historyOf("doc", id) }, "doc:" + id)))));
+    box.hidden = false;
+  }
+
   async function showPath(p) {
     permalink(schemeOf(p));
     document.title = p ? p + " - memcore" : "memcore";
-    const { page, error } = await loadPage(p);
+    const { status, page, error } = await loadPage(p);
     if (error) {
       crumbs(p, false);
       fail(error);
+      if (historyLookup(status)) appendHistoryMatches(loadPathHistory(p));
       return;
     }
     if (page.kind === "folder") {
       crumbs(p, false);
       moreCrumb(page);
+      historyCrumb(historyOf("scope", page.path));
       main.replaceChildren(renderFolder(page));
       return;
     }
     crumbs(p, true);
     current = { p, page, wrap: false };
+    if (page.doc_id) historyCrumb(historyOf("doc", page.doc_id));
+    else if (historyLookup(status, page)) current.historyMatches = loadPathHistory(p);
     renderView();
   }
 
@@ -891,6 +920,7 @@ export function appendReviewChange(item, el, w) {
     if (view === null) {
       if (isMarkdown(p)) main.replaceChildren(renderDocument(page.text || ""));
       else main.replaceChildren(el("pre", { class: "source" }, page.text || ""));
+      if (current.historyMatches) appendHistoryMatches(current.historyMatches);
       reveal();
       return;
     }
@@ -905,6 +935,7 @@ export function appendReviewChange(item, el, w) {
       copyButton(page.raw, "The copy failed: select the text in Source, and copy it with the keys.")
     );
     main.replaceChildren(bar, body);
+    if (current.historyMatches) appendHistoryMatches(current.historyMatches);
     reveal();
   }
 
@@ -1067,6 +1098,10 @@ export function appendReviewChange(item, el, w) {
     window.addEventListener("popstate", () => {
       if (current) renderView();
     });
+    if (historyRoute(location.pathname)) {
+      mountHistory({ el, main, crumbs, permalink, comparison, reveal });
+      return;
+    }
     const p = pathOf(location.pathname);
     if (p === "-" || p.startsWith("-/")) {
       const name = p.slice(2);

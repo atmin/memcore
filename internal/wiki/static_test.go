@@ -104,16 +104,24 @@ func TestNoInlineScript(t *testing.T) {
 	if strings.Contains(string(js), "eval(") || strings.Contains(string(js), "new Function") {
 		t.Error("wiki.js evaluates text as code")
 	}
-	// tokens.js and diff.js turn text into elements only through the factory that wiki.js passes, and each run is text.
-	for _, name := range []string{"tokens.js", "diff.js"} {
+	// These modules receive a factory from the page. Each run enters it as text.
+	unsafeSinks := []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"}
+	stringTimer := regexp.MustCompile(`\b(setTimeout|setInterval|setImmediate)\s*\(\s*["'\x60]`)
+	for _, name := range []string{"tokens.js", "diff.js", "history.js", "history-view.js"} {
 		module, err := static.ReadFile("static/" + name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"} {
+		for _, bad := range unsafeSinks {
 			if strings.Contains(string(module), bad) {
 				t.Errorf("%s holds %s", name, bad)
 			}
+		}
+		if loc := stringTimer.Find(module); loc != nil {
+			t.Errorf("%s holds %q", name, loc)
+		}
+		if name == "history-view.js" {
+			continue
 		}
 		if regexp.MustCompile(`\b(document|window)\.\w|createElement`).Match(module) {
 			t.Errorf("%s uses the DOM", name)
@@ -121,7 +129,6 @@ func TestNoInlineScript(t *testing.T) {
 		// Reaching the DOM through another global, or running a string as code, is the same break.
 		for _, bad := range []*regexp.Regexp{
 			regexp.MustCompile(`\b(globalThis|self|top|parent|frames)\s*(\.\s*document\b|\[\s*["'\x60]document["'\x60]\s*\])`),
-			regexp.MustCompile(`\b(setTimeout|setInterval|setImmediate)\s*\(\s*["'\x60]`),
 		} {
 			if loc := bad.Find(module); loc != nil {
 				t.Errorf("%s holds %q", name, loc)
@@ -156,6 +163,8 @@ func TestLinksKeepScheme(t *testing.T) {
 		`window.open(to, "_blank", "noopener");`,
 		`el("a", { href: rawOf(p) }, "Raw")`,
 		`el("a", { href: httpHref(rawOf(p)), download: p.slice(p.lastIndexOf("/") + 1) }, "Download")`,
+		`historyOf("scope", page.path)`,
+		`historyOf("doc", page.doc_id)`,
 	} {
 		if !strings.Contains(string(js), want) {
 			t.Errorf("wiki.js holds no %s", want)
@@ -181,6 +190,30 @@ func TestLinksKeepScheme(t *testing.T) {
 	}
 	if strings.Contains(string(js), "href: hrefOf(") {
 		t.Error("wiki.js writes a link with an HTTP address")
+	}
+	historyView, err := static.ReadFile("static/history-view.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hv := string(historyView)
+	for _, want := range []string{
+		`titlePath.href = schemeOf(path);`,
+		`const href = historyOf("doc", row.doc_id);`,
+		`permalink(historyOf("version", row.version_id));`,
+	} {
+		if !strings.Contains(hv, want) {
+			t.Errorf("history-view.js holds no %s", want)
+		}
+	}
+	open := strings.Index(hv, "function openDocument(")
+	if open < 0 {
+		t.Fatal("history-view.js holds no openDocument")
+	}
+	guard := strings.Index(hv[open:], `if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;`)
+	pause := strings.Index(hv[open:], "e.preventDefault();")
+	convert := strings.Index(hv[open:], "httpHref(href)")
+	if guard < 0 || pause <= guard || convert <= pause {
+		t.Error("openDocument must keep modified clicks and convert the scheme link only for navigation")
 	}
 }
 
@@ -272,7 +305,11 @@ func TestReviewPageWritesNothing(t *testing.T) {
 		"fetch(", "navigator.clipboard", "innerHTML", "outerHTML", "insertAdjacentHTML", "XMLHttpRequest", "sendBeacon", "WebSocket",
 		`"form"`, `"input"`, "method", "setTimeout", "setInterval", "requestAnimationFrame", "eval(", "new Function", "location.", "history.",
 	} {
-		if strings.Contains(helper, bad) {
+		check := helper
+		if bad == "history." {
+			check = strings.Replace(check, `from "./history.js";`, "", 1)
+		}
+		if strings.Contains(check, bad) {
 			t.Errorf("the helper of wiki.js holds %s", bad)
 		}
 	}
@@ -280,6 +317,25 @@ func TestReviewPageWritesNothing(t *testing.T) {
 	if n := strings.Count(js, "createElementNS("); n == 0 || n != strings.Count(js, "createElementNS(SVG_NS, ") ||
 		strings.Count(js, `const SVG_NS = "http://www.w3.org/2000/svg";`) != 1 || strings.Contains(js, `createElement("svg`) {
 		t.Error("wiki.js creates an SVG element other than through createElementNS(SVG_NS, ...), or has no single SVG_NS")
+	}
+}
+
+func TestHistoryHeaderStyles(t *testing.T) {
+	crumbs, ok := cssRule(t, ".bar:has(.history-crumb) .crumbs, body:has(.history-page) .crumbs")
+	if !ok || !regexp.MustCompile(`max-height:\s*44px`).MatchString(crumbs) || !regexp.MustCompile(`overflow:\s*auto`).MatchString(crumbs) {
+		t.Errorf("history breadcrumbs do not scroll within the header: %s", crumbs)
+	}
+	css, err := static.ReadFile("static/wiki.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := regexp.QuoteMeta(".bar:has(.history-crumb), body:has(.history-page) .bar")
+	if regexp.MustCompile(selector + `\s*\{[^}]*\bheight:\s*auto`).Match(css) {
+		t.Error("the mobile history header can grow beyond its normal height")
+	}
+	review, ok := cssRule(t, ".review")
+	if !ok || !regexp.MustCompile(`white-space:\s*nowrap`).MatchString(review) {
+		t.Errorf("Review and its count can wrap: %s", review)
 	}
 }
 

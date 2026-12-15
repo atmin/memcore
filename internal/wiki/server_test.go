@@ -619,7 +619,7 @@ func TestHistoryAPI(t *testing.T) {
 	for _, target := range []string{
 		"/-/unknown", list + "/", list + "/./version?id=" + id, list + "//version", "/-//api/history?scope=",
 		"/-/api/./history?scope=", "/-/api/history/../page", "/-/api%2fhistory?scope=", detail + "/other",
-		"/-/history/unknown", "/-/history/scope/../scope", "/-/history//scope", "/-/history/scope/x%2Fy",
+		"/-/history/unknown", "/-/history/scope/", "/-/history/scope/../scope", "/-/history//scope", "/-/history/scope/x%2Fy",
 		"/-/history/scope/%2E%2e", "/-/history/doc/abc", "/-/history/version/" + id + "/",
 	} {
 		w := get(t, s, target)
