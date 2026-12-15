@@ -7,6 +7,7 @@ The docs use each term below with one meaning only.
 - **you**: the person whose memory it is. Skills, which address the agent, call you "the person".
 - **store**: the SQLite database of memcore on one machine, `memory.db` in `~/.memcore` or in `$MEMCORE_HOME`. It holds every document and every version of it.
 - **level**: a place in the tree of the store that mirrors a directory, such as the root, `work/` or `work/shop/`. A folder whose name would collide with a kind gets a `+` in front, as `+bin/` for `~/bin`.
+- A **scope** is the level or folder whose changes a history list shows. A level can include its child levels.
 - **path**: the chain of levels from one level up to the root. An agent loads its path.
 - **document**: any file that memcore stores at a level. It is a memory, a plan, a note, a skill, a script, a conventions file or a glossary.
 - **kind**: the type of a document. The name of its folder or file gives the kind.

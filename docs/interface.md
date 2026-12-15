@@ -10,7 +10,10 @@ Each document has versions, and the head is the version that no other version re
 | --- | --- | --- |
 | read | `orient` | Shows the voice, then the indexes from the working directory up to the root. At each level it prints the memories, skills, scripts, conventions and glossary, and the plans and notes as counts. It prints no sibling level. Before the indexes, it lists the commands of memcore with one sentence each. With a bucket, it adds one line when the oldest undelivered version is over an hour old. |
 | | `show <path or name>` | Prints a document by its path, a memory also by its name, or an index. `show <path>@<version>` prints an old version, and `show doc:<id>` names a document by its id. It prints a skill as you accepted it. It prints each head of a document in conflict. `show session:<id>` prints a transcript of the archive. A path also takes a leading slash or the scheme `memcore`. See **Addresses of show** below. |
-| | `history <path or name> [<version>]` | Lists the versions of a document, or of a memory by its name, the newest first, with what each changed. With a version, it prints the changed lines of that version. |
+| | `history <path or name> [<version>]` | Lists the versions of a document and what each changed. With a version, `history` prints its changed lines. |
+| | `history doc:<id> [<version>]` | Gives the same history by document id, which follows the document through moves. |
+| | `history [--recursive] [--since Nd] <scope>` | Lists changes to a level or folder. See **History** below. |
+| | `history --version <id>` | Prints the changed lines of a version by its full id or a unique prefix. |
 | | `search [--memory \| --transcripts] <words>` | Prints the best 20 documents that hold every word, then the best 20 lines of the transcripts. `--memory` prints only the documents, and `--transcripts` only the lines. See [Transcripts](transcripts.md) and [The search of the documents](#the-search-of-the-documents). |
 | | `help [<command>]` | Shows the input of a command, with one valid example. `memcore <command> --help` does the same. |
 | | `version` | Prints the version of memcore, and the commit that it was built from when the build records one. A build from source prints `dev` as its version. |
@@ -54,7 +57,15 @@ A link decodes its escapes once, as these examples show:
 
 Each form takes a version, as `/work/shop/notes/example.md@<version>`. A name that ends in `@` and hex stays a name while a document holds that name. The root and a folder name no document. `show README.md` prints the index of the root. `show <level>/README.md` prints the index of a level, and `show <topic folder>/README.md` the index of a topic folder.
 
-An argument that starts with `memcore:` is always a link. So a path whose first folder starts with `memcore:` needs a leading slash. `doc:<id>` and `session:<id>` take no slash and no scheme. `history` and the write commands take a path from the root, with no slash and no scheme. `history`, `revise` and `forget` also take the name of a memory. `ui` takes all three forms, as [Wiki](wiki.md) describes.
+An argument that starts with `memcore:` is always a link. So a path whose first folder starts with `memcore:` needs a leading slash. `doc:<id>` and `session:<id>` take no slash and no scheme. A document path for `history` or a write command starts at the root of the store. Give it without a leading slash or scheme. `history`, `revise` and `forget` also take the name of a memory. `ui` takes all three forms, as [Wiki](wiki.md) describes.
+
+**History.** `history .` lists changes to the level of the working directory. Outside home, `.` names the root. `history /` names the root from any directory. Give a trailing slash for a named level or folder, as in `history work/` or `history /work/notes/`.
+
+A level includes every kind and topic folder at that level. Use `--recursive` to include child levels. A folder includes its documents and nested folders. A move appears in the scopes of both paths. A valid scope can have no changes.
+
+Use `--since 7d` to include changes at or after the time seven 24-hour days before the call. The number of days must be positive. The CLI prints times in UTC.
+
+Use `history --version <id>` to open a unified diff by version id. A prefix needs at least six lower-case hex characters and must fit one version in the whole store. See [Store](store.md#history) for how the lists order changes and report missing parents.
 
 **The wiki.** `memcore ui` opens the wiki, a local page that shows the store in the default browser. The resident memcore serves it. It only reads, so it changes no document. `ui --stop` stops the resident memcore, and `ui --install` registers the scheme `memcore`. See [Wiki](wiki.md).
 

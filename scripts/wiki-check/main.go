@@ -2,14 +2,16 @@
 // of Go runs a browser, so a person checks that the page runs no script of a document, loads no remote image, and
 // opens the right page for a relative link, a [[name]] link and a link of the scheme memcore. The person also checks
 // a script as text, the menus of the crumbs and the box of Cmd+K. Last, the person checks the highlighted code, the
-// views of a document, the anchors of headings, the raw text and both views of Review.
+// views of a document, the anchors of headings, the raw text, both views of Review and the history of a scope.
 //
 //	go run ./scripts/wiki-check
 //
 // The check writes a fixture into a temporary store. A second temporary store supplies the version of missing.sh.
 // The check ingests the version alone to model a body that has not arrived. It serves the fixture on a free port
 // of 127.0.0.1 until Ctrl-C, and prints the address and the checks. It reads and writes nothing of the person's
-// store. No test runs this command, and memcore never calls it.
+// store. The printed commands build the CLI into the temporary folder and run it with isolated HOME and MEMCORE_HOME.
+// The mark serve.stopped in the temporary store prevents a CLI check from starting a resident memcore.
+// No test runs this command, and memcore never calls it.
 package main
 
 import (
@@ -256,6 +258,65 @@ func acceptedScripts(st *sqlstore.Store) error {
 	return nil
 }
 
+const releaseChecks = `---
+description: "Read when you verify a release."
+type: project
+---
+
+# Release checks
+
+Build from a clean checkout.
+Run the smoke test against staging.
+Keep the logs from the failed run.
+Copy the staging report to the old tracker.
+Record the version and the build hash.
+Read the release notes before tagging.
+`
+
+const revisedReleaseChecks = `---
+description: "Read when you verify a release."
+type: project
+---
+
+# Release checks
+
+Build from a clean checkout.
+Run the smoke test against a disposable store.
+Keep the logs from the failed run.
+Record the version and the build hash.
+Check that the released binary can open an older store.
+Read the release notes before tagging.
+`
+
+// historyFixture leaves the newest version at work so the history of work opens on a short diff.
+func historyFixture(st *sqlstore.Store) (sqlstore.Version, error) {
+	first, err := st.Write(sqlstore.Change{Level: "work/app", Kind: "memory", Name: "release-checks", Body: []byte(releaseChecks), Reason: "Record the checks for app releases."})
+	if err != nil {
+		return sqlstore.Version{}, fmt.Errorf("write the release checks: %w", err)
+	}
+	moved, err := st.Write(sqlstore.Change{Parents: []string{first.ID}, Level: "work", Kind: first.Kind, Name: first.Name, Body: []byte(releaseChecks), Reason: "Use the same checks for every project under work."})
+	if err != nil {
+		return sqlstore.Version{}, fmt.Errorf("move the release checks: %w", err)
+	}
+	plan, err := st.Write(sqlstore.Change{Level: "work", Kind: "plan", Name: "staging-rollout", Body: []byte("---\ndescription: Read when you stage a release.\n---\n\n# Staging rollout\n\nRun the smoke test before tagging the release.\n"), Reason: "Plan the first staging rollout."})
+	if err != nil {
+		return sqlstore.Version{}, fmt.Errorf("write the staging plan: %w", err)
+	}
+	if _, err := st.Write(sqlstore.Change{Parents: []string{plan.ID}, Level: plan.Level, Kind: plan.Kind, Name: plan.Name, Forgotten: true, Reason: "The release checks replace this plan."}); err != nil {
+		return sqlstore.Version{}, fmt.Errorf("forget the staging plan: %w", err)
+	}
+	revised, err := st.Write(sqlstore.Change{Parents: []string{moved.ID}, Level: moved.Level, Kind: moved.Kind, Name: moved.Name, Body: []byte(revisedReleaseChecks), Reason: "Run the smoke test without staging credentials."})
+	if err != nil {
+		return sqlstore.Version{}, fmt.Errorf("revise the release checks: %w", err)
+	}
+	return revised, nil
+}
+
+// shellQuote gives the printed shell command a literal argument.
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "wiki-check: %v\n", err)
@@ -290,16 +351,35 @@ func run() error {
 		st.Close()
 		return err
 	}
+	revised, err := historyFixture(st)
+	if err != nil {
+		st.Close()
+		return err
+	}
 	if err := st.Close(); err != nil {
 		return fmt.Errorf("close the store: %w", err)
 	}
-	os.Setenv("MEMCORE_HOME", dir)
+	home := filepath.Join(tmp, "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		return fmt.Errorf("make the temporary home: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "serve.stopped"), nil, 0o600); err != nil {
+		return fmt.Errorf("mark the temporary store to skip resident startup: %w", err)
+	}
+	if err := os.Setenv("HOME", home); err != nil {
+		return fmt.Errorf("set the temporary home: %w", err)
+	}
+	if err := os.Setenv("MEMCORE_HOME", dir); err != nil {
+		return fmt.Errorf("set the temporary store: %w", err)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	base := fmt.Sprintf("http://localhost:%d", port)
+	binary := shellQuote(filepath.Join(tmp, "memcore"))
+	cli := "env -i HOME=" + shellQuote(home) + " MEMCORE_HOME=" + shellQuote(dir) + " " + binary
 	fmt.Printf(`
 The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and Firefox, with the developer tools.
 
@@ -317,7 +397,7 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 8. The content starts 24 px from the left. A click on the icon after the crumbs shows a check, and copies
    memcore:///work/memories/hostile.md. A drag of the icon to the bookmarks bar keeps that address. Do not open
    the bookmark: it would use the installed launcher and its store.
-9. %[1]s/work shows the folder, with the memories fact and hostile. A hover on fact shows
+9. %[1]s/work shows the folder, with the memories fact, hostile and release-checks. A hover on fact shows
    memcore:///work/memories/fact.md.
 10. %[1]s/work/bin/run.sh shows the script as plain text, in one box, after two lines that say that it waits
     for an accept. The line #!/bin/sh is no heading, [[ -f x ]] && [[fact]] stays as it is with no link, and
@@ -376,9 +456,32 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     %[1]s/-/raw/work/memories/hostile.md shows the tags as text, and the title never starts with PWNED. No
     request goes to example.com. run.sh and work/skills/check/SKILL.md show their notes with no bar, and
     %[1]s/-/raw/work/bin/run.sh and %[1]s/-/raw/work/skills/check/SKILL.md give 409.
+29. Open %[1]s/-/history/scope/work. The newest change revises release-checks.md.
+    At 720 CSS px or wider in the comparison, Diff opens in Side by side. It replaces a smoke test line,
+    removes the old tracker line and adds a check on an older store. Version shows the whole revised text.
+30. Include child levels. The list also shows work/app/memories/user.md. Choose the move of release-checks.md.
+    The detail shows both paths and says the text stayed the same. Open Document history and choose its first version.
+    Copy memcore://app/history/version/<id> from the header. Open %[1]s/-/history/version/<id> in a new tab of
+    the check. This keeps the check on the temporary wiki. The link still shows the version at
+    work/app/memories/release-checks.md. Back in the first tab restores the scope, its checkbox,
+    selected row and scroll. Repeat in a narrow window. Detail appears below the selected row.
+31. Open %[1]s/work/plans/staging-rollout.md. The page shows the missing path and a history link.
+    The first version shows the old plan and the forget has no body. Raw at
+    %[1]s/-/raw/work/plans/staging-rollout.md gives 404. On the held skill at
+    %[1]s/work/skills/check/SKILL.md, History shows the held version while Raw still gives 409.
+    In both Diff and Version, its script tag stays text and the tab title does not start with PWNED.
+32. From the root of the repo in another terminal, run these commands against the same temporary store.
+
+    CGO_ENABLED=0 go build -o %[2]s ./cmd/memcore
+    %[3]s history work/
+    %[3]s history --recursive work/
+    %[3]s history --version %[4]s
+
+    Compare times and changes with the wiki. The CLI uses UTC. The wiki uses the browser's day and time.
+    The revision's diff shows the same changes in both places. These commands start no resident memcore.
 
 Ctrl-C ends the check.
-`, base)
+`, base, binary, cli, revised.ID)
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt)
 	go func() {

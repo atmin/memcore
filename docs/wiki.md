@@ -12,15 +12,28 @@ The server needs no token and no cookie. Any program on the machine can read the
 
 A document has the address `http://localhost:6362/<path>`, with the path that `show` takes. The address of the root ends in `/`.
 
-The prefix `/-/` holds the pages of memcore itself: the search at `/-/search`, and the review at `/-/review`. The store refuses a write to a path that starts with `-/`, so no document has an address under the prefix.
+The prefix `/-/` holds the pages of memcore itself. Search is at `/-/search`, Review at `/-/review` and History at `/-/history`. History also opens a scope, document or version below `/-/history/`. The store refuses a write to a path that starts with `-/`, so no document has an address under the prefix.
 
-The server gives the page six answers under the prefix:
-- `/-/api/page?path=<path>` gives the content of a path: the text of a document, or the lines of a folder. A line of a folder carries `"folder": true`. A document can also carry `raw`, as [The raw text](#the-raw-text) states.
+The server gives the page eight answers under the prefix.
+
+- `/-/api/page?path=<path>` gives the text of a document or the lines of a folder. A line of a folder carries `"folder": true`. A page that selects one document carries its full `doc_id`, even when Raw is unavailable. A folder gives its canonical `path`, also when opened as `README.md`. A document can carry `raw`, as [The raw text](#the-raw-text) states.
 - `/-/api/search?q=<words>` gives the best 50 documents that hold every word, with the cut of the text that matches. [The search of the documents](interface.md#the-search-of-the-documents) states the rank. With `prefix=1`, the last word also matches as a prefix, so `wik` matches `wiki`.
 - `/-/api/paths` gives the path of each document that has a page, of each level and of each topic folder. A folder carries `"folder": true`.
 - `/-/api/review` gives what `review` prints. Each held version has its path, its version id of 12 characters, its summary line and its notes. The fields `old` and `new` give the accepted and held texts. The fields `old_name` and `new_name` give their names. The boolean `diff` is false when the held body is unreadable. The server sends no computed diff. The other blocks of `review` come as text.
+- `/-/api/history` gives the metadata of the versions that a scope, document or exact path selects.
+- `/-/api/history/version?id=<id>` gives the state and available text of one version.
 - `/-/raw/<path>` gives the raw text of one version of a document, as [The raw text](#the-raw-text) states.
 - `/-/version` gives the version of memcore and the store that it serves.
+
+### The history answers
+
+`/-/api/history` gives `rows` and `can_recurse`. Give exactly one of `scope`, `doc` or `path`. `scope` takes a canonical level or folder path without a trailing slash. The empty value names the root. A level scope has `can_recurse` and accepts `recursive=1`.
+
+`doc` takes a full document id. `path` takes an exact document path and lists versions written there. Earlier occupants keep their own document ids. Each row has full ids, UTC time, action, paths, parent ids, reason and held state. The list reads metadata alone.
+
+`/-/api/history/version?id=<id>` takes a full version id. It gives the version id, document id, path, parent ids and state. The states are `readable`, `forgotten`, `purged`, `missing` and `invalid_utf8`. A readable body gives its whole `text`, including `""` for empty text. An unknown version gives 404. A version whose body has yet to arrive gives state `missing`.
+
+Both history routes answer GET and HEAD. The history answers leave out session fields.
 
 ### The raw text
 
@@ -29,7 +42,7 @@ The raw text of a version is its text as `show` prints it, with each `[[name]]` 
 `/-/api/page` gives `raw` beside `text` when one version holds the path and its raw text is valid UTF-8. One read of the version gives both texts. An empty script gives `"raw": ""`. A raw text that is not valid UTF-8 gives `text` alone. In every other case, the answer has no `raw`:
 - A skill, a script or a conventions file gives the text that `show` prints, with its notes.
 - A memory or a note with two heads gives each head, after the cause of the conflict.
-- Two live documents at one path give 404.
+- Two live documents at one path give 404 for a kind that takes effect at its write. Kinds that wait show the conflict and its versions.
 
 `/-/raw/<path>` reads the document at the time of the request. Each part of the path is escaped, as in the address of a page. The answer always has the type `text/plain; charset=utf-8`, whatever the extension of the path. It carries every header of an answer of the server, `nosniff` included. HEAD gives the headers with no body. A body that is not valid UTF-8 passes as its bytes.
 
@@ -83,14 +96,14 @@ A change of view and each Copy use the answer that the page loaded. Raw and Down
 
 ### The limits
 
-Prism and Side by side require at most 262,144 UTF-8 bytes and 10,000 lines per text. A text counts one line, plus one for each line feed. Source and the fences of Rendered handle larger texts as follows.
+Prism and Side by side require at most 262,144 UTF-8 bytes and 10,000 lines per text. A text counts one line, plus one for each line feed. Source, History's Version view and the fences of Rendered handle larger texts as follows.
 - A text over 10,000 lines shows as one plain text node, with no line spans and no numbers.
-- A text over the bytes alone shows as plain line spans. In Source, they keep their numbers.
+- A text over the bytes alone shows as plain line spans. Source and Version keep their numbers.
 - The fences of one article render at most 10,000 line spans together. A fence past that shows as one plain text node.
 
 Copy, Raw and Download always give the whole text, also over the limits.
 
-Review uses Unified when either text exceeds either limit. Pairs of changed lines share a budget of 4,096 tokens. When a pair exceeds the remaining budget, that pair and every later pair keep whole-line marks.
+Review and History use Unified when either text exceeds either limit. Pairs of changed lines share a budget of 4,096 tokens. When a pair exceeds the remaining budget, that pair and every later pair keep whole-line marks.
 
 ### The files of the page
 
@@ -98,12 +111,15 @@ The page embeds three vendored files, pinned by SHA-256: marked, DOMPurify and P
 
 The page loads Prism with `data-manual`, so Prism highlights nothing by itself. The page calls only `Prism.tokenize`, through `tokens.js`.
 
-The page is plain JavaScript with no build step. It has three ES modules, which `wiki.js` imports:
+The page is plain JavaScript with no build step. `wiki.js` imports five ES modules.
+
 - `nav.js` holds the pure functions of the page. They give the paths, the views, the slugs of headings, the rows of a tree and its keys. They also give the fuzzy match and the rows of the box of Cmd+K.
 - `diff.js` holds the line and word comparison and calculates the paths of the bands. A table of cases in `internal/wiki/js` pins Unified and `review` to the same lines.
 - `tokens.js` chooses the language of a text, applies the limits, and splits the tokens of Prism into lines. It builds elements only through the factory that `wiki.js` gives it.
+- `history.js` gives the addresses, local dates, row selection and states of the two sides of a diff.
+- `history-view.js` reads the lists and individual versions and displays them. It keeps each history view in its browser entry.
 
-`wiki.js` builds the page. `node --test` checks the three modules and the comparison in `wiki.js`, with no npm.
+`wiki.js` builds the page. `node --test` checks the helpers and the comparison in `wiki.js`, with no npm.
 
 `wiki.js` reaches a highlighter only through `highlightLines` of `tokens.js`. So another highlighter can replace that one function, and keep its tests.
 
@@ -154,11 +170,27 @@ The page resolves the fragment after each render, and on each change of the frag
 
 A link of a body to another document keeps its fragment, so it reaches its heading. A reload reaches it too.
 
-### The history
+### Browser history
 
-A change of view replaces only the current entry of the history, and drops the fragment. So a change of view adds no entry. Every other navigation stays as the browser does it, a click on a heading or a line included. Back and Forward between two entries of one document show the view of their address.
+A change of document view replaces the current browser entry and drops the fragment. A click on a heading or line works as a browser link. Back and Forward between two entries of one document show the view of their address.
 
 For example, open a document from its folder, choose Source, click a line, and choose Rendered. The click on the line added an entry, and Rendered replaced it. So the first Back shows Source, and the second shows the folder.
+
+### History of changes
+
+Use History beside the crumbs of a level, a folder or a document. It also appears when the page selects one held document and Raw is unavailable. A forgotten or ambiguous path offers a history link for each matching document id. A move keeps the same document id.
+
+The list shows each change under the browser's local day and time. A level offers Include child levels. The list shows 50 rows at first. Show earlier reveals 50 more. A link to an earlier version reveals its row too.
+
+Choose a row to inspect its Diff or Version. On a narrow screen, the detail opens below that row. The diff uses the first parent. A first version or a forget gives an empty side. When the parent or either body is unavailable, the page names the cause and omits the diff. Version still shows any readable text as source.
+
+From a scope, Document history opens the history of the selected document. Back restores the scope, its child-level choice, visible rows, selection and scroll. The Copy link icon after the crumbs copies the selected version's address. The address still reaches that version after the document moves.
+
+The addresses use these forms.
+
+- `memcore://app/history/scope/<path>` opens a level or folder. Use `memcore://app/history/scope` for the root.
+- `memcore://app/history/doc/<id>` opens a document by its full id.
+- `memcore://app/history/version/<id>` opens the document and selects the version with that full id.
 
 ## The review page
 
@@ -286,7 +318,7 @@ The page also bounds what a document reaches:
 - The page sets `innerHTML` once, with the output of DOMPurify. In Rendered, Prism runs after the cleaning.
 - Source passes no text through `innerHTML`. Prism gets the raw text, and the page adds the tokens as text.
 - Each token of Prism enters the page as text. No script calls `Prism.highlight` or `Prism.highlightElement`.
-- Review adds version names and diff lines as text. The SVG paths use finite coordinates from measured line boundaries.
+- Review and History add version names and diff lines as text. History shows earlier Markdown as source text. The SVG paths use finite coordinates from measured line boundaries.
 - The raw text is `text/plain` with `nosniff`, so a browser never renders it as HTML or runs it.
 - The id of a heading starts with `user-content-`, so a heading never takes an id of the page.
 - The limits of 262,144 UTF-8 bytes and 10,000 lines bound Prism and Side by side. One article renders at most 10,000 line spans.
@@ -296,4 +328,5 @@ The page also bounds what a document reaches:
 - A browser extension with access to every site reads each page.
 - A local program of your own user reads the wiki over HTTP. It can already read the files of the store folder.
 - A local program of another user reads the wiki over HTTP, though it cannot read the private store folder.
+- Anyone who can read the local wiki can read earlier text in History, even after a forget. After a purge, a history read gives the version's metadata and reports the purge.
 - A fault in a browser can break a rule above.

@@ -118,15 +118,23 @@ Reads take no lock beyond the one that SQLite takes. A read prints what the matc
 
 ### `history`
 
-`history <path>` and `history doc:<id>` list the versions of a document, newest first, with the changes of each. A line names the version, its time, its machine, its session and its reason.
+`history <path>` and `history doc:<id>` list the versions of one document. Each child comes before its parents. Of the versions that could come next, the newest comes first. A line names the version, its UTC time, its machine, its session and its reason.
 
 A line compares the version with its first parent. It names a first version, a forget, a return, a move or a change of the executable flag. It also gives the count of added and removed lines. A version with more than one parent says so.
 
-With a version, `history` prints the changed lines of that version in the unified format.
+With a version, `history` prints its changed lines in unified format against its first parent. `history --version <id>` takes a full id or a unique prefix across the store. A document list or a unified diff fails when it needs a first parent that has yet to arrive.
+
+`history <scope>` reads versions that touch a level or folder. It includes a child of a version in the scope, so a move out remains visible. An edit after leaving the scope appears only when it touches the scope again. Documents keep their ids through a move. When another document takes a path, both documents keep their own history.
+
+Scope lists and the wiki's lists read version and parent metadata and current held state in one read transaction. They read no bodies. A scope sorts by write time descending, then by full version id ascending. Each row gives the two ids, time, action, path, parents and reason. A move gives its endpoints. A merge and a current held head carry marks.
+
+The new lists keep a row when a parent has yet to arrive and mark the gap. A diff in the wiki requires both sides to be available. The readable version stays available when its parent or its parent's body is unavailable.
+
+The scope command shortens ids to 12 hex characters when the prefix is unique across the store. A collision uses the full id. A row with a missing parent keeps the full version and parent ids. The scope command logs one event with no paths. The `--version` form logs the path of its selected version when it has a path in the tree.
 
 ### Old bodies
 
-No command restores an old body. Print it with `show <path>@<version>`, and pass it to `revise`. That writes a new version.
+Read an old body in the wiki's History page, or print it with `show doc:<id>@<version>`. Pass the old text to `revise` to write a new version.
 
 ## The writes
 
@@ -222,7 +230,7 @@ The command lists every version that names the body, with its reason. It asks fo
 
 Then the store rewrites the file of the database without its free pages, and truncates its write-ahead log. A failed cleanup stays pending, and the next open of the store finishes it.
 
-The version rows stay, with their hashes and no body. A version of a purged body reads as purged. `show` and `history` say so. `review` says so only for a head or an accepted version of a kind that waits. A write refuses a body whose hash is purged. A forget has no body, so it has nothing to purge.
+The version rows stay with their hashes. A version of a purged body reads as purged. `show`, the CLI's body reads for `history` and the wiki's version detail report the purge. A history metadata list still includes the version. `review` reports a purge for a head or an accepted version of a kind that waits. A write refuses a body whose hash is purged. A forget has no body, so it has nothing to purge.
 
 A purge removes the body once, for every version that names it. With a bucket, the purge also removes the body from the bucket. See [Sync](sync.md#a-purge-in-the-bucket).
 
