@@ -1,10 +1,12 @@
 package sqlstore
 
 import (
+	"database/sql"
 	"errors"
 	"math"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -78,6 +80,118 @@ func TestHistoryOrder(t *testing.T) {
 	if _, err := s.History(NewDocID()); !errors.Is(err, ErrNotFound) {
 		t.Errorf("the history of an unknown document returned %v, want ErrNotFound", err)
 	}
+}
+
+func TestScopeHistory(t *testing.T) {
+	s := newStore(t)
+	root := write(t, s, first("memory", "root", "purge this body\n"))
+	if err := s.Purge(root.Body, root.Time+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Body(root.Body); !errors.Is(err, ErrPurged) {
+		t.Fatalf("read the purged body: %v", err)
+	}
+
+	out := timed(refDoc, nil, "away", "fact", "1\n", 1)
+	in := timed(out.Doc, []string{out.ID}, "bin", `plan%_/fact`, "1\n", 2)
+	left := timed(out.Doc, []string{in.ID}, "bin", `plan%_/fact`, "left\n", 3)
+	right := timed(out.Doc, []string{out.ID}, "away", "fact", "right\n", 3)
+	merged := timed(out.Doc, []string{left.ID, right.ID}, "away", "fact", "merge\n", 4)
+	unrelated := timed(out.Doc, []string{merged.ID}, "away", "fact", "later\n", 5)
+	reused := timed(NewDocID(), nil, in.Level, in.Name, "new document\n", 6)
+	missing := timed(NewDocID(), []string{strings.Repeat("d", 64)}, in.Level, `plan%_/deep/other`, "missing parent\n", 6)
+	topic := timed(NewDocID(), nil, in.Level, `memories/plan%_/deep`, "topic index\n", 7)
+	topic.Kind = "topic"
+	topic.ID = VersionID(topic.Fields)
+	sibling := timed(NewDocID(), nil, in.Level, `plan%_more/fact`, "sibling folder\n", 8)
+	wildcard := timed(NewDocID(), nil, in.Level, `planabcX/fact`, "wildcard folder\n", 9)
+	child := timed(NewDocID(), nil, "bin/child", "fact", "child level\n", 10)
+	siblingLevel := timed(NewDocID(), nil, "bind", "fact", "sibling level\n", 11)
+	escapedLevel := timed(NewDocID(), nil, "+bin", "fact", "level with a plus\n", 12)
+	insertAll(t, s, out, in, left, right, merged, unrelated, reused, missing, topic, sibling, wildcard, child, siblingLevel, escapedLevel)
+
+	older := write(t, s, first("script", "check", "before\n"))
+	accepted := write(t, s, first("script", "accepted", "accepted\n"))
+	if err := s.Accept([]string{accepted.ID}); err != nil {
+		t.Fatal(err)
+	}
+	held := write(t, s, next(older, "after\n"))
+
+	ties := []string{reused.ID, missing.ID}
+	slices.Sort(ties)
+	folderIDs := append([]string{topic.ID}, ties...)
+	folderIDs = append(folderIDs, merged.ID, left.ID, in.ID)
+	levelIDs := append([]string{wildcard.ID, sibling.ID}, folderIDs...)
+	moveParents := []Version{out, in, left, right}
+	for _, tc := range []struct {
+		name, level, folder string
+		recursive           bool
+		want                []string
+		parents             []Version
+		held                string
+	}{
+		{name: "root", want: []string{held.ID, accepted.ID, older.ID, root.ID}, parents: []Version{older}, held: held.ID},
+		{name: "escaped level", level: "bin", want: levelIDs, parents: moveParents},
+		{name: "leading plus", level: "+bin", want: []string{escapedLevel.ID}},
+		{name: "child level", level: "bin", recursive: true, want: append([]string{child.ID}, levelIDs...), parents: moveParents},
+		{name: "folder", level: "bin", folder: `+bin/memories/plan%_`, want: folderIDs, parents: moveParents},
+		{name: "nested topic", level: "bin", folder: `+bin/memories/plan%_/deep`, want: []string{topic.ID, missing.ID}},
+		{name: "empty", level: "empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.ScopeHistory(tc.level, tc.folder, tc.recursive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(ids(got.Versions), tc.want) {
+				t.Errorf("the versions are %v, want %v", ids(got.Versions), tc.want)
+			}
+			wantParents := make(map[string]Version)
+			for _, v := range tc.parents {
+				wantParents[v.ID] = v
+			}
+			if !reflect.DeepEqual(got.Parents, wantParents) {
+				t.Errorf("the immediate parents are %+v, want %+v", got.Parents, wantParents)
+			}
+			wantHeld := make(map[string]bool)
+			if tc.held != "" {
+				wantHeld[tc.held] = true
+			}
+			if !reflect.DeepEqual(got.Held, wantHeld) {
+				t.Errorf("the held heads are %v, want %v", got.Held, wantHeld)
+			}
+		})
+	}
+
+	t.Run("bounded query count", func(t *testing.T) {
+		// The table above exercises the public method and its transaction. Count its queries through the helper.
+		for _, tc := range []struct {
+			level, folder string
+			recursive     bool
+		}{
+			{level: "bind"},
+			{recursive: true},
+			{level: "bin", folder: `+bin/memories/plan%_`},
+		} {
+			q := &countHistoryQueries{querier: s.db}
+			if _, err := readScopeHistory(q, tc.level, tc.folder, tc.recursive); err != nil {
+				t.Fatal(err)
+			}
+			if q.count != 2 {
+				t.Errorf("the scope at level %q with folder %q uses %d queries, want 2", tc.level, tc.folder, q.count)
+			}
+		}
+	})
+}
+
+type countHistoryQueries struct {
+	querier
+	count int
+}
+
+func (q *countHistoryQueries) Query(query string, args ...any) (*sql.Rows, error) {
+	q.count++
+	return q.querier.Query(query, args...)
 }
 
 func TestRowsOfAnotherMachine(t *testing.T) {

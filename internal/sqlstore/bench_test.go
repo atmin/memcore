@@ -86,6 +86,19 @@ func BenchmarkHeadsAt(b *testing.B) {
 	}
 }
 
+func BenchmarkScopeHistory(b *testing.B) {
+	s, _ := benchStore(b)
+	for b.Loop() {
+		list, err := s.ScopeHistory("dev", "", true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if want := benchDocs * benchVersions; len(list.Versions) != want {
+			b.Fatalf("ScopeHistory returned %d versions, want %d", len(list.Versions), want)
+		}
+	}
+}
+
 // BenchmarkWrite measures a new version of a document, and a first version at a new path.
 func BenchmarkWrite(b *testing.B) {
 	b.Run("next", func(b *testing.B) {

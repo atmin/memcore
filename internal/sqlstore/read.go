@@ -2,6 +2,8 @@ package sqlstore
 
 import (
 	"cmp"
+	"context"
+	"database/sql"
 	"fmt"
 	"path"
 	"regexp"
@@ -115,6 +117,107 @@ func (s *Store) History(doc string) ([]Version, error) {
 		return nil, fmt.Errorf("read the history of %s: %w", doc, ErrNotFound)
 	}
 	return history(all), nil
+}
+
+// HistoryList holds version metadata and the immediate parents that the store knows.
+// Held marks the listed versions that are current heads and still wait for an accept.
+type HistoryList struct {
+	Versions []Version
+	Parents  map[string]Version
+	Held     map[string]bool
+}
+
+// ScopeHistory reads the versions that touch a level or folder, newest first, then by id.
+// An empty folder selects the decoded level. A nonempty folder is its full path without a trailing slash.
+// Only a level can include child levels. The list includes versions that move out of the scope.
+func (s *Store) ScopeHistory(level, folder string, recursive bool) (HistoryList, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return HistoryList{}, fmt.Errorf("begin the scope history read: %w", err)
+	}
+	defer tx.Rollback()
+	return readScopeHistory(tx, level, folder, recursive)
+}
+
+func readScopeHistory(q querier, level, folder string, recursive bool) (HistoryList, error) {
+	recursive = recursive && folder == ""
+	// Select candidates by level, then include their immediate parents for both matching and display.
+	// Match folders in Go with the same path rules as the wiki.
+	versions, err := queryVersions(q, `WITH matching(id) AS (
+			SELECT id FROM version WHERE level = ?1 OR (?2 AND (?1 = '' OR instr(level, ?1 || '/') = 1))
+		), candidates(id) AS (
+			SELECT id FROM matching
+			UNION SELECT parent.child FROM matching JOIN parent ON parent.parent = matching.id
+		), related(id) AS (
+			SELECT id FROM candidates
+			UNION SELECT parent.parent FROM candidates JOIN parent ON parent.child = candidates.id
+		)
+		SELECT `+versionColumns+` FROM related JOIN version ON version.id = related.id
+		ORDER BY version.time DESC, version.id`, level, recursive)
+	if err != nil {
+		return HistoryList{}, fmt.Errorf("read the versions touching level %q: %w", level, err)
+	}
+	matches := func(v Version) bool {
+		if v.Level != level {
+			return recursive && (level == "" || strings.HasPrefix(v.Level, level+"/"))
+		}
+		if folder == "" {
+			return true
+		}
+		// A version without a valid path can appear in its level or through a parent in the folder.
+		// Its own path cannot match a folder.
+		p, err := PathOf(v.Level, v.Kind, v.Name)
+		return err == nil && strings.HasPrefix(p, folder+"/")
+	}
+	all := make(map[string]Version, len(versions))
+	matching := make(map[string]bool, len(versions))
+	for _, v := range versions {
+		all[v.ID] = v
+		matching[v.ID] = matches(v)
+	}
+	list := HistoryList{Parents: make(map[string]Version)}
+	for _, v := range versions {
+		if !matching[v.ID] && !slices.ContainsFunc(v.Parents, func(id string) bool { return matching[id] }) {
+			continue
+		}
+		list.Versions = append(list.Versions, v)
+		for _, id := range v.Parents {
+			if parent, ok := all[id]; ok {
+				list.Parents[id] = parent
+			}
+		}
+	}
+	list.Held, err = historyHeld(q, list.Versions)
+	if err != nil {
+		return HistoryList{}, fmt.Errorf("read the held versions touching level %q: %w", level, err)
+	}
+	return list, nil
+}
+
+func historyHeld(q querier, versions []Version) (map[string]bool, error) {
+	// Keep only ids of kinds that wait. A scope can list many versions that need no accept.
+	waits := make(map[string]bool)
+	for _, v := range versions {
+		if Waits(v.Kind) {
+			waits[v.ID] = true
+		}
+	}
+	rows, err := q.Query(`SELECT head.version FROM head WHERE ` + unacceptedHeads)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	held := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if waits[id] {
+			held[id] = true
+		}
+	}
+	return held, rows.Err()
 }
 
 // VersionsByPrefix returns each version, of any document, whose id starts with prefix, ordered by id. A prefix

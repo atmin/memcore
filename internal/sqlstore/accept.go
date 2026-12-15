@@ -248,9 +248,12 @@ func (s *Store) AcceptedOf(doc string) ([]Version, error) {
 	return vs, nil
 }
 
+// unacceptedHeads selects the heads of a kind that waits and has no accept row.
+var unacceptedHeads = `head.kind IN (` + waitingList + `) AND head.version NOT IN (SELECT version FROM accept)`
+
 // Unaccepted returns each head of a kind that waits that has no accept row, a forget too, in the order of Heads.
 func (s *Store) Unaccepted() ([]Version, error) {
-	hs, err := queryVersions(s.db, headsQuery+`head.kind IN (`+waitingList+`) AND head.version NOT IN (SELECT version FROM accept)`+headsOrder)
+	hs, err := queryVersions(s.db, headsQuery+unacceptedHeads+headsOrder)
 	if err != nil {
 		return nil, fmt.Errorf("read the unaccepted heads: %w", err)
 	}
