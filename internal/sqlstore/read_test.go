@@ -189,6 +189,31 @@ type countHistoryQueries struct {
 	count int
 }
 
+func TestScopeHistoryPrefixCollisions(t *testing.T) {
+	s := newStore(t)
+	sharedVersion := strings.Repeat("a", 12)
+	sharedDoc := strings.Repeat("b", 12)
+	first := timed(sharedDoc+strings.Repeat("0", 20), nil, "scope", "fact", "first\n", 1)
+	first.ID = sharedVersion + strings.Repeat("0", 52)
+	next := timed(first.Doc, []string{first.ID}, first.Level, first.Name, "next\n", 2)
+	other := timed(sharedDoc+strings.Repeat("1", 20), nil, "outside", "fact", "other\n", 3)
+	other.ID = sharedVersion + strings.Repeat("1", 52)
+	unique := timed(NewDocID(), nil, "scope", "unique", "one\n", 4)
+	uniqueNext := timed(unique.Doc, []string{unique.ID}, unique.Level, unique.Name, "two\n", 5)
+	insertAll(t, s, first, next, other, unique, uniqueNext)
+
+	list, collisions, err := s.ScopeHistoryWithCollisions("scope", "", false, 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{uniqueNext.ID, unique.ID, next.ID, first.ID}; !slices.Equal(ids(list.Versions), want) {
+		t.Errorf("the versions are %v, want %v", ids(list.Versions), want)
+	}
+	if want := (HistoryIDCollisions{Versions: map[string]bool{sharedVersion: true}, Documents: map[string]bool{sharedDoc: true}}); !reflect.DeepEqual(collisions, want) {
+		t.Errorf("the colliding prefixes are %+v, want %+v", collisions, want)
+	}
+}
+
 func (q *countHistoryQueries) Query(query string, args ...any) (*sql.Rows, error) {
 	q.count++
 	return q.querier.Query(query, args...)

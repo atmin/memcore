@@ -131,12 +131,60 @@ type HistoryList struct {
 // An empty folder selects the decoded level. A nonempty folder is its full path without a trailing slash.
 // Only a level can include child levels. The list includes versions that move out of the scope.
 func (s *Store) ScopeHistory(level, folder string, recursive bool) (HistoryList, error) {
+	list, _, err := s.scopeHistory(level, folder, recursive, 0)
+	return list, err
+}
+
+// HistoryIDCollisions holds prefixes that name more than one id in the store.
+type HistoryIDCollisions struct {
+	Versions  map[string]bool
+	Documents map[string]bool
+}
+
+// ScopeHistoryWithCollisions also reads prefixes that collide at the given length, in the same transaction.
+func (s *Store) ScopeHistoryWithCollisions(level, folder string, recursive bool, prefixLen int) (HistoryList, HistoryIDCollisions, error) {
+	return s.scopeHistory(level, folder, recursive, prefixLen)
+}
+
+func (s *Store) scopeHistory(level, folder string, recursive bool, prefixLen int) (HistoryList, HistoryIDCollisions, error) {
 	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return HistoryList{}, fmt.Errorf("begin the scope history read: %w", err)
+		return HistoryList{}, HistoryIDCollisions{}, fmt.Errorf("begin the scope history read: %w", err)
 	}
 	defer tx.Rollback()
-	return readScopeHistory(tx, level, folder, recursive)
+	list, err := readScopeHistory(tx, level, folder, recursive)
+	if err != nil || prefixLen <= 0 || len(list.Versions) == 0 {
+		return list, HistoryIDCollisions{}, err
+	}
+	collisions, err := historyIDCollisions(tx, prefixLen)
+	if err != nil {
+		return HistoryList{}, HistoryIDCollisions{}, fmt.Errorf("read the history id collisions: %w", err)
+	}
+	return list, collisions, nil
+}
+
+func historyIDCollisions(q querier, prefixLen int) (HistoryIDCollisions, error) {
+	rows, err := q.Query(`SELECT 0, substr(id, 1, ?1) AS prefix FROM version GROUP BY prefix HAVING count(*) > 1
+		UNION ALL SELECT 1, substr(doc, 1, ?1) AS prefix FROM (SELECT DISTINCT doc FROM version)
+		GROUP BY prefix HAVING count(*) > 1`, prefixLen)
+	if err != nil {
+		return HistoryIDCollisions{}, err
+	}
+	defer rows.Close()
+	collisions := HistoryIDCollisions{Versions: make(map[string]bool), Documents: make(map[string]bool)}
+	for rows.Next() {
+		var doc bool
+		var prefix string
+		if err := rows.Scan(&doc, &prefix); err != nil {
+			return HistoryIDCollisions{}, err
+		}
+		if doc {
+			collisions.Documents[prefix] = true
+		} else {
+			collisions.Versions[prefix] = true
+		}
+	}
+	return collisions, rows.Err()
 }
 
 func readScopeHistory(q querier, level, folder string, recursive bool) (HistoryList, error) {

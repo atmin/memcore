@@ -1,9 +1,15 @@
 package commands
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/atmin/memcore/internal/sqlstore"
 )
@@ -215,5 +221,228 @@ func TestHistoryFindsAMemoryByItsName(t *testing.T) {
 	}
 	if byName, byPath := historyT(t, "fact", v1.ID[:8]), historyT(t, "work/shop/memories/payments/fact.md", v1.ID[:8]); byName != byPath {
 		t.Errorf("history of a version by the name prints\n%s\nwant\n%s", byName, byPath)
+	}
+}
+
+func TestHistoryScope(t *testing.T) {
+	home := newHome(t)
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	main := filepath.Join(home, "dev", "app")
+	gitDir := filepath.Join(main, ".git", "worktrees", "app-wt")
+	writeT(t, gitDir, "commondir", "../..\n")
+	wt := filepath.Join(home, "dev", "app-wt")
+	writeT(t, wt, ".git", "gitdir: "+gitDir+"\n")
+	outside := t.TempDir()
+
+	body := []byte("#!/bin/sh\necho body\n")
+	start := writeVersionT(t, s, sqlstore.Change{Level: "dev/app", Kind: "script", Name: "check", Body: body, Session: "private-session"})
+	mode := writeVersionT(t, s, sqlstore.Change{Parents: []string{start.ID}, Level: start.Level, Kind: start.Kind, Name: start.Name, Body: body, Exec: true})
+	move := writeVersionT(t, s, sqlstore.Change{Parents: []string{mode.ID}, Kind: mode.Kind, Name: "check\nnew", Body: body, Exec: true, Reason: "moved\n\x1b[31m"})
+	forgot := writeVersionT(t, s, forgetChange(move))
+	back := writeVersionT(t, s, nextChange(forgot, string(body)))
+	left := writeVersionT(t, s, nextChange(back, "left\n"))
+	right := writeVersionT(t, s, nextChange(back, "right\n"))
+	merge := writeVersionT(t, s, sqlstore.Change{Parents: []string{left.ID, right.ID}, Kind: back.Kind, Name: back.Name, Body: body, Exec: true})
+	reuse := writeVersionT(t, s, sqlstore.Change{Level: start.Level, Kind: start.Kind, Name: start.Name, Body: body})
+	if reuse.Doc == start.Doc {
+		t.Fatal("the second document must have its own id")
+	}
+	if err := s.Accept([]string{reuse.ID}); err != nil {
+		t.Fatal(err)
+	}
+	child := writeVersionT(t, s, sqlstore.Change{Level: "dev/app/child", Kind: "note", Name: "topic/deep/my-note", Body: []byte("child\n")})
+	conflict := newDoc(t, dir, "dev/app/bin/check", time.Unix(1, 0))
+	if out, err := run(t, wt, "", "history", "dev/app/bin/check"); err == nil {
+		t.Fatalf("history chose one document at a conflict of paths:\n%s", out)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		cwd  string
+		want []sqlstore.Version
+	}{
+		{[]string{"."}, wt, []sqlstore.Version{reuse, move, mode, start, conflict}},
+		{[]string{"."}, outside, []sqlstore.Version{merge, right, left, back, forgot, move}},
+		{[]string{"/"}, wt, []sqlstore.Version{merge, right, left, back, forgot, move}},
+		{[]string{"dev/app/bin/"}, outside, []sqlstore.Version{reuse, move, mode, start, conflict}},
+		{[]string{"/dev/app/bin/"}, outside, []sqlstore.Version{reuse, move, mode, start, conflict}},
+		{[]string{"--recursive", "dev/app/"}, outside, []sqlstore.Version{child, reuse, move, mode, start, conflict}},
+		{[]string{"dev/app/child/notes/topic/"}, outside, []sqlstore.Version{child}},
+		{[]string{"dev/absent/notes/empty/"}, outside, nil},
+	} {
+		out, err := run(t, tc.cwd, "", append([]string{"history"}, tc.args...)...)
+		if err != nil {
+			t.Errorf("history %v: %v", tc.args, err)
+			continue
+		}
+		if len(tc.want) == 0 {
+			if out != "" {
+				t.Errorf("history %v prints %q for an empty scope", tc.args, out)
+			}
+			continue
+		}
+		for i, line := range historyLines(t, out, len(tc.want)) {
+			v := tc.want[i]
+			if start := v.ID[:12] + " " + versionTime(v.Time) + " "; !strings.HasPrefix(line, start) {
+				t.Errorf("the line %q does not start with %q", line, start)
+			}
+			wantIn(t, "scope history", line, "doc:"+v.Doc[:12])
+			if strings.Contains(line, v.ID) || strings.Contains(line, v.Doc) {
+				t.Errorf("scope history prints a full id in %q", line)
+			}
+			if strings.Contains(line, "private-session") || strings.Contains(line, "echo body") || strings.ContainsRune(line, '\x1b') {
+				t.Errorf("scope history prints session, body or control text in %q", line)
+			}
+			if strings.Contains(line, ", held") != (v.ID == merge.ID || v.ID == conflict.ID) {
+				t.Errorf("the held state is wrong in %q", line)
+			}
+			switch v.ID {
+			case move.ID:
+				wantIn(t, "scope history", line, "move", "dev/app/bin/check", `bin/check\nnew`, `moved\n\x1b[31m`, mode.ID[:12])
+			case forgot.ID:
+				wantIn(t, "scope history", line, "forget", move.ID[:12])
+			case back.ID:
+				wantIn(t, "scope history", line, "return", forgot.ID[:12])
+			case mode.ID:
+				wantIn(t, "scope history", line, "executable flag set", start.ID[:12])
+			case merge.ID:
+				wantIn(t, "scope history", line, "merge", left.ID[:12], right.ID[:12])
+			}
+		}
+	}
+	if _, err := run(t, filepath.Join(outside, "missing"), "", "history", "."); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("history . in a missing directory returns %v, want the directory error", err)
+	}
+	for _, args := range [][]string{
+		{"--recursive", "bin/"}, {"--recursive", "--recursive", "/"}, {"--unknown", "/"},
+		{"--since"}, {"--since", "0d", "/"}, {"--since", "-1d", "/"}, {"--since", "1h", "/"},
+		{"--since", "106752d", "/"}, {"--since", "18446744073709551616d", "/"},
+		{"--since", "1d", "--since", "2d", "/"}, {"--since", "1d", "bin/check"},
+		{"dev//app/"}, {"dev/../app/"}, {"//"}, {"//dev/app/"}, {"dev/app/plans/sub/"}, {"/", start.ID},
+	} {
+		if out, err := run(t, outside, "", append([]string{"history"}, args...)...); err == nil {
+			t.Errorf("history %v succeeded:\n%s", args, out)
+		}
+	}
+
+	t.Run("since includes the boundary", func(t *testing.T) {
+		now := time.Date(2026, 12, 15, 11, 12, 13, 42, time.FixedZone("Test", 2*60*60))
+		setClock(t, now)
+		boundary := now.Add(-24 * time.Hour)
+		newDoc(t, dir, "since/memories/before.md", boundary.Add(-time.Nanosecond))
+		at := newDoc(t, dir, "since/memories/at.md", boundary)
+		after := newDoc(t, dir, "since/memories/after.md", boundary.Add(time.Nanosecond))
+		lines := historyLines(t, historyT(t, "--since", "1d", "--recursive", "since/"), 2)
+		wantIn(t, "after the boundary", lines[0], after.ID[:12], "2026-12-14T09:12:13Z")
+		wantIn(t, "at the boundary", lines[1], at.ID[:12], "2026-12-14T09:12:13Z")
+	})
+}
+
+func TestHistoryRowsUseFirstParent(t *testing.T) {
+	first := sqlstore.Version{ID: "first", Fields: sqlstore.Fields{Kind: "script", Name: "check"}}
+	second := sqlstore.Version{ID: "second", Fields: sqlstore.Fields{Kind: "script", Name: "other", Exec: true}}
+	merge := sqlstore.Version{ID: "merge", Fields: sqlstore.Fields{Kind: first.Kind, Name: first.Name, Parents: []string{first.ID, second.ID}}}
+	list := sqlstore.HistoryList{
+		Versions: []sqlstore.Version{merge, first},
+		Parents:  map[string]sqlstore.Version{first.ID: first, second.ID: second},
+	}
+	rows := historyRows(list)
+	if r := rows[0]; r.Action != "revision" || r.Path != "bin/check" || len(r.From) != 0 || r.Executable != nil || !slices.Equal(r.Parents, merge.Parents) {
+		t.Errorf("the merge row is %+v, want the first parent's path and mode with both parent ids", r)
+	}
+	line, err := json.Marshal(rows[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIn(t, "the first version as JSON", string(line), `"parents":[]`)
+
+	delete(list.Parents, second.ID)
+	if r := historyRows(list)[0]; !r.MissingParent || !slices.Equal(r.Parents, merge.Parents) {
+		t.Errorf("the merge row is %+v, want the missing-parent mark and both parent ids", r)
+	}
+}
+
+func TestHistoryPrefixCollision(t *testing.T) {
+	version := strings.Repeat("a", 64)
+	parent := strings.Repeat("b", 64)
+	uniqueParent := strings.Repeat("c", 64)
+	doc := strings.Repeat("d", 32)
+	rows := []historyRow{{VersionID: version, DocID: doc, Action: "revision", Path: "notes/draft.md", Parents: []string{parent, uniqueParent}}}
+	collisions := sqlstore.HistoryIDCollisions{
+		Versions:  map[string]bool{version[:12]: true, parent[:12]: true},
+		Documents: map[string]bool{doc[:12]: true},
+	}
+	var out strings.Builder
+	if err := printScopeHistory(&out, rows, collisions); err != nil {
+		t.Fatal(err)
+	}
+	wantIn(t, "the line with collisions", out.String(), version+" ", `revision "notes/draft.md", merge, doc:`+doc, parent+", "+uniqueParent[:12]+"\n")
+}
+
+func TestHistoryVersionFlag(t *testing.T) {
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	first := writeVersionT(t, s, sqlstore.Change{Kind: "memory", Name: "abcdef", Body: []byte("first\n")})
+	edit := writeVersionT(t, s, nextChange(first, "edit\n"))
+	if historyT(t, "abcdef") != historyT(t, "memories/abcdef.md") {
+		t.Error("a bare hex argument must remain a memory name")
+	}
+	for _, v := range []sqlstore.Version{first, edit} {
+		if got, want := historyT(t, "--version", v.ID[:6]), historyT(t, "doc:"+v.Doc, v.ID); got != want {
+			t.Errorf("the diff of %s is %q, want %q", v.ID, got, want)
+		}
+	}
+
+	missing := strings.Repeat("d", 64)
+	gap := sqlstore.Version{Fields: sqlstore.Fields{Doc: sqlstore.NewDocID(), Parents: []string{missing}, Kind: "note", Name: "gap", Body: sqlstore.BodyHash([]byte("missing body\n"))}, Machine: "elsewhere"}
+	gap.ID = sqlstore.VersionID(gap.Fields)
+	rows := sqlstore.RowSet{Versions: []sqlstore.Version{gap}}
+	for _, n := range []int{1224, 1466} {
+		// These two versions have a six-character prefix in common and different document ids.
+		f := sqlstore.Fields{Doc: fmt.Sprintf("%032x", n+1), Kind: "memory", Name: fmt.Sprintf("collision-%d", n), Body: sqlstore.BodyHash([]byte("collision\n"))}
+		v := sqlstore.Version{Fields: f, ID: sqlstore.VersionID(f), Machine: "elsewhere"}
+		if !strings.HasPrefix(v.ID, "9eef8e") {
+			t.Fatalf("the collision fixture has id %s", v.ID)
+		}
+		rows.Versions = append(rows.Versions, v)
+	}
+	if _, _, err := s.IngestPass([]sqlstore.IngestObject{{Name: "live/history", Rows: rows}}); err != nil {
+		t.Fatal(err)
+	}
+	wantIn(t, "the incomplete history", historyT(t, "notes/"), gap.ID, "missing parent", missing)
+	for _, args := range [][]string{{"--version", gap.ID}, {"doc:" + gap.Doc, gap.ID}, {"notes/gap.md"}} {
+		if _, err := run(t, t.TempDir(), "", append([]string{"history"}, args...)...); !errors.Is(err, sqlstore.ErrNotFound) || !strings.Contains(err.Error(), "read the parent "+missing) {
+			t.Errorf("history %v returns %v, want the missing-parent error", args, err)
+		}
+	}
+	if _, err := run(t, t.TempDir(), "", "history", "--version", "9eef8e"); err == nil || !strings.Contains(err.Error(), "fits 2 versions") {
+		t.Errorf("the ambiguous reference returns %v", err)
+	}
+	for _, args := range [][]string{
+		{"--version"}, {"--version", "abcde"}, {"--version", strings.Repeat("0", 64)},
+		{"--version", edit.ID, "/"}, {"--recursive", "--version", edit.ID}, {"--version", "--since", "1d"},
+	} {
+		if out, err := run(t, t.TempDir(), "", append([]string{"history"}, args...)...); err == nil {
+			t.Errorf("history %v succeeded:\n%s", args, out)
+		}
+	}
+
+	before, _, err := readStoreLog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historyT(t, "/")
+	historyT(t, "--version", edit.ID)
+	historyT(t, "memories/abcdef.md")
+	after, bad, err := readStoreLog(dir)
+	if err != nil || bad != 0 || len(after) != len(before)+3 {
+		t.Fatalf("the three commands add %d events with %d broken lines: %v", len(after)-len(before), bad, err)
+	}
+	for i, want := range [][]string{nil, {"memories/abcdef.md"}, {"memories/abcdef.md"}} {
+		e := after[len(before)+i]
+		if e.Command != "history" || e.Outcome != "ok" || !slices.Equal(e.Paths, want) {
+			t.Errorf("history event %d is %+v, want paths %v", i, e, want)
+		}
 	}
 }
