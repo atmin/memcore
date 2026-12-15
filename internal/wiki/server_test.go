@@ -337,8 +337,12 @@ func TestDocument(t *testing.T) {
 		}
 	}
 	// A browser runs a module script only with the type of JavaScript.
-	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js"} {
-		if ct := get(t, s, f).Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js", "/-/static/history.js", "/-/static/history-view.js", "/-/static/timeline.js"} {
+		w := get(t, s, f)
+		if w.Code != http.StatusOK {
+			t.Errorf("%s got %d, want 200", f, w.Code)
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/javascript") {
 			t.Errorf("%s has the type %q, want text/javascript", f, ct)
 		}
 	}
