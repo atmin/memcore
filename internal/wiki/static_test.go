@@ -107,7 +107,7 @@ func TestNoInlineScript(t *testing.T) {
 	// These modules receive a factory from the page. Each run enters it as text.
 	unsafeSinks := []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"}
 	stringTimer := regexp.MustCompile(`\b(setTimeout|setInterval|setImmediate)\s*\(\s*["'\x60]`)
-	for _, name := range []string{"tokens.js", "diff.js", "history.js", "history-view.js", "timeline.js"} {
+	for _, name := range []string{"tokens.js", "diff.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
 		module, err := static.ReadFile("static/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -120,7 +120,7 @@ func TestNoInlineScript(t *testing.T) {
 		if loc := stringTimer.Find(module); loc != nil {
 			t.Errorf("%s holds %q", name, loc)
 		}
-		if name == "history-view.js" {
+		if name == "history-view.js" || name == "timeline-view.js" {
 			continue
 		}
 		if regexp.MustCompile(`\b(document|window)\.\w|createElement`).Match(module) {

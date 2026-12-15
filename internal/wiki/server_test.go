@@ -337,7 +337,7 @@ func TestDocument(t *testing.T) {
 		}
 	}
 	// A browser runs a module script only with the type of JavaScript.
-	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js", "/-/static/history.js", "/-/static/history-view.js", "/-/static/timeline.js"} {
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js", "/-/static/history.js", "/-/static/history-view.js", "/-/static/timeline.js", "/-/static/timeline-view.js"} {
 		w := get(t, s, f)
 		if w.Code != http.StatusOK {
 			t.Errorf("%s got %d, want 200", f, w.Code)

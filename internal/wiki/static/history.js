@@ -72,32 +72,40 @@ function versionName(version) {
   return version.state === "forgotten" ? "/dev/null" : `${version.path}@${version.version_id.slice(0, 12)}`;
 }
 
-function equalTextNotice(version, parent) {
+function equalTextNotice(version, parent, role) {
   if (version.state === "forgotten") {
+    if (role === "pin" && parent?.state === "readable") return "The pinned version has empty text. This version forgets the document.";
     return parent?.state === "readable" ? "This version forgets an empty document." : "This version forgets the document.";
   }
   if (!parent) return "This first version has empty text.";
-  if (parent.state === "forgotten") return "This version returns the document with empty text.";
+  if (parent.state === "forgotten") {
+    if (role === "pin") return "The pinned version is a forget. The selected version has empty text.";
+    return "This version returns the document with empty text.";
+  }
   return "The text stayed the same.";
 }
 
-function diffSides(version, newText, parent, oldText = "") {
+function diffSides(version, newText, parent, oldText = "", role = "parent") {
   const sides = { oldName: parent ? versionName(parent) : "/dev/null", oldText, newName: versionName(version), newText };
-  if (oldText === newText) sides.notice = equalTextNotice(version, parent);
+  if (oldText === newText) sides.notice = equalTextNotice(version, parent, role);
   return sides;
 }
 
-// historyComparison describes two available diff sides, a pending parent, or the cause of an incomplete diff.
-export function historyComparison(version, parent) {
+// historyComparison describes two diff sides, a pending read, or the cause of an incomplete diff.
+export function historyComparison(version, earlier, { leftID = version.parents[0] ?? null, role = "parent", mismatch = false } = {}) {
   const newText = versionText(version);
   if (newText === null) return { error: `This version's body ${historyBodyIssue(version.state)}` };
-  if (!version.parents.length) return diffSides(version, newText);
-  if (!parent || parent.waiting) return { waiting: true };
-  if (parent.status === 404) return { error: "The first parent has not arrived." };
-  if (!parent.version) return { error: parent.error || "The wiki could not read the first parent." };
-  const oldText = versionText(parent.version);
-  if (oldText === null) return { error: `The first parent's body ${historyBodyIssue(parent.version.state)}` };
-  return diffSides(version, newText, parent.version, oldText);
+  if (leftID === null) return diffSides(version, newText);
+  const side = role === "pin" ? "The pinned version" : "The first parent";
+  const left = earlier?.version;
+  if (mismatch || (left?.doc_id && version.doc_id && left.doc_id !== version.doc_id)) return { error: `${side} belongs to another document.` };
+  if (!earlier || earlier.waiting) return { waiting: true };
+  if (earlier.status === 404) return { error: `${side} has not arrived.` };
+  if (!left) return { error: [`${side} could not be read.`, earlier.error].filter(Boolean).join(" ") };
+  if (left.version_id && left.version_id !== leftID) return { error: `${side} has a different id.` };
+  const oldText = versionText(left);
+  if (oldText === null) return { error: `${side}'s body ${historyBodyIssue(left.state)}` };
+  return diffSides(version, newText, left, oldText, role);
 }
 
 // historySource uses the numbered Source lines and keeps old Markdown as text.

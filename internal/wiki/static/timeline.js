@@ -1,3 +1,5 @@
+import { HISTORY_PAGE_SIZE, historyGroups } from "./history.js";
+
 // timelineModel reads the server's newest-first list in reverse without changing any row or list.
 // For a complete document, known parents precede their children. A scope uses the server's exact time order.
 export function timelineModel(rows, complete = false) {
@@ -42,11 +44,12 @@ export function timelinePair(model, selected, pin = null) {
 }
 
 // timelinePin fixes the known left version. Only its known descendants can be selected.
-export function timelinePin(model, selected) {
+export function timelinePin(model, selected, savedID) {
   if (!model.complete) return null;
-  const pair = timelinePair(model, selected);
-  if (!pair?.left) return null;
-  const id = pair.leftID;
+  const right = model.byID.get(selected);
+  const id = savedID ?? right?.parents[0];
+  const left = model.byID.get(id);
+  if (!right || !left || right.doc_id !== left.doc_id) return null;
   const enabled = new Set([id]);
   const pending = [id];
   while (pending.length) {
@@ -57,7 +60,7 @@ export function timelinePin(model, selected) {
     }
   }
   enabled.delete(id);
-  return { id, enabled };
+  return enabled.has(selected) ? { id, enabled } : null;
 }
 
 // timelineStep visits the next enabled version in the given direction. At the end it keeps the selection.
@@ -71,4 +74,85 @@ export function timelineStep(model, selected, step, pin = null) {
     if (!pin || pin.enabled.has(id)) return id;
   }
   return selected;
+}
+
+// documentEvents places versions at equal steps in document order, even when their clocks disagree.
+export function documentEvents(rows, timeZone) {
+  let index = 0;
+  return historyGroups(rows, timeZone).flatMap(({ day, events }) => events.map(({ row, time }) => ({
+    row, day, time, position: rows.length < 2 ? 0.5 : index++ / (rows.length - 1),
+  })));
+}
+
+// groupEvents gives dots that cannot fit separately one control. Positions measure the usable track width.
+export function groupEvents(events, width, spacing = 36) {
+  const count = Math.max(1, Math.floor(width / spacing));
+  const bins = new Map();
+  for (const event of events) {
+    const bucket = Math.min(count - 1, Math.floor(event.position * count));
+    if (!bins.has(bucket)) bins.set(bucket, []);
+    bins.get(bucket).push(event);
+  }
+  const center = (points) => (points[0].position + points.at(-1).position) / 2;
+  const groups = [];
+  for (const points of bins.values()) {
+    const position = center(points);
+    const prior = groups.at(-1);
+    if (prior && (position - prior.position) * width < spacing) {
+      for (const point of points) prior.events.push(point);
+      prior.position = center(prior.events);
+    } else {
+      groups.push({ events: points, position });
+    }
+  }
+  return groups;
+}
+
+export function nearestEvent(events, position) {
+  position = Math.max(0, Math.min(1, position));
+  let nearest = null;
+  let distance = Infinity;
+  for (const event of events) {
+    const d = Math.abs(event.position - position);
+    if (d >= distance) continue;
+    nearest = event;
+    distance = d;
+  }
+  return nearest;
+}
+
+export function dragState(drag, action) {
+  const { type, pointer, selected } = action;
+  if (type === "start" && drag?.pointer == null) return { pointer, preview: null, commit: null };
+  if (!drag || drag.pointer !== pointer) return drag;
+  if (type === "move") return { pointer, preview: selected, commit: null };
+  if (type === "release") return { pointer: null, preview: null, commit: selected ?? drag.preview };
+  if (type === "cancel") return { pointer: null, preview: null, commit: null };
+  return drag;
+}
+
+export function keyAction(event, active, editable) {
+  if (!active || editable || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return null;
+  if (event.key === "ArrowLeft") return -1;
+  if (event.key === "ArrowRight") return 1;
+  return null;
+}
+
+// entryFor keeps navigation state in the browser entry. Metadata and bodies stay outside it.
+export function entryFor(state, scroll = state.scroll) {
+  const view = state.view === "timeline" ? "timeline" : "list";
+  const mode = state.mode === "level" ? "level" : "document";
+  return {
+    view, mode, selected: state.selected ?? null, activeDoc: state.activeDoc ?? null,
+    originScope: state.originScope ?? null, originSelected: state.originSelected ?? null,
+    recursive: !!state.recursive, shown: state.shown || HISTORY_PAGE_SIZE,
+    tab: state.tab === "version" ? "version" : "diff", pin: view === "timeline" && mode === "document" ? state.pin ?? null : null,
+    fromScope: !!state.fromScope, scroll: Number.isFinite(scroll) ? scroll : null,
+  };
+}
+
+// stillSelected also checks the signal, so a reply from an old visit to the same pair cannot take over.
+export function stillSelected(read, current) {
+  return !!current && !read.signal?.aborted && read.leftID === current.leftID && read.rightID === current.rightID &&
+    read.view === current.view && read.mode === current.mode && read.role === current.role;
 }

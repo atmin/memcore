@@ -1,5 +1,7 @@
 import { httpHref, schemeOf } from "./nav.js";
 import { HISTORY_PAGE_SIZE, historyOf, historyRoute, historyGroups, historyWindow, historyComparison, historyBodyIssue, historySource, latestRequest } from "./history.js";
+import { timelineModel, timelinePair, timelinePin, entryFor, stillSelected } from "./timeline.js";
+import { mountDocumentTimeline, timelineSwitch } from "./timeline-view.js";
 
 const api = "/-/api/history";
 
@@ -68,7 +70,10 @@ export function mountHistory(view) {
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     page.save();
-    history.pushState({ memcoreHistory: { selected: row.version_id, tab, fromScope: true } }, "", httpHref(href));
+    const origin = history.state?.memcoreHistory;
+    const entry = entryFor({ selected: row.version_id, activeDoc: row.doc_id, tab, fromScope: true,
+      originScope: origin?.originScope, originSelected: row.version_id, recursive: origin?.recursive });
+    history.pushState({ memcoreHistory: entry }, "", httpHref(href));
     open(true);
   }
 
@@ -81,20 +86,23 @@ export function mountHistory(view) {
 
 function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route, cached, openDocument, focus) {
   const stored = history.state?.memcoreHistory || {};
-  const state = {
-    selected: stored.selected || (route.kind === "version" ? route.value : null),
-    shown: stored.shown || HISTORY_PAGE_SIZE,
-    recursive: !!stored.recursive,
-    tab: stored.tab === "version" ? "version" : "diff",
-    fromScope: !!stored.fromScope,
-  };
   const isScope = route.kind === "scope";
+  const state = entryFor({
+    ...stored, mode: isScope ? "level" : "document", view: isScope ? "list" : stored.view,
+    selected: stored.selected || (route.kind === "version" ? route.value : null),
+    originScope: isScope ? route.value : stored.originScope,
+  });
   const listRequests = latestRequest();
   const detailRequests = latestRequest();
   const narrow = matchMedia("(max-width: 760px)");
   let rows = [];
   let selected;
   let detail;
+  let model;
+  let timeline;
+  let pin = null;
+  let dragging = false;
+  let previewChanged = false;
   let disposeComparison;
   let scrollTimer;
   let ready = false;
@@ -107,18 +115,23 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
   const back = el("button", { type: "button", hidden: "" }, "Back");
   const events = el("div", { class: "history-events" });
   const earlier = el("button", { type: "button", class: "history-earlier", hidden: "" }, "Show earlier");
-  const list = el("section", { class: "history-list", "aria-label": "Version list" },
-    el("div", { class: "history-tools" }, count, choice, back), events, earlier);
+  const tools = el("div", { class: "history-tools" }, count, choice, back);
+  const list = el("section", { class: "history-list", "aria-label": "Version list" }, tools, events, earlier);
   const info = el("div", {});
   const diffTab = el("button", { type: "button" }, "Diff");
   const versionTab = el("button", { type: "button" }, "Version");
   const preview = el("div", { class: "history-preview" });
+  const dragNotice = el("p", { class: "history-notice history-drag-notice muted", role: "status", hidden: "" }, "Release to select this version.");
   const links = el("div", { class: "docbar history-links" });
   const panel = el("section", { class: "history-detail", "aria-label": "Selected version", hidden: "" },
-    info, el("div", { class: "docbar history-tabs", "aria-label": "Version view" }, diffTab, versionTab), preview, links);
+    info, el("div", { class: "docbar history-tabs", "aria-label": "Version view" }, diffTab, versionTab),
+    el("div", { class: "history-preview-area" }, preview, dragNotice), links);
   const layout = el("div", { class: "history-layout" }, list, panel);
-  const box = el("section", { class: "history-page" },
-    el("header", { class: "history-heading" }, el("h1", {}, "History"), titlePath), layout);
+  const switcher = isScope ? null : timelineSwitch(el, changeView);
+  if (switcher) switcher.element.hidden = true;
+  const timelineHost = el("div", { hidden: "" });
+  const heading = el("header", { class: "history-heading" }, el("h1", {}, "History"), titlePath, switcher?.element);
+  const box = el("section", { class: "history-page" }, heading, timelineHost, layout);
   main.replaceChildren(box);
   document.title = "History - memcore";
   permalink(historyOf(route.kind, route.value));
@@ -134,7 +147,7 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
 
   function save() {
     if (!ready) return;
-    history.replaceState({ ...history.state, memcoreHistory: { ...state, scroll: window.scrollY } }, "");
+    history.replaceState({ ...history.state, memcoreHistory: entryFor(state, window.scrollY) }, "");
   }
 
   function scroll() {
@@ -147,8 +160,9 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
   }
 
   function placeDetail() {
-    if (narrow.matches && selected) buttons.get(selected.version_id)?.parentElement.append(panel);
-    else layout.append(panel);
+    const row = !timeline && narrow.matches ? buttons.get(selected?.version_id)?.parentElement : null;
+    const host = row || layout;
+    if (panel.parentElement !== host) host.append(panel);
   }
 
   function drawRows(visible) {
@@ -166,7 +180,20 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     placeDetail();
   }
 
+  function setDragging(active, restore = true) {
+    if (dragging === active) return;
+    dragging = active;
+    dragNotice.hidden = !active;
+    preview.hidden = active;
+    if (!active && restore && previewChanged) drawPreview();
+  }
+
   function drawPreview() {
+    if (dragging) {
+      previewChanged = true;
+      return;
+    }
+    previewChanged = false;
     disposeComparison?.();
     disposeComparison = undefined;
     diffTab.setAttribute("aria-pressed", String(state.tab === "diff"));
@@ -180,6 +207,10 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
       preview.replaceChildren(notice(error || "The wiki could not read this version."));
       return;
     }
+    if (version.version_id !== detail.rightID || version.doc_id !== selected.doc_id) {
+      preview.replaceChildren(notice("The wiki returned another version."));
+      return;
+    }
     if (state.tab === "version") {
       if (version.state === "readable") {
         preview.replaceChildren(version.text === "" ? notice("This version has empty text.") : historySource(el, version.path, version.text, globalThis.Prism));
@@ -189,10 +220,10 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
       }
       return;
     }
-    const diff = historyComparison(version, detail.parent);
+    const diff = historyComparison(version, detail.parent, detail);
     if (diff.waiting) {
-      preview.replaceChildren(notice("Loading first parent."));
-      if (!detail.parent) loadParent(detail, version.parents[0]);
+      preview.replaceChildren(notice(detail.role === "pin" ? "Loading pinned version." : "Loading first parent."));
+      if (!detail.parent) loadParent(detail);
     } else if (diff.error) {
       preview.replaceChildren(notice(diff.error));
     } else if (diff.notice) {
@@ -204,19 +235,54 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     }
   }
 
-  async function loadParent(request, id) {
+  async function loadParent(request) {
     request.parent = { waiting: true };
-    const { data: version, status, error } = await readVersion(id, request.signal);
-    if (request.signal.aborted) return;
+    const { data: version, status, error } = await readVersion(request.leftID, request.signal);
+    if (!stillSelected(request, detailSelection())) return;
     request.parent = { version, status, error };
     if (state.tab === "diff") drawPreview();
   }
 
-  async function select(row, result) {
-    if (selected === row) return;
+  function detailSelection() {
+    if (!selected) return null;
+    const pair = timeline ? timelinePair(model, selected.version_id, pin) : null;
+    return {
+      rightID: selected.version_id, leftID: pair?.leftID ?? selected.parents[0] ?? null,
+      role: pair && pin ? "pin" : "parent", view: state.view, mode: state.mode,
+      mismatch: pair?.leftState === "mismatch",
+    };
+  }
+
+  async function readSelection(result) {
+    const key = detailSelection();
+    if (!key) return;
+    const previous = detail;
+    let parent;
+    if (previous?.rightID === key.rightID) {
+      if (previous.result?.data && previous.result.data.state !== "missing") result ??= previous.result;
+      if (previous.leftID === key.leftID && previous.parent?.version && previous.parent.version.state !== "missing") parent = previous.parent;
+    }
+    const request = { ...key, signal: detailRequests.start(), result, parent };
+    detail = request;
+    drawPreview();
+    if (result) return;
+    const answer = await readVersion(key.rightID, request.signal);
+    if (!stillSelected(request, detailSelection())) return;
+    request.result = answer;
+    drawPreview();
+  }
+
+  function select(row, result) {
+    if (!row || (timeline && pin && !pin.enabled.has(row.version_id))) return;
+    if (selected === row) {
+      setDragging(false);
+      return;
+    }
+    setDragging(false, false);
     buttons.get(selected?.version_id)?.setAttribute("aria-current", "false");
     selected = row;
     state.selected = row.version_id;
+    if (!isScope) state.activeDoc = row.doc_id;
     buttons.get(row.version_id)?.setAttribute("aria-current", "true");
     permalink(historyOf("version", row.version_id));
     info.replaceChildren(...versionHeading(el, row));
@@ -230,14 +296,59 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     panel.hidden = false;
     panel.scrollTop = 0;
     placeDetail();
-    if (ready && narrow.matches) buttons.get(row.version_id)?.scrollIntoView({ block: "nearest" });
-    const request = { signal: detailRequests.start(), result };
-    detail = request;
-    drawPreview();
+    if (timeline) timeline.set(timelinePair(model, row.version_id, pin), pin);
+    else if (ready && narrow.matches) buttons.get(row.version_id)?.scrollIntoView({ block: "nearest" });
+    readSelection(result);
     save();
-    if (result) return;
-    request.result = await readVersion(row.version_id, request.signal);
-    if (!request.signal.aborted) drawPreview();
+  }
+
+  function togglePin() {
+    if (!selected || !timeline) return;
+    pin = pin ? null : timelinePin(model, selected.version_id);
+    state.pin = pin?.id ?? null;
+    setDragging(false, false);
+    timeline.set(timelinePair(model, selected.version_id, pin), pin);
+    readSelection();
+    save();
+  }
+
+  function placeView() {
+    const horizontal = state.view === "timeline" && !!model;
+    layout.classList.toggle("history-layout-timeline", horizontal);
+    list.hidden = horizontal;
+    info.hidden = horizontal;
+    timelineHost.hidden = !horizontal;
+    switcher?.set(state.view);
+    if (horizontal) {
+      if (!timeline) {
+        timeline = mountDocumentTimeline(el, model, { choose: select, togglePin, describe, previewing: setDragging });
+        timelineHost.replaceChildren(timeline.element);
+        heading.append(back);
+      }
+    } else if (timeline) {
+      timeline.dispose();
+      timeline = undefined;
+      timelineHost.replaceChildren();
+      tools.append(back);
+    }
+    placeDetail();
+  }
+
+  function changeView(next) {
+    if (!model || next === state.view) return;
+    state.view = next;
+    state.pin = null;
+    pin = null;
+    setDragging(false, false);
+    placeView();
+    if (timeline && selected) timeline.set(timelinePair(model, selected.version_id), null);
+    else {
+      const { visible, limit } = historyWindow(rows, state.selected, state.shown);
+      state.shown = limit;
+      drawRows(visible);
+    }
+    readSelection();
+    save();
   }
 
   function showEarlier() {
@@ -304,12 +415,23 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     }
     const found = historyWindow(rows, state.selected, state.shown);
     state.shown = found.limit;
-    drawRows(found.visible);
+    if (!isScope) {
+      model = timelineModel(rows, true);
+      pin = state.pin ? timelinePin(model, found.selected.version_id, state.pin) : null;
+      state.pin = pin?.id ?? null;
+      switcher.element.hidden = false;
+      placeView();
+    }
+    if (!timeline) drawRows(found.visible);
     select(found.selected, version?.data?.version_id === found.selected.version_id ? version : undefined);
     const button = buttons.get(found.selected.version_id);
-    if (restore && focus) (state.fromScope ? back : button).focus({ preventScroll: true });
+    if (restore && focus) {
+      if (state.fromScope) back.focus({ preventScroll: true });
+      else if (timeline) timeline.focus();
+      else button?.focus({ preventScroll: true });
+    }
     if (restore && Number.isFinite(stored.scroll)) window.scrollTo(0, stored.scroll);
-    else if (restore && state.selected) button.scrollIntoView({ block: "nearest" });
+    else if (restore && state.selected) button?.scrollIntoView({ block: "nearest" });
     ready = true;
     save();
   }
@@ -336,6 +458,7 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
       listRequests.cancel();
       detailRequests.cancel();
       disposeComparison?.();
+      timeline?.dispose();
       clearTimeout(scrollTimer);
       narrow.removeEventListener("change", placeDetail);
       window.removeEventListener("scroll", scroll);

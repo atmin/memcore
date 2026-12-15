@@ -88,9 +88,27 @@ test("a diff keeps intentionally empty sides distinct from missing text", () => 
   assert.equal(historyComparison({ ...v, parents: [] }).oldName, "/dev/null");
   assert.equal(historyComparison({ ...v, parents: [] }).newText, "");
   assert.equal(historyComparison({ ...v, parents: [] }).notice, "This first version has empty text.");
-  assert.equal(historyComparison({ ...v, state: "forgotten" }, { version: v }).notice, "This version forgets an empty document.");
+  assert.equal(historyComparison({ ...v, state: "forgotten" }, { version: { ...v, version_id: parent } }).notice, "This version forgets an empty document.");
   assert.equal(historyComparison(v, { version: { ...v, version_id: parent } }).notice, "The text stayed the same.");
-  assert.equal(historyComparison({ ...v, text: "same" }, { version: { ...v, text: "same" } }).notice, "The text stayed the same.");
+  assert.equal(historyComparison({ ...v, text: "same" }, { version: { ...v, version_id: parent, text: "same" } }).notice, "The text stayed the same.");
+});
+
+test("a history diff names an unavailable pin and rejects a different document", () => {
+  const pinned = "c".repeat(64);
+  const v = { version_id: version, doc_id: doc, parents: [parent], path: "memories/fact.md", state: "readable", text: "latest" };
+  const left = { version_id: pinned, doc_id: doc, parents: [], path: v.path, state: "readable", text: "older" };
+  const pin = { leftID: pinned, role: "pin" };
+  assert.equal(historyComparison(v, undefined, pin).waiting, true);
+  assert.equal(historyComparison(v, { version: left }, pin).oldText, "older");
+  assert.equal(historyComparison(v, { version: { ...left, state: "forgotten" } }, pin).oldName, "/dev/null");
+  for (const [state, message] of [["purged", /pinned version.*purged/i], ["missing", /pinned version.*not arrived/i], ["invalid_utf8", /pinned version.*UTF-8/i]]) {
+    assert.match(historyComparison(v, { version: { ...left, state } }, pin).error, message);
+  }
+  assert.match(historyComparison(v, { status: 404 }, pin).error, /pinned version.*not arrived/i);
+  assert.match(historyComparison(v, { version: { ...left, version_id: parent } }, pin).error, /pinned version.*id/i);
+  assert.match(historyComparison(v, { version: { ...left, doc_id: "wrong" } }, pin).error, /pinned version.*another document/i);
+  assert.match(historyComparison(v, undefined, { leftID: parent, mismatch: true }).error, /first parent.*another document/i);
+  assert.match(historyComparison(v, { version: { ...left, version_id: parent, doc_id: "wrong" } }).error, /first parent.*another document/i);
 });
 
 test("a newer history request invalidates earlier responses", async () => {
