@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import * as diff from "../static/diff.js";
 import { bandsOf, changeBlocks, diffOps, renderDiff, splitLines, wordBudget, wordRuns } from "../static/diff.js";
 
 const shared = JSON.parse(readFileSync(new URL("./diff-cases.json", import.meta.url), "utf8"));
@@ -406,6 +407,47 @@ test("bandsOf follows uneven heights of wrapped lines, and drops a band with a m
   assert.deepEqual(bandsOf(changeBlocks(a, b), [], [], 8), []);
 });
 
+test("the center follows repeated unequal changes in either scroll direction", () => {
+  const [a, b] = ["A\nB\nx\ny\nC\nD\nE\n", "A\ni\nj\nk\nB\nC\nv\nD\nE\n"].map(splitLines);
+  const layout = diff.splitLayout(changeBlocks(a, b), [marks(a.length, 10), marks(b.length, 10)], [70, 90]);
+  assert.equal(layout.height, 110);
+  const samples = [
+    [0, [0, 0]], [10, [10, 10]], [25, [10, 25]], [40, [10, 40]], [50, [20, 50]],
+    [60, [30, 50]], [70, [40, 50]], [80, [50, 60]], [85, [50, 65]], [110, [70, 90]],
+  ];
+  for (const [at, positions] of [...samples, ...samples.slice().reverse()]) {
+    assert.deepEqual(diff.splitPositions(layout, at), positions, `at ${at}`);
+  }
+  assert.deepEqual(diff.splitOffsets(layout, 15, 35), [15, 0], "the old insertion point stays at the center");
+  assert.deepEqual(diff.splitOffsets(layout, 50, 70), [30, 10], "the new removal point stays at the center");
+  assert.deepEqual(diff.splitOffsets(layout, 0, 20), [0, 0]);
+  assert.deepEqual(diff.splitOffsets(layout, 90, 110), [40, 20]);
+});
+
+test("wrapped block edges, paired rows and end markers share the same geometry", () => {
+  const [a, b] = ["old1\nold2\n", "new1\nnew2\nextra\n"].map(splitLines);
+  const measured = (...heights) => {
+    let top = 0;
+    return [...heights, 0].map((height) => ({ top, bottom: top += height }));
+  };
+  const layout = diff.splitLayout(changeBlocks(a, b), [measured(10.5, 25), measured(20, 10.25, 30.5)], [35.5, 60.75]);
+  assert.equal(layout.height, 75.5);
+  assert.deepEqual(diff.splitPositions(layout, 20), [10.5, 20], "the first wrapped pair ends together");
+  assert.deepEqual(diff.splitPositions(layout, 45), [35.5, 30.25], "the extra line begins at the old end marker");
+  assert.deepEqual(diff.splitPositions(layout, 75.5), [35.5, 60.75]);
+  assert.equal(diff.bandPath(layout.blocks[0], 8, [16.5, 0]), "M0 16.5C4 16.5 4 0 8 0L8 60.75C4 60.75 4 52 0 52Z");
+
+  for (const [old, newer, sizes, lines] of [
+    [[], b, [0, 60], [marks(0), marks(3)]],
+    [a, [], [40, 0], [marks(2), marks(0)]],
+  ]) {
+    const empty = diff.splitLayout(changeBlocks(old, newer), lines, sizes);
+    assert.equal(empty.height, Math.max(...sizes));
+    assert.deepEqual(diff.splitPositions(empty, empty.height / 2), sizes.map((height) => height / 2));
+    assert.deepEqual(diff.splitPositions(empty, empty.height), sizes);
+  }
+});
+
 // fake is a factory of elements for the tests: a plain object for each element, with its children flattened.
 const fake = (tag, attrs, children) => ({ tag, attrs: attrs || {}, kids: [].concat(children ?? []) });
 
@@ -423,15 +465,15 @@ const hasClass = (name) => (el) => (el.attrs.class || "").split(" ").includes(na
 // split renders two texts in the split view with the fake factory.
 const split = (o, n, oldName = "old.txt", newName = "new.txt") => renderDiff(fake, oldName, newName, o, n, "split");
 
-test("renderDiff keeps the unified element for five arguments, and returns the element and the bands for split", () => {
+test("renderDiff keeps the unified element for five arguments, and returns the element and change blocks for split", () => {
   const unified = renderDiff(fake, "a", "b", "x\n", "y\n");
   assert.equal(unified.tag, "pre");
   assert.equal(unified.attrs.class, "diff");
   const r = split("x\n", "y\n");
-  assert.deepEqual(Object.keys(r).sort(), ["bands", "element"]);
+  assert.deepEqual(Object.keys(r).sort(), ["blocks", "element"]);
   assert.equal(r.element.tag, "div");
   assert.equal(r.element.attrs.class, "cmp");
-  assert.equal(typeof r.bands, "function");
+  assert.deepEqual(r.blocks.map((block) => block.kind), ["change"]);
   assert.equal(renderDiff(fake, "a", "b", "x\n", "y\n", "other").tag, "pre");
 });
 
@@ -494,11 +536,11 @@ test("split keeps an empty line and tells a missing final newline in the line", 
 test("split of equal texts has no changed line and no band, and a final newline alone is one band", () => {
   const same = split("a\nb\n", "a\nb\n");
   assert.equal(find(same.element, (e) => /cmp-(chg|add|del)/.test(e.attrs.class || "") && hasClass("cmp-line")(e)).length, 0);
-  assert.deepEqual(same.bands(marks(2), marks(2), 30), []);
+  assert.deepEqual(bandsOf(same.blocks, marks(2), marks(2), 30), []);
   const alone = split("a", "a\n");
   assert.equal(find(alone.element, hasClass("cmp-eof")).length, 1);
   assert.equal(find(alone.element, hasClass("cmp-chg")).length, 2);
-  assert.deepEqual(alone.bands(marks(1), marks(1), 30).map((g) => g.kind), ["change"]);
+  assert.deepEqual(bandsOf(alone.blocks, marks(1), marks(1), 30).map((g) => g.kind), ["change"]);
 });
 
 test("split passes hostile text to the factory only as strings", () => {
@@ -627,7 +669,7 @@ test("shouldFocus focuses on a plain click, and never on a selection, a control 
 // FakeEl is the one fake element. disabled maps to the attribute, as in a browser.
 class FakeEl {
   constructor(tag, ns) {
-    Object.assign(this, { tag, ns: ns || null, attrs: {}, kids: [], parent: null, listeners: {}, focused: 0, scrolled: [] });
+    Object.assign(this, { tag, ns: ns || null, attrs: {}, kids: [], parent: null, listeners: {}, focused: 0, scrolled: [], style: {} });
     const self = this;
     this.classList = {
       contains: (c) => (self.attrs.class || "").split(" ").includes(c),
@@ -653,7 +695,15 @@ class FakeEl {
   removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
   focus(opts) { this.focused++; this.focusOpts = opts; }
   scrollIntoView(opts) { this.scrolled.push(opts); }
-  closest() { return null; }
+  closest(sel) {
+    if (sel !== ".history-detail" && sel !== ".cmp-side") return null;
+    for (let e = this; e; e = e.parent) if (e.classList.contains(sel.slice(1))) return e;
+    return null;
+  }
+  contains(other) {
+    for (let e = other; e; e = e.parent ?? e.parentElement) if (e === this) return true;
+    return false;
+  }
   // querySelectorAll supports a chain of single-class selectors: ".a" or ".a .b".
   querySelectorAll(sel) {
     const parts = sel.trim().split(/\s+/).map((p) => p.replace(/^\./, ""));
@@ -678,18 +728,37 @@ class FakeEl {
 // gap, env.lh the height of a line, env.border the border of the gap. The fake rectangles of the lines follow them, so a
 // test changes the layout by changing env and firing an observer or the font event. A request or a timer throws.
 function withEnv(fn) {
-  const saved = new Map(["document", "ResizeObserver", "fetch", "setTimeout", "setInterval"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  const globals = ["document", "ResizeObserver", "fetch", "setTimeout", "setInterval", "window", "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle"];
+  const saved = new Map(globals.map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   const env = { top: 5, width: 30, height: 100, lh: 20, border: 2, lineReads: 0, selection: { isCollapsed: true }, observers: [], fonts: new Set() };
+  let nextFrame = 0;
+  const win = Object.assign(new FakeEl("window"), { scrollY: 0, innerHeight: 800, scrollBy(_x, y) {
+    this.scrollY += y;
+    fire(this, "scroll");
+  } });
+  env.win = win;
+  env.frames = new Map();
+  env.flush = () => {
+    const frame = [...env.frames.values()];
+    env.frames.clear();
+    frame.forEach((f) => f());
+  };
+  const shift = (e) => Number(e.style.transform?.match(/translateY\((.*)px\)/)?.[1] ?? 0);
+  const rect = (top, width, height) => ({ top, bottom: top + height, left: 0, width, height });
   env.rectOf = (e) => {
     const idx = Number(e.attrs["data-index"]);
-    if (e.tag === "svg") return { top: env.top, bottom: env.top + env.height, left: 0, width: env.width, height: env.height };
-    if (e.classList.contains("cmp-gap")) return { top: env.top, bottom: env.top + env.height, left: 0, width: env.width + env.border, height: env.height };
+    const top = env.top - win.scrollY - (env.panel?.scrollTop ?? 0);
+    if (e.classList.contains("history-detail")) return rect(env.panelTop, 850, e.clientHeight);
+    if (e.classList.contains("cmp-side")) return rect(top + shift(e), 100, (e.kids.length - 1) * env.lh);
+    if (e.classList.contains("cmp-body")) return rect(top, 230, parseFloat(e.style.height) || env.height);
+    if (e.classList.contains("cmp-gap")) return rect(top, env.width + env.border, env.height);
+    if (e.tag === "svg") return rect(top, env.width, parseFloat(e.parent?.parent?.style.height) || env.height);
     if (e.classList.contains("cmp-line")) {
       env.lineReads++;
-      return { top: env.top + idx * env.lh, bottom: env.top + (idx + 1) * env.lh, width: 100, height: env.lh };
+      return rect(top + shift(e.parent) + idx * env.lh, 100, env.lh);
     }
-    if (e.classList.contains("cmp-end")) return { top: env.top + idx * env.lh, bottom: env.top + idx * env.lh, width: 100, height: 0 };
-    return { top: 0, bottom: 0, left: 0, width: 0, height: 0 };
+    if (e.classList.contains("cmp-end")) return rect(top + shift(e.parent) + idx * env.lh, 100, 0);
+    return rect(0, 0, 0);
   };
   FakeEl.prototype.rectOf = env.rectOf;
   class FakeRO {
@@ -701,20 +770,29 @@ function withEnv(fn) {
   env.fire = (node, size = { width: 10, height: 10 }) => {
     const hit = env.observers.filter((o) => o.live && o.targets.includes(node));
     for (const o of hit) o.cb([{ target: node, contentRect: size }], o);
+    env.flush();
     return hit.length;
   };
   env.live = () => env.observers.filter((o) => o.live);
-  env.fontEvent = () => [...env.fonts].forEach((f) => f());
-  const doc = {
+  env.fontEvent = () => {
+    [...env.fonts].forEach((f) => f());
+    env.flush();
+  };
+  const doc = env.doc = Object.assign(new FakeEl("document"), {
     createElementNS: (ns, tag) => new FakeEl(tag, ns),
     getSelection: () => env.selection,
+    querySelector: (sel) => sel === ".bar" ? { getBoundingClientRect: () => rect(0, 900, env.headerHeight || 0) } : null,
     fonts: {
       addEventListener: (type, fn) => type === "loadingdone" && env.fonts.add(fn),
       removeEventListener: (type, fn) => type === "loadingdone" && env.fonts.delete(fn),
     },
-  };
+  });
   const set = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
   set("document", doc);
+  set("window", win);
+  set("requestAnimationFrame", (fn) => { env.frames.set(++nextFrame, fn); return nextFrame; });
+  set("cancelAnimationFrame", (id) => env.frames.delete(id));
+  set("getComputedStyle", (el) => ({ overflowY: el.classList.contains("history-detail") ? "auto" : "visible" }));
   set("ResizeObserver", FakeRO);
   set("fetch", () => { throw new Error("a request"); });
   set("setTimeout", () => { throw new Error("a timer"); });
@@ -739,6 +817,7 @@ const SIX = ["a\nb\nc\nd\ne\n", "A\nb\nC\nd\nE\n"]; // three blocks, at the line
 // mount returns the comparison of two texts, as wide as width, and the elements that the tests use.
 function mount(env, [o, n] = SIX, width = 1000) {
   const r = wiki.comparison(make, "old.txt", "new.txt", o, n);
+  env.panel?.append(r.element);
   const controls = r.element.querySelector(".cmp-controls");
   if (width !== null) env.fire(controls, { width, height: 400 });
   const tree = {
@@ -996,6 +1075,187 @@ test("a switch of view releases the observers and the font listener of the split
     assert.deepEqual(c.paths().map((p) => p.attrs.d), kept);
     assert.ok(c.isSplit());
     c.dispose();
+  });
+});
+
+const LONG = [
+  "p0\np1\np2\np3\np4\npivot\nd0\nd1\nd2\nd3\nd4\ne0\ne1\ne2\ne3\ne4\n",
+  "p0\np1\np2\np3\np4\na0\na1\na2\na3\na4\na5\npivot\ne0\ne1\ne2\ne3\ne4\n",
+];
+
+test("native scrolling holds the insertion and removal points at the center and keeps the bands attached", () => {
+  withEnv((env) => {
+    env.height = 340;
+    env.win.innerHeight = 120;
+    const c = mount(env, LONG);
+    const [addition, removal] = c.paths();
+    const scroll = (y) => {
+      env.win.scrollY = y + env.top;
+      fire(env.win, "scroll");
+      env.flush();
+    };
+    assert.equal(c.element.querySelector(".cmp-body").style.height, "440px");
+    const reads = env.lineReads;
+    scroll(120);
+    assert.equal(addition.attrs.d, "M0 180C15 180 15 100 30 100L30 220C15 220 15 180 0 180Z");
+    const oldInsertion = c.rows("cmp-old")[5];
+    assert.equal(oldInsertion.getBoundingClientRect().top, 60);
+    scroll(220);
+    assert.equal(removal.attrs.d, "M0 240C15 240 15 280 30 280L30 280C15 280 15 340 0 340Z");
+    assert.equal(c.rows("cmp-new")[12].getBoundingClientRect().top, 60);
+    scroll(120);
+    assert.equal(oldInsertion.getBoundingClientRect().top, 60, "the reverse scroll returns to the same point");
+    assert.deepEqual(c.paths(), [addition, removal], "scrolling reuses the paths");
+    assert.equal(env.lineReads, reads + 3, "only the test reads line rectangles during scroll");
+    scroll(320);
+    assert.equal(c.rows("cmp-old").at(-1).getBoundingClientRect().bottom, 120);
+    assert.equal(c.rows("cmp-new").at(-1).getBoundingClientRect().bottom, 120);
+  });
+});
+
+test("keyboard destinations use the centered distance in the active scroll container", () => {
+  for (const usePanel of [false, true]) withEnv((env) => {
+    env.height = 340;
+    env.headerHeight = 20;
+    env.win.innerHeight = 140;
+    env.top = 70;
+    if (usePanel) {
+      env.panelTop = 30;
+      env.panel = Object.assign(make("section", { class: "history-detail" }), {
+        clientHeight: 110, clientTop: 0, scrollTop: 0, scrollBy(_x, y) {
+          this.scrollTop += y;
+          fire(this, "scroll");
+        },
+      });
+    }
+    const host = env.panel || env.win;
+    const viewportTop = usePanel ? env.panelTop : env.headerHeight;
+    const center = (viewportTop + env.win.innerHeight) / 2;
+    const c = mount(env, LONG);
+    for (const [key, block, at] of [["ArrowDown", 0, 160], ["ArrowDown", 1, 290], ["ArrowUp", 0, 160]]) {
+      fire(c.focus(), "keydown", { key });
+      env.flush();
+      assert.equal(host.scrollY ?? host.scrollTop, env.top + at - center);
+      assert.deepEqual(c.paths().filter(hasClass("cmp-active")).map((e) => e.attrs["data-block"]), [String(block)]);
+    }
+    if (usePanel) assert.equal(env.win.scrollY, 0);
+  });
+});
+
+test("the detail comparison centers on the area below the sticky header", () => {
+  withEnv((env) => {
+    env.height = 340;
+    env.win.innerHeight = 140;
+    env.headerHeight = 52;
+    env.panelTop = 27;
+    env.top = 70;
+    env.panel = Object.assign(make("section", { class: "history-detail" }), {
+      clientHeight: 100, clientTop: 0, scrollTop: 0, scrollBy(_x, y) {
+        this.scrollTop += y;
+        fire(this, "scroll");
+      },
+    });
+    const c = mount(env, LONG);
+    const insertion = c.rows("cmp-old")[5];
+    const center = (env.headerHeight + env.panelTop + env.panel.clientHeight) / 2;
+    for (const distance of [160, 170, 160]) {
+      env.panel.scrollTop = env.top + distance - center;
+      fire(env.panel, "scroll");
+      env.flush();
+      assert.equal(insertion.getBoundingClientRect().top, center);
+    }
+    env.panel.scrollTop = 20;
+    fire(c.focus(), "keydown", { key: "ArrowDown" });
+    env.flush();
+    assert.equal(env.panel.scrollTop, env.top + 160 - center);
+    assert.equal(insertion.getBoundingClientRect().top, center);
+    assert.equal(env.win.scrollY, 0);
+  });
+});
+
+test("a find selection stays visible once, then lets the reader scroll away", () => {
+  withEnv((env) => {
+    env.height = 340;
+    env.win.innerHeight = 120;
+    const c = mount(env, LONG);
+    const end = c.rows("cmp-old")[14];
+    const node = { parentElement: end };
+    const range = { startContainer: node, endContainer: node, getBoundingClientRect: () => end.getBoundingClientRect() };
+    env.selection = { isCollapsed: false, rangeCount: 1, getRangeAt: () => range };
+    env.win.scrollY = 225;
+    assert.equal(end.getBoundingClientRect().top, 60, "the native find puts its text in view");
+    fire(env.doc, "selectionchange");
+    fire(env.win, "scroll");
+    env.flush();
+    assert.ok(end.getBoundingClientRect().bottom <= env.win.innerHeight);
+    assert.equal(env.win.scrollY, 325);
+    assert.equal(env.selection.getRangeAt(0), range, "the native selection is unchanged");
+    env.win.scrollY = 25;
+    fire(env.win, "scroll");
+    env.flush();
+    assert.equal(env.win.scrollY, 25);
+    assert.ok(end.getBoundingClientRect().top > env.win.innerHeight);
+  });
+});
+
+test("pointer selection remains native while alignment continues", () => {
+  withEnv((env) => {
+    env.height = 340;
+    env.win.innerHeight = 120;
+    const c = mount(env, LONG);
+    const node = { parentElement: c.rows("cmp-old")[14] };
+    const range = { startContainer: node, endContainer: node, getBoundingClientRect: () => node.parentElement.getBoundingClientRect() };
+    fire(c.focus(), "pointerdown", { pointerId: 3, isPrimary: true });
+    env.selection = { isCollapsed: false, rangeCount: 1, getRangeAt: () => range };
+    fire(env.doc, "selectionchange");
+    fire(env.win, "pointerup", { pointerId: 3 });
+    fire(env.doc, "selectionchange");
+    env.win.scrollY = 225;
+    fire(env.win, "scroll");
+    env.flush();
+    assert.equal(env.win.scrollY, 225, "a native selection does not cause a second scroll");
+    assert.ok(node.parentElement.getBoundingClientRect().top > env.win.innerHeight, "alignment still moves the column");
+  });
+});
+
+test("resizing a long comparison can restore the compact layout", () => {
+  withEnv((env) => {
+    env.height = 340;
+    env.win.innerHeight = 120;
+    const c = mount(env, LONG);
+    const body = c.element.querySelector(".cmp-body");
+    env.win.scrollY = 125;
+    fire(env.win, "scroll");
+    env.flush();
+    assert.equal(body.style.height, "440px");
+    assert.ok(c.columns().some((column) => column.style.transform));
+    env.win.innerHeight = 350;
+    fire(env.win, "resize");
+    env.flush();
+    assert.equal(body.style.height, "");
+    assert.ok(c.columns().every((column) => !column.style.transform));
+    assert.equal(c.element.querySelector(".cmp-bands").attrs.viewBox, "0 0 30 340");
+  });
+});
+
+test("disposing during scrolling cancels the queued frame and releases the scroll listener", () => {
+  withEnv((env) => {
+    env.height = 340;
+    env.win.innerHeight = 120;
+    const c = mount(env, LONG);
+    env.win.scrollY = 100;
+    fire(env.win, "scroll");
+    fire(env.win, "scroll");
+    assert.equal(env.frames.size, 1);
+    fire(c.button("Unified"), "click");
+    assert.equal(env.frames.size, 0);
+    assert.equal(env.win.listeners.scroll.length, 0);
+    fire(c.button("Side by side"), "click");
+    fire(env.win, "scroll");
+    assert.equal(env.frames.size, 1);
+    c.dispose();
+    assert.equal(env.frames.size, 0);
+    assert.equal(env.win.listeners.scroll.length, 0);
   });
 });
 

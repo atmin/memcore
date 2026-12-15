@@ -166,6 +166,7 @@ html:has(.cmp-comparison) { scrollbar-gutter: stable; }
 .cmp-focus:focus-visible { outline: 2px solid var(--hunk); outline-offset: 2px; }
 .cmp { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); font: 13px/1.5 var(--mono); overflow: hidden; }
 .cmp-head, .cmp-body { display: grid; grid-template-columns: minmax(0, 1fr) 9% minmax(0, 1fr); }
+.cmp-body { overflow: clip; overflow-anchor: none; }
 .cmp-head { border-bottom: 1px solid var(--border); color: var(--muted); }
 .cmp-name { padding: 4px 10px; min-width: 0; overflow-wrap: anywhere; }
 .cmp-name:first-child { grid-column: 1; }

@@ -1,8 +1,6 @@
-// The diff of the review page. It ports the diff of memcore review, lineChanges and unified of
-// internal/commands/lines.go, so the page and the command show the same changed lines. The page calls only
-// renderDiff, so a diff library can replace this module later. Such a library is vendored under static/vendor,
-// pinned by SHA-256, and served from the origin of the wiki, as DOMPurify is. The module touches no DOM by itself,
-// so node --test imports it.
+// The diff of the wiki. It ports lineChanges and unified of internal/commands/lines.go, so the wiki and
+// memcore review show the same changed lines. The page uses the renderer and the geometry of the split view.
+// The module touches no DOM by itself, so node --test imports it.
 
 // diffContext is the count of kept lines around each change.
 const diffContext = 3;
@@ -237,6 +235,24 @@ function edge(measures, i) {
   return m && Number.isFinite(m.top) && Number.isFinite(m.bottom) ? m : null;
 }
 
+function rangeOf(measures, { from, to }) {
+  const first = edge(measures, from);
+  if (!first) return null;
+  if (from === to) return { top: first.top, bottom: first.top };
+  const last = from === to - 1 ? first : edge(measures, to - 1);
+  return last && { top: first.top, bottom: last.bottom };
+}
+
+// bandPath returns SVG path data in gap coordinates after applying each column's vertical shift.
+export function bandPath({ old, new: newer }, width, [oldShift, newShift] = [0, 0]) {
+  const a = old.top + oldShift;
+  const b = old.bottom + oldShift;
+  const c = newer.top + newShift;
+  const d = newer.bottom + newShift;
+  const mid = width / 2;
+  return `M0 ${a}C${mid} ${a} ${mid} ${c} ${width} ${c}L${width} ${d}C${mid} ${d} ${mid} ${b} 0 ${b}Z`;
+}
+
 // bandsOf returns the bands between the changed blocks, as [{ kind, block, d }] in block order. Each side gives an
 // array or a lookup function. The index names a line or the end marker after the last line. Its measure gives
 // { top, bottom }. An empty interval uses the top at its index. A missing or non-finite measure gives no band.
@@ -244,22 +260,85 @@ function edge(measures, i) {
 export function bandsOf(blocks, oldMeasures, newMeasures, gap) {
   const bands = [];
   if (!Number.isFinite(gap)) return bands;
-  const mid = gap / 2;
   blocks.forEach((block, index) => {
-    const side = (measures, { from, to }) => {
-      const first = edge(measures, from);
-      if (!first) return null;
-      if (from === to) return { top: first.top, bottom: first.top };
-      const last = from === to - 1 ? first : edge(measures, to - 1);
-      return last && { top: first.top, bottom: last.bottom };
-    };
-    const o = side(oldMeasures, block.old);
-    const n = side(newMeasures, block.new);
-    if (!o || !n) return;
-    const d = `M0 ${o.top}C${mid} ${o.top} ${mid} ${n.top} ${gap} ${n.top}L${gap} ${n.bottom}C${mid} ${n.bottom} ${mid} ${o.bottom} 0 ${o.bottom}Z`;
-    bands.push({ kind: block.kind, block: index, d });
+    const old = rangeOf(oldMeasures, block.old);
+    const newer = rangeOf(newMeasures, block.new);
+    if (old && newer) bands.push({ kind: block.kind, block: index, d: bandPath({ old, new: newer }, gap) });
   });
   return bands;
+}
+
+// splitLayout assigns a shared distance to each unchanged run, pair, and unpaired tail.
+// Only change blocks need line measurements. The browser supplies each column's height separately.
+export function splitLayout(blocks, [oldMeasures, newMeasures], heights) {
+  const spans = [];
+  const bounds = [];
+  let height = 0;
+  let from = [0, 0];
+  function advance(to) {
+    const length = Math.max(0, to[0] - from[0], to[1] - from[1]);
+    if (length > 0) spans.push({ start: height, end: height + length, from, to });
+    height += length;
+    from = to;
+  }
+  blocks.forEach((block, index) => {
+    const old = rangeOf(oldMeasures, block.old);
+    const newer = rangeOf(newMeasures, block.new);
+    if (!old || !newer) return;
+    advance([old.top, newer.top]);
+    const start = height;
+    for (const pair of block.pairs) {
+      const a = edge(oldMeasures, pair.old);
+      const b = edge(newMeasures, pair.new);
+      if (a && b) advance([a.bottom, b.bottom]);
+    }
+    advance([old.bottom, newer.bottom]);
+    bounds[index] = { kind: block.kind, old, new: newer, start, end: height };
+  });
+  advance(heights);
+  return { spans, blocks: bounds, height, heights };
+}
+
+// splitPositions maps the shared distance back to the same point in both columns.
+export function splitPositions({ spans, height, heights }, distance) {
+  if (distance <= 0) return [0, 0];
+  if (distance >= height) return heights;
+  let lo = 0;
+  let hi = spans.length - 1;
+  while (lo < hi) {
+    const middle = Math.floor((lo + hi) / 2);
+    if (spans[middle].end < distance) lo = middle + 1;
+    else hi = middle;
+  }
+  const { start, end, from, to } = spans[lo];
+  const fraction = (distance - start) / (end - start);
+  return from.map((point, side) => point + (to[side] - point) * fraction);
+}
+
+const clamp = (value, limit) => Math.min(Math.max(0, limit), Math.max(0, value));
+
+// splitOffsets gives the column translations for the visible interval in shared coordinates.
+export function splitOffsets(layout, start, end) {
+  const visible = end - start;
+  return splitPositions(layout, start + visible / 2).map((position, side) =>
+    start - clamp(position - visible / 2, layout.heights[side] - visible));
+}
+
+// splitDestination returns the shared viewport top that centers a block where possible, or null if absent.
+export function splitDestination(layout, block, visible) {
+  const range = layout.blocks[block];
+  return range ? clamp((range.start + range.end - visible) / 2, layout.height - visible) : null;
+}
+
+// splitSelection finds the shared scroll position that shows a point in one column.
+export function splitSelection(layout, side, position, visible) {
+  const point = clamp(position, layout.heights[side]);
+  const span = layout.spans.find(({ to }) => point <= to[side]);
+  if (!span) return null;
+  const length = span.to[side] - span.from[side];
+  const fraction = length ? (point - span.from[side]) / length : 0;
+  const center = span.start + (span.end - span.start) * fraction;
+  return clamp(center - visible / 2, layout.height - visible);
 }
 
 // textRuns returns the children of the text of a line: the line without its newline, with a span for each changed run.
@@ -300,7 +379,7 @@ function splitSide(make, side, lines, info) {
   return make("div", { class: `cmp-side cmp-${side}-side` }, rows);
 }
 
-// splitView returns { element, bands } for the two columns of the split view. Each line has a data-index, the number
+// splitView returns the element and change blocks for the two columns. Each line has a data-index, the number
 // and the sign are empty elements that the style draws from data attributes, so they are not copied with the text.
 function splitView(make, oldName, newName, oldText, newText) {
   const a = splitLines(oldText);
@@ -330,13 +409,12 @@ function splitView(make, oldName, newName, oldText, newText) {
       splitSide(make, "new", b, newInfo),
     ]),
   ]);
-  return { element, bands: (oldMeasures, newMeasures, gap) => bandsOf(blocks, oldMeasures, newMeasures, gap) };
+  return { element, blocks };
 }
 
 // renderDiff returns the element of the diff from oldText to newText: a pre with the class diff, and a span for each
 // row, with the class of its kind. make builds an element as el of wiki.js does: a string child is text, never
-// HTML. With the sixth argument "split" it returns { element, bands } for two columns. bands takes each side's
-// measures by array or lookup function and the width of the gap. It returns paths as bandsOf does.
+// HTML. With the sixth argument "split" it returns { element, blocks } for two columns.
 export function renderDiff(make, oldName, newName, oldText, newText, view) {
   if (view === "split") return splitView(make, oldName, newName, oldText, newText);
   return make("pre", { class: "diff" }, diffRows(oldName, newName, oldText, newText).map((row) => make("span", { class: row.kind }, row.text + "\n")));

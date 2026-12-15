@@ -237,15 +237,15 @@ func TestEmptyRootNamesImport(t *testing.T) {
 }
 
 // TestReviewPageWritesNothing checks the single review request, the read-only review page and the local comparison.
-// The comparison reaches diff.js only through renderDiff and holds its own view buttons.
+// The comparison uses the renderer and the pure split geometry from diff.js and holds its own view buttons.
 func TestReviewPageWritesNothing(t *testing.T) {
 	data, err := static.ReadFile("static/wiki.js")
 	if err != nil {
 		t.Fatal(err)
 	}
 	js := string(data)
-	if !strings.Contains(js, `import { renderDiff } from "./diff.js";`) || strings.Count(js, `"./diff.js"`) != 1 {
-		t.Error(`wiki.js imports more than renderDiff from ./diff.js, or not it`)
+	if !strings.Contains(js, `import { bandPath, renderDiff, splitDestination, splitLayout, splitOffsets, splitSelection } from "./diff.js";`) || strings.Count(js, `"./diff.js"`) != 1 {
+		t.Error(`wiki.js does not import only the renderer and split geometry from ./diff.js`)
 	}
 	start := strings.Index(js, "pages.review = async function () {")
 	if start < 0 {
@@ -291,6 +291,7 @@ func TestReviewPageWritesNothing(t *testing.T) {
 		"export function viewFor(", "export function keyStep(", "export function nextBlock(", "export function shouldFocus(",
 		"export const SPLIT_MIN_WIDTH = 720;",
 		"renderDiff(", "fits(", "new ResizeObserver(", "document.fonts", "loadingdone", "document.createElementNS(", "scrollIntoView(",
+		"requestAnimationFrame(paint)", "cancelAnimationFrame(frame)",
 		`"Side by side"`, `"Unified"`, "aria-pressed", "dispose",
 	} {
 		if !strings.Contains(helper, want) {
@@ -300,7 +301,8 @@ func TestReviewPageWritesNothing(t *testing.T) {
 	if !regexp.MustCompile(`import \{[^}]*\bfits\b[^}]*\} from "./tokens.js";`).MatchString(js) {
 		t.Error("wiki.js does not import fits from tokens.js")
 	}
-	// The helper may hold its view buttons and local listeners, and nothing that writes, sends or waits.
+	// The split view may schedule its paint. The helper holds nothing that writes, sends or waits.
+	split := regexp.MustCompile(`(?ms)^function mountSplit\(.*?^\}`).FindString(helper)
 	for _, bad := range []string{
 		"fetch(", "navigator.clipboard", "innerHTML", "outerHTML", "insertAdjacentHTML", "XMLHttpRequest", "sendBeacon", "WebSocket",
 		`"form"`, `"input"`, "method", "setTimeout", "setInterval", "requestAnimationFrame", "eval(", "new Function", "location.", "history.",
@@ -308,6 +310,9 @@ func TestReviewPageWritesNothing(t *testing.T) {
 		check := helper
 		if bad == "history." {
 			check = strings.Replace(check, `from "./history.js";`, "", 1)
+		}
+		if bad == "requestAnimationFrame" {
+			check = strings.Replace(check, split, strings.Replace(split, "requestAnimationFrame(paint)", "", 1), 1)
 		}
 		if strings.Contains(check, bad) {
 			t.Errorf("the helper of wiki.js holds %s", bad)

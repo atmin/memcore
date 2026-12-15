@@ -4,7 +4,7 @@
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
 import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
-import { renderDiff } from "./diff.js";
+import { bandPath, renderDiff, splitDestination, splitLayout, splitOffsets, splitSelection } from "./diff.js";
 import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MAX_LINES, fits } from "./tokens.js";
 import { historyOf, historyRoute, historyLookup, historyPathResult } from "./history.js";
 import { mountHistory, readHistory } from "./history-view.js";
@@ -43,30 +43,35 @@ export function shouldFocus(e, selection) {
 }
 
 function measureAt(rows, offset) {
+  const measured = new Map();
   return (index) => {
     const row = rows[index];
     if (!row) return null;
-    const { top, bottom } = row.getBoundingClientRect();
-    return { top: top - offset, bottom: bottom - offset };
+    if (!measured.has(index)) {
+      const { top, bottom } = row.getBoundingClientRect();
+      measured.set(index, { top: top - offset, bottom: bottom - offset });
+    }
+    return measured.get(index);
   };
 }
 
-// mountSplit measures the two columns against the SVG and keeps the focus and active block local to the comparison.
-function mountSplit(content, { element, bands }) {
+// mountSplit draws both columns in the existing scroll container and keeps the active block local.
+function mountSplit(content, { element, blocks }) {
   element.classList.add("cmp-focus");
   element.setAttribute("tabindex", "0");
   element.setAttribute("role", "group");
   element.setAttribute("aria-label", "Side-by-side comparison");
   const columns = [...element.querySelectorAll(".cmp-side")];
   const sides = columns.map((col) => [...col.querySelectorAll(".cmp-line"), col.querySelector(".cmp-end")]);
-  const blocks = new Map();
+  const changedRows = new Map();
   for (const row of sides.flat()) {
     const id = row.getAttribute("data-block");
     if (id === null) continue;
     const block = Number(id);
-    if (!blocks.has(block)) blocks.set(block, []);
-    blocks.get(block).push(row);
+    if (!changedRows.has(block)) changedRows.set(block, []);
+    changedRows.get(block).push(row);
   }
+  const body = element.querySelector(".cmp-body");
   const gap = element.querySelector(".cmp-gap");
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("class", "cmp-bands");
@@ -74,63 +79,195 @@ function mountSplit(content, { element, bands }) {
   gap.append(svg);
   content.replaceChildren(element);
 
+  const detail = element.closest(".history-detail");
+  const panel = detail && getComputedStyle(detail).overflowY === "auto" ? detail : null;
+  const bar = document.querySelector(".bar");
   const paths = new Map();
+  let layout;
+  let width;
+  let aligned = false;
+  let shifts = [0, 0];
   let active = -1;
   let disposed = false;
-  function drawBands() {
-    if (disposed) return;
-    const { top, width, height } = svg.getBoundingClientRect();
-    paths.clear();
-    if (!Number.isFinite(top) || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+  let dirty = false;
+  let frame;
+  let pointer = null;
+  let pointerRange;
+  let selection;
+
+  function viewport() {
+    const first = Math.max(0, bar?.getBoundingClientRect().bottom ?? 0);
+    if (!panel) return [first, window.innerHeight];
+    const top = panel.getBoundingClientRect().top + panel.clientTop;
+    return [Math.max(first, top), Math.min(window.innerHeight, top + panel.clientHeight)];
+  }
+
+  function measure(visible) {
+    const box = svg.getBoundingClientRect();
+    const rects = columns.map((col) => col.getBoundingClientRect());
+    if (!(box.width > 0) || !(box.height > 0)) {
+      layout = undefined;
+      aligned = false;
+      paths.clear();
       svg.removeAttribute("viewBox");
       svg.replaceChildren();
       return;
     }
-    const [old, newer] = sides.map((rows) => measureAt(rows, top));
+    const heights = rects.map((rect) => rect.height);
+    width = box.width;
+    layout = splitLayout(blocks, sides.map((rows, side) => measureAt(rows, rects[side].top)), heights);
+    aligned = visible > 0 && Math.max(...heights) > visible;
+    const height = aligned ? layout.height : (body.style.height ? Math.max(...heights) : box.height);
+    body.style.height = aligned ? `${height}px` : "";
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-    for (const { kind, block, d } of bands(old, newer, width)) {
-      const path = document.createElementNS(SVG_NS, "path");
-      path.setAttribute("class", `cmp-band cmp-band-${kind}`);
-      path.setAttribute("data-block", String(block));
-      path.setAttribute("d", d);
-      path.classList.toggle("cmp-active", active === block);
-      paths.set(block, path);
-    }
+    const next = [];
+    layout.blocks.forEach(({ kind }, block) => {
+      let path = paths.get(block);
+      if (!path) {
+        path = document.createElementNS(SVG_NS, "path");
+        path.setAttribute("class", `cmp-band cmp-band-${kind}`);
+        path.setAttribute("data-block", String(block));
+        path.classList.toggle("cmp-active", active === block);
+      }
+      next.push([block, path]);
+    });
+    paths.clear();
+    for (const [block, path] of next) paths.set(block, path);
     svg.replaceChildren(...paths.values());
   }
 
+  function paint() {
+    frame = undefined;
+    if (disposed) return;
+    const [first, last] = viewport();
+    const changed = dirty;
+    dirty = false;
+    if (changed) measure(panel?.clientHeight ?? last - first);
+    if (!layout) return;
+    let offsets = [0, 0];
+    if (aligned) {
+      let { top } = body.getBoundingClientRect();
+      const found = selection;
+      selection = undefined;
+      if (found) top = revealSelection(found, top, first, last);
+      const start = Math.min(layout.height, Math.max(0, first - top));
+      const end = Math.max(start, Math.min(layout.height, last - top));
+      if (!changed && start === end) return;
+      offsets = splitOffsets(layout, start, end);
+    }
+    if (!changed && offsets.every((offset, side) => offset === shifts[side])) return;
+    shifts = offsets;
+    for (const [side, column] of columns.entries()) {
+      column.style.transform = shifts[side] ? `translateY(${shifts[side]}px)` : "";
+    }
+    for (const [block, path] of paths) path.setAttribute("d", bandPath(layout.blocks[block], width, shifts));
+  }
+
+  function schedule() {
+    if (!disposed && frame === undefined) frame = requestAnimationFrame(paint);
+  }
+
+  function remeasure() {
+    dirty = true;
+    schedule();
+  }
+
+  function scroll() {
+    if (aligned) schedule();
+  }
+
+  function selectedRange() {
+    const current = document.getSelection();
+    return current?.rangeCount && !current.isCollapsed ? current.getRangeAt(0) : null;
+  }
+
+  function selectionChanged() {
+    const range = selectedRange();
+    selection = undefined;
+    if (!aligned || !range || pointer !== null || range === pointerRange) return;
+    const column = range.startContainer.parentElement?.closest(".cmp-side");
+    const side = columns.indexOf(column);
+    if (side < 0 || !column.contains(range.endContainer)) return;
+    selection = { range, side };
+    schedule();
+  }
+
+  // The browser can find text at its current position before the columns catch up to the native scroll.
+  // Reveal that match once in shared coordinates, then leave subsequent scrolling alone.
+  function revealSelection({ range, side }, top, first, last) {
+    if (range !== selectedRange() || last <= first) return top;
+    const { top: from, bottom: to } = range.getBoundingClientRect();
+    const center = (from + to) / 2 - shifts[side];
+    const start = Math.min(layout.height, Math.max(0, first - top));
+    const end = Math.max(start, Math.min(layout.height, last - top));
+    const shifted = center + splitOffsets(layout, start, end)[side];
+    if (shifted >= first && shifted < last) return top;
+    const destination = splitSelection(layout, side, center - top, last - first);
+    if (destination === null) return top;
+    (panel || window).scrollBy(0, top + destination - first);
+    return body.getBoundingClientRect().top;
+  }
+
+  function pointerDown(e) {
+    if (e.isPrimary && e.button === 0) pointer = e.pointerId;
+  }
+
+  function pointerEnd(e) {
+    if (pointer !== e.pointerId) return;
+    pointer = null;
+    pointerRange = selectedRange();
+  }
+
   function markBlock(block, selected) {
-    for (const row of blocks.get(block) || []) row.classList.toggle("cmp-active", selected);
+    for (const row of changedRows.get(block) || []) row.classList.toggle("cmp-active", selected);
     paths.get(block)?.classList.toggle("cmp-active", selected);
   }
 
   function keydown(e) {
     const step = keyStep(e, document.getSelection());
-    if (!step || !blocks.size) return;
+    if (!step || !changedRows.size) return;
     e.preventDefault();
     markBlock(active, false);
-    active = nextBlock(blocks.size, active, step);
+    active = nextBlock(changedRows.size, active, step);
     markBlock(active, true);
-    blocks.get(active)[0].scrollIntoView({ block: "nearest", inline: "nearest" });
+    const [first, last] = viewport();
+    const destination = aligned ? splitDestination(layout, active, last - first) : null;
+    if (destination === null) changedRows.get(active)[0].scrollIntoView({ block: "nearest", inline: "nearest" });
+    else (panel || window).scrollBy(0, body.getBoundingClientRect().top + destination - first);
   }
 
   function click(e) {
     if (shouldFocus(e, document.getSelection())) element.focus({ preventScroll: true });
   }
 
-  const geometry = new ResizeObserver(drawBands);
+  const geometry = new ResizeObserver(remeasure);
   for (const column of columns) geometry.observe(column);
   geometry.observe(gap);
   const fonts = document.fonts;
-  fonts?.addEventListener("loadingdone", drawBands);
+  fonts?.addEventListener("loadingdone", remeasure);
+  panel?.addEventListener("scroll", scroll, { passive: true });
+  window.addEventListener("scroll", scroll, { passive: true });
+  window.addEventListener("resize", remeasure);
+  window.addEventListener("pointerup", pointerEnd);
+  window.addEventListener("pointercancel", pointerEnd);
+  document.addEventListener("selectionchange", selectionChanged);
+  element.addEventListener("pointerdown", pointerDown);
   element.addEventListener("keydown", keydown);
   element.addEventListener("click", click);
-  drawBands();
+  remeasure();
 
   return () => {
     disposed = true;
+    if (frame !== undefined) cancelAnimationFrame(frame);
     geometry.disconnect();
-    fonts?.removeEventListener("loadingdone", drawBands);
+    fonts?.removeEventListener("loadingdone", remeasure);
+    panel?.removeEventListener("scroll", scroll);
+    window.removeEventListener("scroll", scroll);
+    window.removeEventListener("resize", remeasure);
+    window.removeEventListener("pointerup", pointerEnd);
+    window.removeEventListener("pointercancel", pointerEnd);
+    document.removeEventListener("selectionchange", selectionChanged);
+    element.removeEventListener("pointerdown", pointerDown);
     element.removeEventListener("keydown", keydown);
     element.removeEventListener("click", click);
   };
