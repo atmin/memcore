@@ -18,6 +18,8 @@ Each part is one package of `internal/`, and `cmd/memcore` holds the entry point
    `nav.js` handles navigation and `tokens.js` handles highlighting. `diff.js` builds both views of a comparison and computes the band paths. `wiki.js` measures the lines and draws the SVG. `node --test` checks the helpers and comparison. See [Wiki](wiki.md).
 
    History reads a metadata list from the store, then reads each selected version separately. The CLI and wiki share the rows. `history.js` groups rows by the browser's day. `history-view.js` renders the history page and keeps its selection in the browser entry.
+
+   `history-view.js` imports `timeline.js` and `timeline-view.js`. `timeline.js` finds ancestry, comparison pairs and positions on the date axis. `timeline-view.js` draws the tracks and handles keys and pointer gestures. Both history views use the comparison from `wiki.js`.
 9. **UI** (`ui`). The icon of memcore, and the opener that sends a link of the wiki to the default browser.
 
 The module depends on two libraries: `modernc.org/sqlite`, a SQLite in pure Go, and `github.com/klauspost/compress`. The standard library does the rest, including the requests to the bucket and the encryption of an object.

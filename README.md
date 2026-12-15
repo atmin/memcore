@@ -10,7 +10,7 @@ Agents forget between sessions, so you repeat the same instructions again and ag
 
 A sync delivers the store to a bucket as sealed objects, and fetches the objects of your other machines. The same sync archives the transcripts of Claude Code and Codex, redacted. `search` ranks the documents, and then finds the lines of these transcripts. `purge` removes a body or a session for good. `memcore ui` opens the local wiki to browse and search the store. Review shows the diff of each held version in Side by side or Unified.
 
-History shows changes to a level, a folder or a document. It can open earlier versions of forgotten documents.
+History shows changes to a level, a folder or a document in a list or on a timeline. Choose a change to see its diff. You can also read a version, even after a forget, while the store holds its text.
 
 `memcore reflect` finds your corrections in new transcripts, and says which of them memory should have prevented. With the learn skill, an agent then turns those corrections into changes of memory.
 

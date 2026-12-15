@@ -119,6 +119,8 @@ The page is plain JavaScript with no build step. `wiki.js` imports five ES modul
 - `history.js` gives the addresses, local dates, row selection and states of the two sides of a diff.
 - `history-view.js` reads the lists and individual versions and displays them. It keeps each history view in its browser entry.
 
+`history-view.js` imports two more modules. `timeline.js` gives the date axis, grouped changes, comparison pairs and pin rules. `timeline-view.js` draws the tracks and handles keyboard and pointer input.
+
 `wiki.js` builds the page. `node --test` checks the helpers and the comparison in `wiki.js`, with no npm.
 
 `wiki.js` reaches a highlighter only through `highlightLines` of `tokens.js`. So another highlighter can replace that one function, and keep its tests.
@@ -140,6 +142,8 @@ The path at the top of each page is a row of crumbs, one for each folder above t
 - Each folder in the menu opens in place, as a tree. Its lines load on its first opening.
 - On the page of a folder that holds folders, a last crumb `›` opens a tree of those folders only.
 - A click outside the menu closes it.
+
+History beside the crumbs opens the changes to the current level, folder or document. On a history page, the Copy link icon copies the address of the selected version.
 
 In a menu, these keys work:
 - Down and Up move the selection.
@@ -176,15 +180,29 @@ A change of document view replaces the current browser entry and drops the fragm
 
 For example, open a document from its folder, choose Source, click a line, and choose Rendered. The click on the line added an entry, and Rendered replaced it. So the first Back shows Source, and the second shows the folder.
 
+List, Timeline, Document and Level switches in History stay in the current browser entry. A reload restores the view, scope, selection, tab, child-level choice, visible rows and scroll. The entry also keeps a pin while you remain in the Document timeline. The Document history link in List opens a separate entry. Back restores the scope list and its state.
+
 ### History of changes
 
 Use History beside the crumbs of a level, a folder or a document. It also appears when the page selects one held document and Raw is unavailable. A forgotten or ambiguous path offers a history link for each matching document id. A move keeps the same document id.
 
-The list shows each change under the browser's local day and time. A level offers Include child levels. The list shows 50 rows at first. Show earlier reveals 50 more. A link to an earlier version reveals its row too.
+List opens first and shows each change under the browser's local day and time. A level with child levels offers Include child levels. The list shows 50 rows at first. Show earlier reveals 50 more. A link to an earlier version reveals its row too.
 
 Choose a row to inspect its Diff or Version. On a narrow screen, the detail opens below that row. The diff uses the first parent. A first version or a forget gives an empty side. When the parent or either body is unavailable, the page names the cause and omits the diff. Version still shows any readable text as source.
 
-From a scope, Document history opens the history of the selected document. Back restores the scope, its child-level choice, visible rows, selection and scroll. The Copy link icon after the crumbs copies the selected version's address. The address still reaches that version after the document moves.
+Choose Timeline to put the track above the comparison. In Level, the documents share a local date axis. A move out of the scope leaves its previous path on the row. The comparison names the paths of the versions it uses.
+
+Level shows 50 document rows at first. Show earlier adds 50 more. Below 720 CSS px in the timeline, path labels sit above their tracks.
+
+The hollow dot marks the earlier version, and the filled dot marks the selected version. If the earlier version falls outside the scope, its caption gives the path once the wiki reads it. Open a count of overlapping dots to choose by local time and short id. A `!` marks a version whose first parent has a later write time.
+
+Earlier and Later step through changes in time order in Level. Document spaces its changes evenly and places parents before children even when their clocks disagree. Left and Right step in the same order when the timeline has focus. Drag along a track to preview another selection, then release to read its comparison.
+
+Choose Document for the selected document's full timeline. Pin left fixes the earlier side at its current version. While pinned, you can select the versions that descend from it through known parents. Unpin restores the comparison with the first parent. Switching to Level or List clears the pin.
+
+On a direct document or version link, the first switch to Level opens the level of your selected version. Level returns to the same scope on later switches, including a folder where you opened Document. If the current version falls outside that scope, Level restores the last selected change there.
+
+The selected version's address still reaches it after a move. Open it in a new tab to select that version in List.
 
 The addresses use these forms.
 

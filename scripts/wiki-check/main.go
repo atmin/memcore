@@ -2,14 +2,16 @@
 // of Go runs a browser, so a person checks that the page runs no script of a document, loads no remote image, and
 // opens the right page for a relative link, a [[name]] link and a link of the scheme memcore. The person also checks
 // a script as text, the menus of the crumbs and the box of Cmd+K. Last, the person checks the highlighted code, the
-// views of a document, the anchors of headings, the raw text, both views of Review and the history of a scope.
+// views of a document, the anchors of headings, the raw text, both views of Review and History in List and Timeline.
 //
 //	go run ./scripts/wiki-check
 //
 // The check writes a fixture into a temporary store. A second temporary store supplies the version of missing.sh.
-// The check ingests the version alone to model a body that has not arrived. It serves the fixture on a free port
-// of 127.0.0.1 until Ctrl-C, and prints the address and the checks. It reads and writes nothing of the person's
-// store. The printed commands build the CLI into the temporary folder and run it with isolated HOME and MEMCORE_HOME.
+// The check ingests the version alone to model a body that has not arrived. It also ingests dated versions of a
+// memory and a plan. Run the command and browser in the same time zone to see those versions at noon on the
+// stated days. It serves the fixture on a free port of 127.0.0.1 until Ctrl-C, and prints the address and the checks.
+// It reads and writes nothing of the person's store. The printed commands build the CLI into the temporary folder
+// and run it with isolated HOME and MEMCORE_HOME.
 // The mark serve.stopped in the temporary store prevents a CLI check from starting a resident memcore.
 // No test runs this command, and memcore never calls it.
 package main
@@ -21,6 +23,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/atmin/memcore/internal/commands"
 	"github.com/atmin/memcore/internal/sqlstore"
@@ -312,6 +315,73 @@ func historyFixture(st *sqlstore.Store) (sqlstore.Version, error) {
 	return revised, nil
 }
 
+// timelineFixture gives the memory three linked versions, with the forget of a plan between its first two.
+func timelineFixture(st *sqlstore.Store) error {
+	const heading = `---
+description: "Read when you prepare a release."
+type: project
+---
+
+# Release checklist
+
+`
+	var rows sqlstore.RowSet
+	add := func(day int, fields sqlstore.Fields, text, reason string) string {
+		if !fields.Forgotten {
+			body := []byte(text)
+			fields.Body = sqlstore.BodyHash(body)
+			rows.Bodies = append(rows.Bodies, body)
+		}
+		v := sqlstore.Version{
+			ID: sqlstore.VersionID(fields), Fields: fields, Reason: reason, Machine: "wiki-check",
+			Time: time.Date(2026, time.December, day, 12, 0, 0, 0, time.Local).UnixNano(),
+		}
+		rows.Versions = append(rows.Versions, v)
+		return v.ID
+	}
+
+	release := sqlstore.Fields{Doc: sqlstore.NewDocID(), Level: "timeline", Kind: "memory", Name: "release"}
+	first := add(11, release, heading+`- Build from a clean checkout.
+- Run the smoke test against staging.
+- Copy the log to the old tracker.
+- Verify the checksums.
+- Read the release notes before tagging.
+`, "Record the release steps.")
+	release.Parents = []string{first}
+	revised := add(13, release, heading+`- Build from a clean checkout.
+- Run the smoke test against a disposable store.
+- Verify the checksums.
+- Open a copy of the oldest supported store.
+- Read the release notes before tagging.
+`, "Run the checks without staging credentials.")
+	release.Parents = []string{revised}
+	add(14, release, heading+`- Build from a clean checkout.
+- Run the smoke test against a disposable store.
+- Verify the signed checksums.
+- Open a copy of the oldest supported store.
+- Save the smoke test log with the build hash.
+- Read the release notes before tagging.
+`, "Keep the build hash with the smoke test log.")
+
+	rollout := sqlstore.Fields{Doc: sqlstore.NewDocID(), Level: "timeline", Kind: "plan", Name: "rollout"}
+	planned := add(11, rollout, `---
+description: "Read when you stage a rollout."
+---
+
+# Staged rollout
+
+Reserve a staging store for the next release.
+`, "Reserve time for the staged rollout.")
+	rollout.Parents = []string{planned}
+	rollout.Forgotten = true
+	add(12, rollout, "", "The release will use a disposable store.")
+
+	if _, _, err := st.IngestPass([]sqlstore.IngestObject{{Name: "timeline/rows", Rows: rows}}); err != nil {
+		return fmt.Errorf("ingest the timeline fixture: %w", err)
+	}
+	return nil
+}
+
 // shellQuote gives the printed shell command a literal argument.
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
@@ -353,6 +423,10 @@ func run() error {
 	}
 	revised, err := historyFixture(st)
 	if err != nil {
+		st.Close()
+		return err
+	}
+	if err := timelineFixture(st); err != nil {
 		st.Close()
 		return err
 	}
@@ -479,6 +553,28 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 
     Compare times and changes with the wiki. The CLI uses UTC. The wiki uses the browser's day and time.
     The revision's diff shows the same changes in both places. These commands start no resident memcore.
+
+33. Open %[1]s/-/history/scope/timeline in a browser with the same time zone as this command.
+    List opens first and shows five changes at local noon from 11 to 14 December 2026. Choose Timeline.
+    Level shows two document rows sharing a date axis. On release.md, choose 13 December. Its left endpoint
+    and diff come from the memory's 11 December version.
+    Check that the diff changes the smoke test, removes the old tracker and adds a check on the oldest store.
+    Choose Earlier. The 12 December forget compares with the 11 December version of rollout.md.
+    Choose Later. The 13 December change compares with the 11 December version of release.md again.
+34. Choose Document, choose Pin left, then choose Later. The 14 December version compares with 11 December.
+    Reload and check that the pin and the same two versions remain. Unpin to compare with 13 December.
+    Choose Earlier to step back. Check the reasons and paths above the diff.
+    Choose Version, reload and check the same selection and tab. Copy link gives the selected version's address.
+35. Choose Level again. The same change is selected on the shared axis. Choose List, open Document history
+    from a change and check that Back restores the list and selection. Repeat with Include child levels in work.
+36. In Timeline, Tab to the track and press Left and Right. They step one change at a time. Drag across several
+    dots. The endpoints preview the selection, and a release reads the comparison once. On a touch screen, start
+    a drag and interrupt it with a scroll. The former selection remains.
+37. Open %[1]s/-/history/scope/work, choose Timeline and find the count on release-checks.md. Open it and choose
+    a change by local time and short id. Change the window width and check that the groups redraw while the
+    selection stays. Below 720 CSS px in the timeline, the path labels stack above the tracks.
+38. Repeat in the light and dark schemes. Check that the dates, selected and earlier endpoints, focus, reason
+    and changed lines stay legible. Narrow the comparison to switch to Unified, then widen it again.
 
 Ctrl-C ends the check.
 `, base, binary, cli, revised.ID)
