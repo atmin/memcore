@@ -97,6 +97,93 @@ export function diffOps(a, b) {
   ];
 }
 
+// wordBudget is the most tokens of changed pairs that changeBlocks compares by words. Past it, the pairs that remain
+// keep whole-line marks. The first pair that does not fit also ends the word comparison of the later pairs, even a
+// smaller one that would fit.
+export const wordBudget = 4096;
+
+// tokensOf splits a line into runs of letters, marks and digits, runs of whitespace, and runs of other characters. The
+// marks after whitespace or other characters stay with them, not with the word that follows.
+function tokensOf(text) {
+  return text.match(/[\p{L}\p{M}\p{N}]+|\s+\p{M}*|[^\p{L}\p{M}\p{N}\s]+\p{M}*/gu) || [];
+}
+
+// runsOf joins the tokens into runs { text, changed }, and merges the neighbours of one kind.
+function runsOf(tokens, flags) {
+  const runs = [];
+  tokens.forEach((text, i) => {
+    const last = runs[runs.length - 1];
+    if (last && last.changed === flags[i]) last.text += text;
+    else runs.push({ text, changed: flags[i] });
+  });
+  return runs;
+}
+
+// wordRuns compares the words of two lines, with diffOps on their tokens. It returns { old, new, tokens }: the runs of
+// each line, which join back to the line, and the count of tokens of both. It returns null, before the comparison,
+// when the tokens pass the budget.
+export function wordRuns(oldLine, newLine, budget = wordBudget) {
+  const a = tokensOf(oldLine);
+  const b = tokensOf(newLine);
+  const tokens = a.length + b.length;
+  if (tokens > budget) return null;
+  const oldFlags = [];
+  const newFlags = [];
+  for (const op of diffOps(a, b)) {
+    if (op.kind !== "+") oldFlags.push(op.kind === "-");
+    if (op.kind !== "-") newFlags.push(op.kind === "+");
+  }
+  return { old: runsOf(a, oldFlags), new: runsOf(b, newFlags), tokens };
+}
+
+// changeBlocks groups each uninterrupted run of edits of diffOps into a block { kind, old, new, pairs }. The intervals
+// old and new are half-open { from, to } line indices, and one of them is empty for an addition or a removal. A block
+// pairs its lines in order, and leaves the excess lines unpaired. A pair has the runs of its words, or null for both
+// when the budget of tokens is spent. The budget is shared by all pairs, and a pair past it ends the word work.
+export function changeBlocks(a, b, budget = wordBudget) {
+  const ops = diffOps(a, b);
+  const blocks = [];
+  let o = 0;
+  let n = 0;
+  let left = budget;
+  let spent = false;
+  for (let i = 0; i < ops.length; ) {
+    if (ops[i].kind === " ") {
+      o++;
+      n++;
+      i++;
+      continue;
+    }
+    const old = { from: o, to: o };
+    const now = { from: n, to: n };
+    for (; i < ops.length && ops[i].kind !== " "; i++) {
+      if (ops[i].kind === "-") old.to++;
+      else now.to++;
+    }
+    o = old.to;
+    n = now.to;
+    const kind = old.to === old.from ? "add" : now.to === now.from ? "del" : "change";
+    const pairs = [];
+    const most = Math.min(old.to - old.from, now.to - now.from);
+    for (let k = 0; k < most; k++) {
+      const pair = { old: old.from + k, new: now.from + k, oldRuns: null, newRuns: null };
+      if (!spent) {
+        const r = wordRuns(a[pair.old], b[pair.new], left);
+        if (r) {
+          left -= r.tokens;
+          pair.oldRuns = r.old;
+          pair.newRuns = r.new;
+        } else {
+          spent = true;
+        }
+      }
+      pairs.push(pair);
+    }
+    blocks.push({ kind, old, new: now, pairs });
+  }
+  return blocks;
+}
+
 // hunkRange writes the lines from+1 to to of a hunk, as the unified format does.
 function hunkRange(from, to) {
   if (to - from === 0) return `${from},0`;
