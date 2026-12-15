@@ -2,12 +2,13 @@
 // of Go runs a browser, so a person checks that the page runs no script of a document, loads no remote image, and
 // opens the right page for a relative link, a [[name]] link and a link of the scheme memcore. The person also checks
 // a script as text, the menus of the crumbs and the box of Cmd+K. Last, the person checks the highlighted code, the
-// views of a document, the anchors of headings and the raw text.
+// views of a document, the anchors of headings, the raw text and both views of Review.
 //
 //	go run ./scripts/wiki-check
 //
-// It writes a fixture into a new store in a temporary folder, and serves it on a free port
-// of 127.0.0.1 until Ctrl-C. It prints the address and the checks. It reads and writes nothing of the person's
+// The check writes a fixture into a temporary store. A second temporary store supplies the version of missing.sh.
+// The check ingests the version alone to model a body that has not arrived. It serves the fixture on a free port
+// of 127.0.0.1 until Ctrl-C, and prints the address and the checks. It reads and writes nothing of the person's
 // store. No test runs this command, and memcore never calls it.
 package main
 
@@ -145,24 +146,89 @@ A memory of a second level.
 `, false},
 }
 
-// skillOne and skillTwo are the accepted and the held version of the skill of the check. The held version holds a
-// line of HTML, which the review page shows as text.
 const (
-	skillOne = "---\nname: check\ndescription: \"Use when you check the review page.\"\n---\n\n# Check\n\nRead the page.\nLook at the diff.\n"
-	skillTwo = "---\nname: check\ndescription: \"Use when you check the review page.\"\n---\n\n# Check\n\nRead the page twice.\nLook at the diff.\n<script>document.title = \"PWNED by a diff\"</script>\n"
+	skillHead = `---
+name: check
+description: "Use when you check the review page."
+---
+
+# Check
+
+`
+	skillExample = " example from end to end. Start at its first word, and follow the sentence even when it wraps onto another row in the comparison. Check where each band meets the text."
+	skillOne     = skillHead + `Read the page once.
+Keep the title visible.
+Read the short` + skillExample + `
+Look at the diff.
+Use the older example.
+Keep the notes.
+`
+	skillTwo = skillHead + `Read the page twice.
+Keep the title visible.
+Read the long` + skillExample + `
+Look at the diff.
+Keep the notes.
+<script>document.title = "PWNED by a diff"</script>
+`
+	renameOne = `#!/bin/sh
+echo "Start the check"
+echo "Use the old settings"
+echo "Read the output"
+echo "Keep the old report"
+echo "Finish the check"
+`
+	renameTwo = `#!/bin/sh
+echo "Start the check"
+echo "Use the new settings"
+echo "Read the output"
+echo "Finish the check"
+echo "Print a summary"
+`
 )
 
-// heldRevise writes the skill of the check, accepts its first version, and writes a held second version.
-func heldRevise(st *sqlstore.Store) error {
-	v1, err := st.Write(sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "skill", Name: "check/SKILL.md", Body: []byte(skillOne)})
+// heldRevise adds held changes for an edit, a rename, a forget and a body that has not arrived.
+func heldRevise(st *sqlstore.Store, sourceDir string) error {
+	for _, f := range []struct {
+		kind, oldName, newName, oldBody, newBody string
+		forgotten                                bool
+	}{
+		{"skill", "check/SKILL.md", "check/SKILL.md", skillOne, skillTwo, false},
+		{"script", "before-rename.sh", "after-rename.sh", renameOne, renameTwo, false},
+		{"script", "retire.sh", "retire.sh", "#!/bin/sh\necho \"This script can go\"", "", true},
+	} {
+		v, err := st.Write(sqlstore.Change{
+			Doc: sqlstore.NewDocID(), Level: "work", Kind: f.kind, Name: f.oldName, Body: []byte(f.oldBody),
+		})
+		if err != nil {
+			return fmt.Errorf("write the first version of %s: %w", f.oldName, err)
+		}
+		if err := st.Accept([]string{v.ID}); err != nil {
+			return fmt.Errorf("accept the first version of %s: %w", f.oldName, err)
+		}
+		if _, err := st.Write(sqlstore.Change{
+			Parents: []string{v.ID}, Level: "work", Kind: f.kind, Name: f.newName, Body: []byte(f.newBody), Forgotten: f.forgotten,
+		}); err != nil {
+			return fmt.Errorf("write the held version of %s: %w", f.newName, err)
+		}
+	}
+	return heldMissing(st, sourceDir)
+}
+
+// heldMissing models a fetch that brings the version of a script before its body.
+func heldMissing(st *sqlstore.Store, sourceDir string) error {
+	source, err := sqlstore.Open(sourceDir)
 	if err != nil {
-		return fmt.Errorf("write the skill of the check: %w", err)
+		return fmt.Errorf("open the source store: %w", err)
 	}
-	if err := st.Accept([]string{v1.ID}); err != nil {
-		return fmt.Errorf("accept the skill of the check: %w", err)
+	defer source.Close()
+	v, err := source.Write(sqlstore.Change{
+		Doc: sqlstore.NewDocID(), Level: "work", Kind: "script", Name: "missing.sh", Body: []byte("#!/bin/sh\necho \"Still on the source machine\"\n"),
+	})
+	if err != nil {
+		return fmt.Errorf("write the script with the missing body: %w", err)
 	}
-	if _, err := st.Write(sqlstore.Change{Parents: []string{v1.ID}, Level: "work", Kind: "skill", Name: "check/SKILL.md", Body: []byte(skillTwo)}); err != nil {
-		return fmt.Errorf("revise the skill of the check: %w", err)
+	if _, _, err := st.IngestPass([]sqlstore.IngestObject{{Name: "live/rows", Rows: sqlstore.RowSet{Versions: []sqlstore.Version{v}}}}); err != nil {
+		return fmt.Errorf("ingest the version of missing.sh: %w", err)
 	}
 	return nil
 }
@@ -216,7 +282,7 @@ func run() error {
 			return fmt.Errorf("write the fixture: %w", err)
 		}
 	}
-	if err := heldRevise(st); err != nil {
+	if err := heldRevise(st, filepath.Join(tmp, "source")); err != nil {
 		st.Close()
 		return err
 	}
@@ -271,26 +337,42 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     type menus, and press Enter: the note opens.
 17. Escape closes the box, and so does a click outside it. Tab keeps the focus in the box. Cmd+P on macOS, or
     Ctrl+P on another system, still opens the print dialog of the browser.
-18. Every page shows Review (2) in the header. A click on it opens %[1]s/-/review.
-19. The review page lists work/bin/run.sh whole, with green lines, and work/skills/check/SKILL.md with a red line
-    and green lines. The line <script>document.title = "PWNED by a diff"</script> shows as text, and the title of
-    the tab does not start with PWNED. The colours read in the light and the dark scheme of the system.
-20. One click on a line memcore accept <version> selects the whole line. The page starts with one line that
-    accepts both versions. The page shows no button, apart from the crumbs.
-21. On %[1]s/work/memories/hostile.md, in the light and the dark scheme, the fence go shows colours, and the
+18. Every page shows Review (5) in the header. Click it and check that it opens %[1]s/-/review.
+    Give the comparisons at least 720 CSS px.
+    Four comparisons open in Side by side. work/bin/run.sh adds every line, with /dev/null on the left.
+    work/bin/retire.sh removes every line, with /dev/null on the right and a note about the forget.
+    work/bin/after-rename.sh names before-rename.sh on the left and after-rename.sh on the right.
+    work/bin/missing.sh shows the note "Its body has not arrived." It has no comparison or view buttons.
+19. In both themes, check the signs, line numbers and bands for added, removed and changed lines.
+    Check that the marks in changed lines match the words that differ. A whole addition or removal tapers to its empty side.
+    The line <script>document.title = "PWNED by a diff"</script> shows as text. The tab title never starts with PWNED.
+20. Resize while the comparison stays at least 720 CSS px wide. The long line in the skill wraps.
+    Scroll the page. Both columns move together, and each band meets the same lines as before.
+    Below 720 CSS px, the comparisons show Unified and disable Side by side.
+    Widen them again. They restore Side by side.
+21. Give the skill comparison focus with Tab or a click. Press Down twice, then Up.
+    Each key visits a changed block, marks its lines and band, and scrolls the block into view.
+    Repeat in the renamed script. Its keys leave the skill's active block alone.
+    Try the keys with a text selection, and with a menu open. Try Cmd+P or Ctrl+P.
+22. Choose Unified in the skill. It shows the unified diff with hunk lines. The other comparisons keep Side by side.
+    Narrow and widen the comparison again. The skill keeps Unified until you choose Side by side.
+    The network panel shows one request to /-/api/review. A change of view sends no request.
+23. One click on a line memcore accept <version> selects the whole line. The line at the top names all five versions.
+    Check that the individual and combined commands stay the same in both views. The page has no control that runs accept.
+24. On %[1]s/work/memories/hostile.md, in the light and the dark scheme, the fence go shows colours, and the
     fence unknownlanguage stays plain. The fence html shows its script tag as text. Each Copy of a fence gives the
     whole block. Source shows [[fact]] as it is. The network panel shows no request for the raw text at a change
     of view or at Copy.
-22. The link "the heading review" reaches the heading review, also on a second click after a scroll. The link
+25. The link "the heading review" reaches the heading review, also on a second click after a scroll. The link
     Review of the header still opens its page. The link from fact.md, each repeated heading, !!! and the Cyrillic
     heading each reach their heading, also after a reload.
-23. From %[1]s/work/memories, open hostile.md, choose Source, click the number of a line, and choose Rendered.
+26. From %[1]s/work/memories, open hostile.md, choose Source, click the number of a line, and choose Rendered.
     The first Back shows Source, and the second shows the folder. %[1]s/work/memories/hostile.md?view=source#L3
     shows line 3 below the header. A copy of some lines holds no number.
-24. %[1]s/work/bin/tool.sh opens in Source, highlighted. Wrap breaks its long token, and the number stays at the
+27. %[1]s/work/bin/tool.sh opens in Source, highlighted. Wrap breaks its long token, and the number stays at the
     start of the line. %[1]s/work/bin/long.sh shows plain text with no numbers. Copy and Download of long.sh give
     both markers.
-25. Raw, Download and Copy work for hostile.md, tool.sh and long.sh, and Download saves each under its name.
+28. Raw, Download and Copy work for hostile.md, tool.sh and long.sh, and Download saves each under its name.
     %[1]s/-/raw/work/memories/hostile.md shows the tags as text, and the title never starts with PWNED. No
     request goes to example.com. run.sh and work/skills/check/SKILL.md show their notes with no bar, and
     %[1]s/-/raw/work/bin/run.sh and %[1]s/-/raw/work/skills/check/SKILL.md give 409.

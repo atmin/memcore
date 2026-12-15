@@ -18,7 +18,7 @@ The server gives the page six answers under the prefix:
 - `/-/api/page?path=<path>` gives the content of a path: the text of a document, or the lines of a folder. A line of a folder carries `"folder": true`. A document can also carry `raw`, as [The raw text](#the-raw-text) states.
 - `/-/api/search?q=<words>` gives the best 50 documents that hold every word, with the cut of the text that matches. [The search of the documents](interface.md#the-search-of-the-documents) states the rank. With `prefix=1`, the last word also matches as a prefix, so `wik` matches `wiki`.
 - `/-/api/paths` gives the path of each document that has a page, of each level and of each topic folder. A folder carries `"folder": true`.
-- `/-/api/review` gives what `review` prints. Each held version comes with its path, its version id of 12 characters, its first line and its notes. It also comes with two texts, the accepted one and the held one, and no diff. Each other block of `review` comes as its text.
+- `/-/api/review` gives what `review` prints. Each held version has its path, its version id of 12 characters, its summary line and its notes. The fields `old` and `new` give the accepted and held texts. The fields `old_name` and `new_name` give their names. The boolean `diff` is false when the held body is unreadable. The server sends no computed diff. The other blocks of `review` come as text.
 - `/-/raw/<path>` gives the raw text of one version of a document, as [The raw text](#the-raw-text) states.
 - `/-/version` gives the version of memcore and the store that it serves.
 
@@ -83,12 +83,14 @@ A change of view and each Copy use the answer that the page loaded. Raw and Down
 
 ### The limits
 
-Prism runs on a text of at most 262,144 UTF-8 bytes and 10,000 lines. A text counts one line, plus one for each line feed. The page checks both limits before Prism or a split runs.
+Prism and Side by side require at most 262,144 UTF-8 bytes and 10,000 lines per text. A text counts one line, plus one for each line feed. Source and the fences of Rendered handle larger texts as follows.
 - A text over 10,000 lines shows as one plain text node, with no line spans and no numbers.
 - A text over the bytes alone shows as plain line spans. In Source, they keep their numbers.
 - The fences of one article render at most 10,000 line spans together. A fence past that shows as one plain text node.
 
 Copy, Raw and Download always give the whole text, also over the limits.
+
+Review uses Unified when either text exceeds either limit. Pairs of changed lines share a budget of 4,096 tokens. When a pair exceeds the remaining budget, that pair and every later pair keep whole-line marks.
 
 ### The files of the page
 
@@ -98,14 +100,22 @@ The page loads Prism with `data-manual`, so Prism highlights nothing by itself. 
 
 The page is plain JavaScript with no build step. It has three ES modules, which `wiki.js` imports:
 - `nav.js` holds the pure functions of the page. They give the paths, the views, the slugs of headings, the rows of a tree and its keys. They also give the fuzzy match and the rows of the box of Cmd+K.
-- `diff.js` holds the diff of the review page. It ports the diff of `review`, and a table of cases in `internal/wiki/js` pins the two to the same lines.
+- `diff.js` holds the line and word comparison and calculates the paths of the bands. A table of cases in `internal/wiki/js` pins Unified and `review` to the same lines.
 - `tokens.js` chooses the language of a text, applies the limits, and splits the tokens of Prism into lines. It builds elements only through the factory that `wiki.js` gives it.
 
-`node --test` checks the three modules with the tests in `internal/wiki/js`, with no npm. `wiki.js` builds the page.
+`wiki.js` builds the page. `node --test` checks the three modules and the comparison in `wiki.js`, with no npm.
 
 `wiki.js` reaches a highlighter only through `highlightLines` of `tokens.js`. So another highlighter can replace that one function, and keep its tests.
 
-`wiki.js` reaches the diff only through `renderDiff` of `diff.js`. So a diff library can replace that one module, and keep its tests. Such a library is a new dependency. It is vendored, pinned by SHA-256, and served from the origin of the wiki, as DOMPurify is.
+`wiki.js` reaches the diff only through `renderDiff` of `diff.js`. It passes an element factory, the two version names and the two texts. Five arguments give the Unified element. A sixth argument of `"split"` gives `{ element, bands }` for Side by side. Each column gives its lines indices and places an end marker after its last line. Each changed line identifies its block.
+
+`bands` takes the measures of each side and the width of the gap. Each side gives an array or a lookup function by index. The index names a line or its end marker. Each measure gives `{ top, bottom }` relative to the SVG. The callback gives plain path data as `{ kind, block, d }`.
+
+`wiki.js` measures the boundaries that the bands need and draws them as SVG in the gap. The SVG stays out of the layout. The page redraws the bands when the columns or gap resize, and when fonts finish loading.
+
+Leaving Side by side disconnects the observer of the columns and gap, and removes the font, click and key listeners. The comparison's disposer also disconnects the width observer and removes the view button listeners. Unloading the page releases the comparisons.
+
+A diff library can replace `diff.js` and keep its tests. Such a library is a new dependency. It is vendored, pinned by SHA-256, and served from the origin of the wiki, as DOMPurify is.
 
 ## Navigation
 
@@ -152,16 +162,25 @@ For example, open a document from its folder, choose Source, click a line, and c
 
 ## The review page
 
-The review page at `memcore://app/review` shows what `review` prints. A held version is a version of a skill, a script or a conventions file that no accept covers yet.
-- Each held version shows its first line, a link to its document, and its notes.
-- Its diff against the accepted version follows, in the unified format with 3 kept lines. `diff.js` computes it in the page from the two texts.
-- Each line of the diff is text, with a colour for an added line, a removed line and a hunk line. No line of a held version enters the page as HTML.
-- Below the diff, a line `memcore accept <version>` waits to be copied. One click selects the whole line. With two or more held versions, the page also starts with one line that accepts all of them.
-- The conflicts, the objects that the last sync refused, and the undelivered versions follow as text.
+The review page at `memcore://app/review` shows what `review` prints. A held version is a version of a skill, a script or a conventions file that no accept covers yet. Each held version shows a summary, a link to its document and its notes. When the held body is unavailable, the notes give the cause in place of a comparison. The conflicts, refused objects and undelivered versions follow as text.
 
-The review shows no button and no form, and the page sends no request that writes. The crumbs of the header keep their buttons, which only open menus. Only you run `accept`, at a terminal.
+A comparison has two buttons, **Side by side** and **Unified**. It opens in Side by side when both texts fit the limits and the comparison is at least 720 CSS px wide. Below that width, the comparison shows Unified and disables Side by side. When the width returns, the comparison restores your last choice.
 
-The header of each page links to the review page. It shows `Review (<n>)` when `n` versions are held.
+Side by side names both versions and shows their lines with their original numbers. Long lines wrap, and both columns scroll together. Signs and bands mark added, removed and changed lines. Marks within replacement lines show the words that differ.
+
+An addition tapers to its insertion point on the old side. A removal tapers to its former position on the new side. A first version has an empty old column, and a held forget has an empty new column.
+
+Unified matches the diff of `memcore review`, with up to 3 kept lines around each change.
+
+Click the comparison or reach it with Tab to focus it. In Side by side, Down starts at the first changed block and Up starts at the last. Further presses move one block at a time and stop at either end. The page marks the active block's lines and band, and scrolls the first changed line into view. Menu keys, text selection and browser shortcuts keep their usual behaviour.
+
+The header of each page links to Review at `memcore://app/review`. It shows `Review (<n>)` when `n` versions are held. One read request gives the header count and all review entries.
+
+The review entries have no forms or inputs. Their only buttons are Side by side and Unified. The buttons use the texts already loaded and send no request.
+
+Below each change, one click selects the whole `memcore accept <version>` command. With two or more held versions, the page also shows a command at the top that names all of them. The wiki is read-only. Only you run `memcore accept`, at a terminal.
+
+Run `go run ./scripts/wiki-check` for the manual browser check. It serves a disposable store and prints the address and checks.
 
 ## The port
 
@@ -267,9 +286,10 @@ The page also bounds what a document reaches:
 - The page sets `innerHTML` once, with the output of DOMPurify. In Rendered, Prism runs after the cleaning.
 - Source passes no text through `innerHTML`. Prism gets the raw text, and the page adds the tokens as text.
 - Each token of Prism enters the page as text. No script calls `Prism.highlight` or `Prism.highlightElement`.
+- Review adds version names and diff lines as text. The SVG paths use finite coordinates from measured line boundaries.
 - The raw text is `text/plain` with `nosniff`, so a browser never renders it as HTML or runs it.
 - The id of a heading starts with `user-content-`, so a heading never takes an id of the page.
-- The limits of 262,144 bytes and 10,000 lines bound the work of Prism. One article renders at most 10,000 line spans.
+- The limits of 262,144 UTF-8 bytes and 10,000 lines bound Prism and Side by side. One article renders at most 10,000 line spans.
 
 ## What stays possible
 
