@@ -26,6 +26,24 @@ type fakeBackend struct {
 	raws     map[string]string // the raw text of each path
 	rawErrs  map[string]error  // the error of the raw text of each path
 	rawPaths *[]string
+	history  History
+	queries  *[]HistoryQuery
+	versions map[string]HistoryVersion
+}
+
+func (b fakeBackend) History(_ context.Context, q HistoryQuery) (History, error) {
+	if b.queries != nil {
+		*b.queries = append(*b.queries, q)
+	}
+	return b.history, nil
+}
+
+func (b fakeBackend) HistoryVersion(_ context.Context, id string) (HistoryVersion, error) {
+	v, ok := b.versions[id]
+	if !ok {
+		return HistoryVersion{}, ErrNotFound
+	}
+	return v, nil
 }
 
 func (b fakeBackend) Raw(_ context.Context, p string) (string, error) {
@@ -524,6 +542,126 @@ func TestReviewAnswer(t *testing.T) {
 	}
 	if w := get(t, testServer(fakeBackend{review: Review{Waiting: []Waiting{{Path: "x"}}}}), "/-/api/review"); !strings.Contains(w.Body.String(), `"notes":[]`) {
 		t.Errorf("a version with no note got %s", w.Body)
+	}
+}
+
+func TestHistoryAPI(t *testing.T) {
+	doc := strings.Repeat("d", 32)
+	id := strings.Repeat("a", 64)
+	p := "work #%?/memories/old.md"
+	root, scope := "", "work #%?"
+	text := "<script>alert(1)</script>\n"
+	var queries []HistoryQuery
+	s := testServer(fakeBackend{
+		history:  History{Rows: []HistoryRow{{VersionID: id, DocID: doc, Path: p, Parents: []string{}, Action: "first version"}}, CanRecurse: true},
+		queries:  &queries,
+		versions: map[string]HistoryVersion{id: {VersionID: id, DocID: doc, Path: p, Parents: []string{}, State: "readable", Text: &text}},
+	})
+	const list = "/-/api/history"
+	const detail = list + "/version"
+	for _, tt := range []struct {
+		query string
+		want  HistoryQuery
+	}{
+		{"?scope=", HistoryQuery{Scope: &root}},
+		{"?scope=" + url.QueryEscape(scope) + "&recursive=1", HistoryQuery{Scope: &scope, Recursive: true}},
+		{"?doc=" + doc, HistoryQuery{Doc: doc}},
+		{"?path=" + url.QueryEscape(p), HistoryQuery{Path: p}},
+	} {
+		w := get(t, s, list+tt.query)
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/json" {
+			t.Fatalf("history %s got %d: %s", tt.query, w.Code, w.Body)
+		}
+		var got History
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.CanRecurse || len(got.Rows) != 1 || got.Rows[0].Path != p || got.Rows[0].VersionID != id || strings.Contains(w.Body.String(), `"text":`) {
+			t.Errorf("the metadata answer is %s", w.Body)
+		}
+		if len(queries) != 1 {
+			t.Fatalf("the backend received %d selectors, want one", len(queries))
+		}
+		q := queries[0]
+		if q.Doc != tt.want.Doc || q.Path != tt.want.Path || q.Recursive != tt.want.Recursive || (q.Scope == nil) != (tt.want.Scope == nil) || (q.Scope != nil && *q.Scope != *tt.want.Scope) {
+			t.Errorf("the query is %+v, want %+v", q, tt.want)
+		}
+		queries = nil
+	}
+	if w := get(t, testServer(fakeBackend{}), list+"?scope="); !strings.Contains(w.Body.String(), `"rows":[]`) {
+		t.Errorf("an empty list gave %s", w.Body)
+	}
+	w := get(t, s, detail+"?id="+id)
+	var got HistoryVersion
+	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil || got.Text == nil || *got.Text != text || strings.Contains(w.Body.String(), "<script>") {
+		t.Errorf("the detail gave %d %s, decode error %v", w.Code, w.Body, err)
+	}
+	if w := get(t, s, detail+"?id="+strings.Repeat("b", 64)); w.Code != http.StatusNotFound {
+		t.Errorf("an unknown version gave %d %s", w.Code, w.Body)
+	}
+	for _, target := range []string{
+		list, list + "?scope=&scope=", list + "?scope=.&recursive=1", list + "?scope=/work", list + "?scope=work/",
+		list + "?scope=work//notes", list + "?scope=%ZZ", list + "?scope=&unknown=1", list + "?scope=&recursive=2",
+		list + "?doc=" + doc + "&recursive=1", list + "?path=notes/a.md&scope=", list + "?doc=abcdef",
+		list + "?path=notes/../notes/a.md", list + "?path=", detail, detail + "?id=abc123",
+		detail + "?id=" + strings.ToUpper(id), detail + "?id=" + id + "&id=" + id, detail + "?id=" + id + "&scope=",
+	} {
+		if w := get(t, s, target); w.Code != http.StatusBadRequest {
+			t.Errorf("%s gave %d %s, want 400", target, w.Code, w.Body)
+		}
+	}
+	if len(queries) != 0 {
+		t.Errorf("malformed queries reached the backend: %+v", queries)
+	}
+	for _, target := range []string{"/-/history", "/-/history/", "/-/history/scope", "/-/history/scope/work%20%23%25%3F", "/-/history/doc/" + doc, "/-/history/version/" + id} {
+		wantPage(t, get(t, s, target))
+	}
+	for _, target := range []string{
+		"/-/unknown", list + "/", list + "/./version?id=" + id, list + "//version", "/-//api/history?scope=",
+		"/-/api/./history?scope=", "/-/api/history/../page", "/-/api%2fhistory?scope=", detail + "/other",
+		"/-/history/unknown", "/-/history/scope/../scope", "/-/history//scope", "/-/history/scope/x%2Fy",
+		"/-/history/scope/%2E%2e", "/-/history/doc/abc", "/-/history/version/" + id + "/",
+	} {
+		w := get(t, s, target)
+		if w.Code != http.StatusNotFound || w.Header().Get("Location") != "" {
+			t.Errorf("%s gave %d with Location %q, want a plain 404", target, w.Code, w.Header().Get("Location"))
+		}
+	}
+	for _, tt := range []struct {
+		method, host, site string
+		want               int
+	}{
+		{"GET", "foreign.example:6362", "same-origin", 403},
+		{"GET", "localhost:6362", "same-site", 403},
+		{"GET", "localhost:6362", "cross-site", 403},
+		{"POST", "localhost:6362", "same-origin", 405},
+		{"GET", "localhost:6362", "same-origin", 200},
+	} {
+		r := httptest.NewRequest(tt.method, "http://"+tt.host+detail+"?id="+id, nil)
+		r.Header.Set("Sec-Fetch-Site", tt.site)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != tt.want || w.Header().Get("Content-Security-Policy") != CSP || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Errorf("%s from %s at %s gave %d and %v", tt.method, tt.site, tt.host, w.Code, w.Header())
+		}
+	}
+	server := httptest.NewServer(s.Handler())
+	defer server.Close()
+	for _, target := range []string{list + "?scope=", detail + "?id=" + id} {
+		r, err := http.NewRequest(http.MethodHead, server.URL+target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Host = "localhost:6362"
+		resp, err := server.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/json" || len(body) != 0 {
+			t.Errorf("HEAD %s gave %d %q and %v, read error %v", target, resp.StatusCode, body, resp.Header, err)
+		}
 	}
 }
 

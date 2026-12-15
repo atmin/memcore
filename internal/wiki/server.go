@@ -53,6 +53,10 @@ type Backend interface {
 	Paths(ctx context.Context) ([]Path, error)
 	// Review returns what waits for the accept of the person, as memcore review prints it.
 	Review(ctx context.Context) (Review, error)
+	// History returns the metadata of the versions that the query selects.
+	History(ctx context.Context, q HistoryQuery) (History, error)
+	// HistoryVersion returns the state and available text of the version with a full id.
+	HistoryVersion(ctx context.Context, id string) (HistoryVersion, error)
 	// Raw returns the text of the one version of the document at the path p, as memcore show prints it. It returns
 	// an error that wraps ErrNotFound for a path that holds no document, and ErrNoRaw for a document with no one
 	// version to give.
@@ -103,12 +107,13 @@ type Hit struct {
 
 // Page is the content of one path: a document, or the list of a folder.
 type Page struct {
-	Path  string  `json:"path"`            // the path, with no leading slash; "" for the root
-	Kind  string  `json:"kind"`            // KindDocument or KindFolder
-	Title string  `json:"title,omitempty"` // the title of a folder, such as ~/dev
-	Text  string  `json:"text"`            // the Markdown of a document, empty for a folder
-	Raw   *string `json:"raw,omitempty"`   // the text of the one version of a document, as Raw gives it; nil when it has none or no valid UTF-8
-	Lines []Line  `json:"lines,omitempty"` // the lines of a folder
+	Path  string  `json:"path"`             // the path, with no leading slash; "" for the root
+	Kind  string  `json:"kind"`             // KindDocument or KindFolder
+	DocID string  `json:"doc_id,omitempty"` // the id of the document when the path selects one
+	Title string  `json:"title,omitempty"`  // the title of a folder, such as ~/dev
+	Text  string  `json:"text"`             // the Markdown of a document, empty for a folder
+	Raw   *string `json:"raw,omitempty"`    // the text of the one version of a document, as Raw gives it; nil when it has none or no valid UTF-8
+	Lines []Line  `json:"lines,omitempty"`  // the lines of a folder
 }
 
 // The kinds of a page.
@@ -295,6 +300,8 @@ func (s *Server) routes() http.Handler {
 		}
 		reply(w)(rv, err)
 	})
+	mux.HandleFunc("GET "+historyAPIPath, s.serveHistory)
+	mux.HandleFunc("GET "+historyVersionAPI, s.serveHistoryVersion)
 	mux.HandleFunc("GET "+rawPrefix+"{path...}", func(w http.ResponseWriter, r *http.Request) {
 		text, err := s.Backend.Raw(r.Context(), r.PathValue("path"))
 		if err != nil {
@@ -323,11 +330,18 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET "+Prefix+"review", func(w http.ResponseWriter, r *http.Request) {
 		servePage(w, r, page)
 	})
+	historyPage := func(w http.ResponseWriter, r *http.Request) { servePage(w, r, page) }
+	mux.HandleFunc("GET "+historyPagePath, historyPage)
+	mux.HandleFunc("GET "+historyPagePath+"/{path...}", historyPage)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		servePage(w, r, page)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if (r.URL.Path == strings.TrimSuffix(rawPrefix, "/") || strings.HasPrefix(r.URL.Path, rawPrefix)) && !cleanRaw(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
+		if !allowHistoryRoute(r.URL) {
 			http.NotFound(w, r)
 			return
 		}
@@ -361,6 +375,8 @@ func servePage(w http.ResponseWriter, r *http.Request, page []byte) {
 func reply(w http.ResponseWriter) func(any, error) {
 	return func(v any, err error) {
 		switch {
+		case errors.Is(err, ErrBadHistoryQuery):
+			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrNotFound):
 			http.Error(w, err.Error(), http.StatusNotFound)
 		case errors.Is(err, ErrNoRaw):

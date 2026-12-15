@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -68,11 +69,18 @@ func TestWikiBackend(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Path != tt.path && !(strings.HasSuffix(tt.path, "/README.md") && got.Path == strings.TrimSuffix(tt.path, "/README.md")) {
-				t.Errorf("the path is %q, want %q", got.Path, tt.path)
+			wantPath := tt.path
+			if tt.kind == wiki.KindFolder {
+				wantPath = strings.TrimSuffix(wantPath, "/README.md")
+			}
+			if got.Path != wantPath {
+				t.Errorf("the path is %q, want %q", got.Path, wantPath)
 			}
 			if got.Kind != tt.kind || got.Title != tt.title {
 				t.Errorf("the page is a %s with the title %q, want a %s with %q", got.Kind, got.Title, tt.kind, tt.title)
+			}
+			if (got.DocID != "") != (tt.kind == wiki.KindDocument) {
+				t.Errorf("the %s at %s has document id %q", tt.kind, tt.path, got.DocID)
 			}
 			if !strings.Contains(got.Text, tt.text) {
 				t.Errorf("the text lacks %q:\n%s", tt.text, got.Text)
@@ -120,12 +128,32 @@ func TestWikiScriptText(t *testing.T) {
 }
 
 func TestWikiForgottenDocument(t *testing.T) {
-	wikiTree(t)
-	if out, err := run(t, t.TempDir(), "", "forget", "work/memories/fact.md", "--reason", "A test."); err != nil {
+	dir := wikiTree(t)
+	const p = "work/memories/fact.md"
+	page, _ := wikiPageJSON(t, p)
+	if out, err := run(t, t.TempDir(), "", "forget", p, "--reason", "A test."); err != nil {
 		t.Fatalf("forget: %v\n%s", err, out)
 	}
-	if _, err := WikiBackend().Page(context.Background(), "work/memories/fact.md"); !errors.Is(err, wiki.ErrNotFound) {
+	if _, err := WikiBackend().Page(context.Background(), p); !errors.Is(err, wiki.ErrNotFound) {
 		t.Errorf("a forgotten document gave %v, want wiki.ErrNotFound", err)
+	}
+	query := "/-/api/history?path=" + url.QueryEscape(p)
+	rows := wikiHistoryList(t, query).Rows
+	if len(rows) != 2 || rows[0].DocID != page.DocID || rows[1].DocID != page.DocID || rows[0].Action != "forget" {
+		t.Fatalf("the forgotten document has rows %+v for doc %s", rows, page.DocID)
+	}
+	s := openStoreT(t, dir)
+	newer := writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "memory", Name: "fact", Body: []byte(factTwo)})
+	if current, _ := wikiPageJSON(t, p); current.DocID != newer.Doc {
+		t.Errorf("the page after path reuse has doc %s, want %s", current.DocID, newer.Doc)
+	}
+	other := writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Level: "work", Kind: "memory", Name: "fact", Body: []byte("another fact\n")})
+	if w := wikiGet(t, "/-/api/page?path="+p); w.Code != http.StatusNotFound {
+		t.Errorf("the path in conflict got %d %s, want 404", w.Code, w.Body)
+	}
+	rows = wikiHistoryList(t, query).Rows
+	if len(rows) != 4 || rows[0].DocID != other.Doc || rows[1].DocID != newer.Doc || rows[2].DocID != page.DocID || rows[3].DocID != page.DocID {
+		t.Errorf("the path in conflict has rows %+v, want all three documents", rows)
 	}
 }
 
@@ -388,6 +416,150 @@ func wikiGet(t *testing.T, target string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	(&wiki.Server{Backend: WikiBackend(), Port: 6362}).Handler().ServeHTTP(w, r)
 	return w
+}
+
+func wikiHistoryList(t *testing.T, target string) wiki.History {
+	t.Helper()
+	w := wikiGet(t, target)
+	var got wiki.History
+	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil {
+		t.Fatalf("GET %s gave %d %s, decode error %v", target, w.Code, w.Body, err)
+	}
+	return got
+}
+
+func TestWikiHistory(t *testing.T) {
+	dir := storeEnv(t)
+	s := openStoreT(t, dir)
+	const original = "work/memories/old.md"
+	const moved = "elsewhere/memories/new.md"
+	now := time.Date(2001, 12, 14, 17, 0, 0, 0, time.UTC)
+	first := newDoc(t, dir, original, now)
+	move := putVersion(t, dir, first.Doc, &first, moved, statsBody, now.Add(-time.Hour))
+	forgot := writeVersionT(t, s, forgetChange(move))
+	child := newDoc(t, dir, "work/child/memories/child.md", now)
+	const hostile = "<script>alert(1)</script>\n"
+	large := strings.Repeat(hostile, 12000)
+	held := writeVersionT(t, s, sqlstore.Change{Kind: "script", Name: "unaccepted", Body: []byte(large), Session: "private-session"})
+	empty := writeVersionT(t, s, sqlstore.Change{Kind: "script", Name: "empty"})
+	invalid := writeVersionT(t, s, sqlstore.Change{Kind: "script", Name: "invalid", Body: []byte{0xff}})
+	missing := sqlstore.Version{Fields: sqlstore.Fields{Doc: sqlstore.NewDocID(), Kind: "note", Name: "missing", Body: sqlstore.BodyHash([]byte("absent\n"))}}
+	missing.ID = sqlstore.VersionID(missing.Fields)
+	gap := writeVersionT(t, s, sqlstore.Change{Kind: "script", Name: "gap-source", Body: []byte("known text\n")})
+	gap.Doc = sqlstore.NewDocID()
+	gap.Name = "gap"
+	gap.Parents = []string{strings.Repeat("d", 64)}
+	gap.ID = sqlstore.VersionID(gap.Fields)
+	if _, _, err := s.IngestPass([]sqlstore.IngestObject{{Name: "live/history", Rows: sqlstore.RowSet{Versions: []sqlstore.Version{missing, gap}}}}); err != nil {
+		t.Fatal(err)
+	}
+	const readableChildText = "the child's text\n"
+	readableChild := writeVersionT(t, s, nextChange(missing, readableChildText))
+	if page, _ := wikiPageJSON(t, "bin/unaccepted"); page.DocID != held.Doc || page.Raw != nil {
+		t.Errorf("the held script has page %+v, want its id and no Raw", page)
+	}
+	if w := wikiGet(t, "/-/raw/bin/unaccepted"); w.Code != http.StatusConflict {
+		t.Errorf("Raw gave %d for the held script, want 409", w.Code)
+	}
+	conflict := writeVersionT(t, s, sqlstore.Change{Doc: sqlstore.NewDocID(), Kind: "script", Name: "unaccepted", Body: []byte("another script\n")})
+	if page, body := wikiPageJSON(t, "bin/unaccepted"); page.DocID != "" || page.Raw != nil || strings.Contains(body, `"doc_id":`) || strings.Contains(body, `"raw":`) {
+		t.Error("the page for the held scripts in conflict identifies one document or offers Raw")
+	} else {
+		wantIn(t, "the held scripts in conflict", page.Text, "has no accepted version", notAcceptedLine("bin/unaccepted", held), notAcceptedLine("bin/unaccepted", conflict))
+	}
+	if rows := wikiHistoryList(t, "/-/api/history?path=bin%2Funaccepted").Rows; len(rows) != 2 || rows[0].DocID != conflict.Doc || rows[1].DocID != held.Doc {
+		t.Errorf("the held scripts in conflict have rows %+v, want both document ids", rows)
+	}
+	if page, _ := wikiPageJSON(t, "work/README.md"); page.Path != "work" || page.DocID != "" {
+		t.Errorf("the level index has page %+v, want the canonical path and no id", page)
+	}
+
+	for _, tt := range []struct {
+		query      string
+		canRecurse bool
+		want       []string
+	}{
+		{"scope=work", true, []string{first.ID, move.ID}},
+		{"scope=work&recursive=1", true, append(sortedIDs(first.ID, child.ID), move.ID)},
+		{"scope=work%2Fmemories", false, []string{first.ID, move.ID}},
+		{"path=" + url.QueryEscape(original), false, []string{first.ID}},
+		{"path=" + url.QueryEscape(moved), false, []string{forgot.ID, move.ID}},
+		{"doc=" + first.Doc, false, []string{forgot.ID, move.ID, first.ID}},
+		{"doc=" + held.Doc, false, []string{held.ID}},
+		{"doc=" + gap.Doc, false, []string{gap.ID}},
+		{"scope=empty", true, nil},
+		{"path=memories%2Fabsent.md", false, nil},
+	} {
+		got := wikiHistoryList(t, "/-/api/history?"+tt.query)
+		var ids []string
+		for _, row := range got.Rows {
+			ids = append(ids, row.VersionID)
+			if row.VersionID == move.ID && !slices.Equal(row.From, []string{original}) {
+				t.Errorf("%s has move sources %v, want %s", tt.query, row.From, original)
+			}
+			if row.Held != (row.VersionID == held.ID || row.VersionID == gap.ID) || row.MissingParent != (row.VersionID == gap.ID) {
+				t.Errorf("%s has incorrect held or missing-parent state for %+v", tt.query, row)
+			}
+		}
+		if got.CanRecurse != tt.canRecurse || !slices.Equal(ids, tt.want) {
+			t.Errorf("%s has can_recurse %v and ids %v, want %v and %v", tt.query, got.CanRecurse, ids, tt.canRecurse, tt.want)
+		}
+	}
+	for _, query := range []string{"scope=work%2Fmemories&recursive=1", "scope=work%2Fplans%2Fnested", "path=work%2FREADME.md"} {
+		if w := wikiGet(t, "/-/api/history?"+query); w.Code != http.StatusBadRequest {
+			t.Errorf("%s gave %d %s, want 400", query, w.Code, w.Body)
+		}
+	}
+	list := wikiGet(t, "/-/api/history?scope=")
+	if strings.Contains(list.Body.String(), `"text":`) || strings.Contains(list.Body.String(), "private-session") {
+		t.Error("the metadata list includes body or session text")
+	}
+
+	checkVersion := func(v sqlstore.Version, state string, text *string) {
+		t.Helper()
+		w := wikiGet(t, "/-/api/history/version?id="+v.ID)
+		var got wiki.HistoryVersion
+		if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil {
+			t.Fatalf("the version %s got %d %s, decode error %v", v.ID, w.Code, w.Body, err)
+		}
+		if got.VersionID != v.ID || got.DocID != v.Doc || got.Path != versionPath(v) || got.State != state || !slices.Equal(got.Parents, v.Parents) || (text == nil) != (got.Text == nil) || (text != nil && *text != *got.Text) {
+			t.Errorf("the version %s has state %s and metadata for %s, want state %s, metadata for %s and matching text", v.ID, got.State, got.DocID, state, v.Doc)
+		}
+		if strings.Contains(w.Body.String(), "private-session") || strings.Contains(w.Body.String(), "<script>") || !strings.Contains(w.Body.String(), `"parents":[`) {
+			t.Errorf("the version %s exposed session text, unescaped markup or a null parent list", v.ID)
+		}
+	}
+	oldText, err := s.Render(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkVersion(first, "readable", new(string(oldText)))
+	checkVersion(forgot, "forgotten", nil)
+	checkVersion(held, "readable", &large)
+	checkVersion(empty, "readable", new(""))
+	checkVersion(invalid, "invalid_utf8", nil)
+	checkVersion(missing, "missing", nil)
+	checkVersion(readableChild, "readable", new(readableChildText))
+	if !slices.Equal(readableChild.Parents, []string{missing.ID}) {
+		t.Fatalf("the readable child has parents %v, want the version %s with no body", readableChild.Parents, missing.ID)
+	}
+	checkVersion(gap, "readable", new("known text\n"))
+	if w := wikiGet(t, "/-/api/history/version?id="+gap.Parents[0]); w.Code != http.StatusNotFound {
+		t.Errorf("the absent parent gave %d %s, want 404", w.Code, w.Body)
+	}
+	if err := s.Purge(first.Body, now.UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	checkVersion(first, "purged", nil)
+	if rows := wikiHistoryList(t, "/-/api/history?doc="+first.Doc).Rows; len(rows) != 3 {
+		t.Errorf("the document has %d metadata rows after purge, want all three", len(rows))
+	}
+	acceptVersionsT(t, s, held, conflict)
+	if page, body := wikiPageJSON(t, "bin/unaccepted"); page.DocID != "" || page.Raw != nil || strings.Contains(body, `"doc_id":`) || strings.Contains(body, `"raw":`) {
+		t.Error("the page for the accepted scripts in conflict identifies one document or offers Raw")
+	} else {
+		wantIn(t, "the accepted scripts in conflict", page.Text, "a conflict of accepted versions", held.Doc, conflict.Doc)
+	}
 }
 
 // TestWikiRaw checks each row of the table of the raw text: a conflict and a held change give wiki.ErrNoRaw with

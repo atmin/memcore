@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/atmin/memcore/internal/sqlstore"
+	"github.com/atmin/memcore/internal/wiki"
 )
 
 // historyT runs history with the switch of the SQLite store, and fails the test on an error.
@@ -368,7 +369,7 @@ func TestHistoryPrefixCollision(t *testing.T) {
 	parent := strings.Repeat("b", 64)
 	uniqueParent := strings.Repeat("c", 64)
 	doc := strings.Repeat("d", 32)
-	rows := []historyRow{{VersionID: version, DocID: doc, Action: "revision", Path: "notes/draft.md", Parents: []string{parent, uniqueParent}}}
+	rows := []wiki.HistoryRow{{VersionID: version, DocID: doc, Action: "revision", Path: "notes/draft.md", Parents: []string{parent, uniqueParent}}}
 	collisions := sqlstore.HistoryIDCollisions{
 		Versions:  map[string]bool{version[:12]: true, parent[:12]: true},
 		Documents: map[string]bool{doc[:12]: true},

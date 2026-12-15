@@ -196,12 +196,7 @@ func readScopeHistory(q querier, level, folder string, recursive bool) (HistoryL
 		), candidates(id) AS (
 			SELECT id FROM matching
 			UNION SELECT parent.child FROM matching JOIN parent ON parent.parent = matching.id
-		), related(id) AS (
-			SELECT id FROM candidates
-			UNION SELECT parent.parent FROM candidates JOIN parent ON parent.child = candidates.id
-		)
-		SELECT `+versionColumns+` FROM related JOIN version ON version.id = related.id
-		ORDER BY version.time DESC, version.id`, level, recursive)
+		)`+historyRelated, level, recursive)
 	if err != nil {
 		return HistoryList{}, fmt.Errorf("read the versions touching level %q: %w", level, err)
 	}
@@ -217,6 +212,55 @@ func readScopeHistory(q querier, level, folder string, recursive bool) (HistoryL
 		p, err := PathOf(v.Level, v.Kind, v.Name)
 		return err == nil && strings.HasPrefix(p, folder+"/")
 	}
+	return collectHistory(q, versions, matches, true)
+}
+
+// historyRelated reads candidates and their known immediate parents without document bodies.
+const historyRelated = `, related(id) AS (
+		SELECT id FROM candidates
+		UNION SELECT parent.parent FROM candidates JOIN parent ON parent.child = candidates.id
+	)
+	SELECT ` + versionColumns + ` FROM related JOIN version ON version.id = related.id
+	ORDER BY version.time DESC, version.id`
+
+// DocumentHistory reads the metadata of one document from its heads back.
+func (s *Store) DocumentHistory(doc string) (HistoryList, error) {
+	list, err := s.selectedHistory(`doc = ?`, []any{doc}, func(v Version) bool { return v.Doc == doc })
+	if err != nil {
+		return HistoryList{}, fmt.Errorf("read the history metadata of %s: %w", doc, err)
+	}
+	if len(list.Versions) == 0 {
+		return HistoryList{}, fmt.Errorf("read the history metadata of %s: %w", doc, ErrNotFound)
+	}
+	list.Versions = history(list.Versions)
+	return list, nil
+}
+
+// PathHistory reads versions written at one path, newest first, then by id. It includes every document id.
+func (s *Store) PathHistory(level, kind, name string) (HistoryList, error) {
+	list, err := s.selectedHistory(`level = ? AND kind = ? AND name = ?`, []any{level, kind, name}, func(v Version) bool {
+		return v.Level == level && v.Kind == kind && v.Name == name
+	})
+	if err != nil {
+		return HistoryList{}, fmt.Errorf("read the history metadata of %s: %w", where(level, kind, name), err)
+	}
+	return list, nil
+}
+
+func (s *Store) selectedHistory(where string, args []any, matches func(Version) bool) (HistoryList, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return HistoryList{}, fmt.Errorf("begin the history read: %w", err)
+	}
+	defer tx.Rollback()
+	versions, err := queryVersions(tx, `WITH candidates(id) AS (SELECT id FROM version WHERE `+where+`)`+historyRelated, args...)
+	if err != nil {
+		return HistoryList{}, fmt.Errorf("read the versions and their parents: %w", err)
+	}
+	return collectHistory(tx, versions, matches, false)
+}
+
+func collectHistory(q querier, versions []Version, matches func(Version) bool, includeMoves bool) (HistoryList, error) {
 	all := make(map[string]Version, len(versions))
 	matching := make(map[string]bool, len(versions))
 	for _, v := range versions {
@@ -225,7 +269,7 @@ func readScopeHistory(q querier, level, folder string, recursive bool) (HistoryL
 	}
 	list := HistoryList{Parents: make(map[string]Version)}
 	for _, v := range versions {
-		if !matching[v.ID] && !slices.ContainsFunc(v.Parents, func(id string) bool { return matching[id] }) {
+		if !matching[v.ID] && !(includeMoves && slices.ContainsFunc(v.Parents, func(id string) bool { return matching[id] })) {
 			continue
 		}
 		list.Versions = append(list.Versions, v)
@@ -235,10 +279,11 @@ func readScopeHistory(q querier, level, folder string, recursive bool) (HistoryL
 			}
 		}
 	}
-	list.Held, err = historyHeld(q, list.Versions)
+	held, err := historyHeld(q, list.Versions)
 	if err != nil {
-		return HistoryList{}, fmt.Errorf("read the held versions touching level %q: %w", level, err)
+		return HistoryList{}, fmt.Errorf("read the held versions of the history: %w", err)
 	}
+	list.Held = held
 	return list, nil
 }
 
@@ -368,12 +413,35 @@ func body(q querier, hash string) ([]byte, error) {
 // Render returns the document of a version as a file. A memory, a plan and a note with a frontmatter get
 // the key name back, as the last part of the name of the row. Every other body is returned byte for byte.
 func (s *Store) Render(v Version) ([]byte, error) {
+	return renderVersion(s.db, v)
+}
+
+// RenderVersion reads a full version id and renders its body from the same read transaction.
+// When a version exists but its body cannot be rendered, the version and the body error are both returned.
+func (s *Store) RenderVersion(id string) (Version, []byte, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Version{}, nil, fmt.Errorf("begin the version read: %w", err)
+	}
+	defer tx.Rollback()
+	v, found, err := versionByID(tx, id)
+	if err != nil {
+		return Version{}, nil, err
+	}
+	if !found {
+		return Version{}, nil, fmt.Errorf("find the version %s: %w", id, ErrNotFound)
+	}
+	b, err := renderVersion(tx, v)
+	return v, b, err
+}
+
+func renderVersion(q querier, v Version) ([]byte, error) {
 	if v.Forgotten {
 		return nil, fmt.Errorf("render %s: a forget has no body: %w", v.ID, ErrNotFound)
 	}
-	b, err := s.Body(v.Body)
+	b, err := body(q, v.Body)
 	if err != nil {
-		return nil, fmt.Errorf("render %s: %w", v.ID, err)
+		return nil, fmt.Errorf("render %s: read the body %s: %w", v.ID, v.Body, err)
 	}
 	return render(v.Kind, v.Name, b), nil
 }

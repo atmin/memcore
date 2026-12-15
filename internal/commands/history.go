@@ -12,6 +12,7 @@ import (
 
 	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/store"
+	"github.com/atmin/memcore/internal/wiki"
 )
 
 const historyArgs = "<path or name> [<version>] | doc:<id> [<version>] | [--recursive] [--since Nd] <scope> | --version <id>"
@@ -264,31 +265,20 @@ func runScopeHistory(env Env, arg string, recursive bool, age time.Duration) err
 	return printScopeHistory(env.Out, historyRows(list), collisions)
 }
 
-// historyRow is one change in the CLI and wiki lists. It carries no body or session.
-type historyRow struct {
-	VersionID     string    `json:"version_id"`
-	DocID         string    `json:"doc_id"`
-	Time          time.Time `json:"time"`
-	Action        string    `json:"action"`
-	Path          string    `json:"path"`
-	From          []string  `json:"from,omitempty"`
-	Executable    *bool     `json:"executable,omitempty"`
-	Parents       []string  `json:"parents"`
-	Reason        string    `json:"reason,omitempty"`
-	Held          bool      `json:"held"`
-	MissingParent bool      `json:"missing_parent,omitempty"`
+func historyParents(v sqlstore.Version) []string {
+	if v.Parents == nil {
+		return []string{}
+	}
+	return v.Parents
 }
 
 // historyRows describes changes using only version metadata. A missing parent leaves a gap in its row.
-func historyRows(list sqlstore.HistoryList) []historyRow {
-	rows := make([]historyRow, 0, len(list.Versions))
+func historyRows(list sqlstore.HistoryList) []wiki.HistoryRow {
+	rows := make([]wiki.HistoryRow, 0, len(list.Versions))
 	for _, v := range list.Versions {
-		r := historyRow{
+		r := wiki.HistoryRow{
 			VersionID: v.ID, DocID: v.Doc, Time: time.Unix(0, v.Time).UTC(), Path: versionPath(v),
-			Parents: v.Parents, Reason: v.Reason, Held: list.Held[v.ID],
-		}
-		if r.Parents == nil {
-			r.Parents = []string{}
+			Parents: historyParents(v), Reason: v.Reason, Held: list.Held[v.ID],
 		}
 		r.MissingParent = slices.ContainsFunc(v.Parents, func(id string) bool {
 			_, ok := list.Parents[id]
@@ -335,7 +325,7 @@ func historyPrefix(id string, collisions map[string]bool) string {
 	return prefix
 }
 
-func printScopeHistory(w io.Writer, rows []historyRow, collisions sqlstore.HistoryIDCollisions) error {
+func printScopeHistory(w io.Writer, rows []wiki.HistoryRow, collisions sqlstore.HistoryIDCollisions) error {
 	var out strings.Builder
 	for _, r := range rows {
 		id := historyPrefix(r.VersionID, collisions.Versions)

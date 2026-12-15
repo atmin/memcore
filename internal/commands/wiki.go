@@ -89,9 +89,10 @@ func notFound(p string) error {
 	return fmt.Errorf("no document and no folder at %s: %w", p, wiki.ErrNotFound)
 }
 
-// docPage returns the document at the path p of the level, as show prints it: the accepted version of a kind that
-// waits, with each version that waits, and each head of a document in conflict. A forgotten document gives
-// wiki.ErrNotFound. The page of one version also carries its text as Raw, when the text is valid UTF-8.
+// docPage returns the text that show gives for the path p. Kinds that wait show the accepted and held versions,
+// including any conflict. A forgotten document or an ambiguous path of a kind that takes effect at its write
+// gives wiki.ErrNotFound. A page that selects one document carries its DocID. A page of one readable version
+// also carries Raw when its text is valid UTF-8.
 func docPage(s *sqlstore.Store, p, level string) (wiki.Page, error) {
 	d, err := readWikiDocument(s, p)
 	if err != nil {
@@ -111,7 +112,11 @@ func docPage(s *sqlstore.Store, p, level string) (wiki.Page, error) {
 			return wiki.Page{}, err
 		}
 		if done {
-			return docText(s, p, level, out.String())
+			var doc string
+			if len(d.waiting.docs) == 1 {
+				doc = d.waiting.docs[0]
+			}
+			return docText(s, p, level, doc, out.String())
 		}
 	}
 	doc, err := docAt(p, d.live, d.forgotten)
@@ -136,7 +141,7 @@ func docPage(s *sqlstore.Store, p, level string) (wiki.Page, error) {
 			return wiki.Page{}, err
 		}
 	}
-	return docText(s, p, level, out.String())
+	return docText(s, p, level, doc, out.String())
 }
 
 // onePage returns the page of the one version v at the path p of the level. It renders v once, for Text and for
@@ -145,12 +150,12 @@ func onePage(s *sqlstore.Store, p, level string, v sqlstore.Version, waits bool)
 	b, err := renderDoc(s, v)
 	if err != nil {
 		if note, ok := bodyNote(v, err); ok && waits {
-			return docText(s, p, level, note)
+			return docText(s, p, level, v.Doc, note)
 		}
 		return wiki.Page{}, err
 	}
 	text := string(b)
-	page, err := docText(s, p, level, text)
+	page, err := docText(s, p, level, v.Doc, text)
 	if err != nil {
 		return wiki.Page{}, err
 	}
@@ -301,9 +306,9 @@ func (wikiBackend) Raw(_ context.Context, p string) (string, error) {
 
 // docText returns the page of a document with the text. In a document whose path ends in .md, each [[name]] turns
 // into a link to its path. Any other document, such as a script, keeps its text as it is.
-func docText(s *sqlstore.Store, p, level, text string) (wiki.Page, error) {
+func docText(s *sqlstore.Store, p, level, doc, text string) (wiki.Page, error) {
 	if !strings.HasSuffix(p, ".md") {
-		return wiki.Page{Path: p, Kind: wiki.KindDocument, Text: text}, nil
+		return wiki.Page{Path: p, Kind: wiki.KindDocument, DocID: doc, Text: text}, nil
 	}
 	names, err := memoryPaths(s)
 	if err != nil {
@@ -313,7 +318,76 @@ func docText(s *sqlstore.Store, p, level, text string) (wiki.Page, error) {
 		target, ok := nearestMemory(names[name], level)
 		return wikiHref(target), ok
 	})
-	return wiki.Page{Path: p, Kind: wiki.KindDocument, Text: text}, nil
+	return wiki.Page{Path: p, Kind: wiki.KindDocument, DocID: doc, Text: text}, nil
+}
+
+// History gives the wiki a metadata list for a scope, one document or an exact historical path.
+func (wikiBackend) History(_ context.Context, q wiki.HistoryQuery) (wiki.History, error) {
+	s, err := openStore()
+	if err != nil {
+		return wiki.History{}, err
+	}
+	defer s.Close()
+	var list sqlstore.HistoryList
+	var canRecurse bool
+	switch {
+	case q.Scope != nil:
+		scope, parseErr := parseHistoryScope(*q.Scope, q.Recursive)
+		if parseErr != nil {
+			return wiki.History{}, fmt.Errorf("%v: %w", parseErr, wiki.ErrBadHistoryQuery)
+		}
+		canRecurse = scope.folder == ""
+		list, err = s.ScopeHistory(scope.level, scope.folder, q.Recursive)
+	case q.Doc != "":
+		list, err = s.DocumentHistory(q.Doc)
+		if errors.Is(err, sqlstore.ErrNotFound) {
+			return wiki.History{}, fmt.Errorf("%v: %w", err, wiki.ErrNotFound)
+		}
+	default:
+		level, kind, name, parseErr := sqlstore.ParsePath(q.Path)
+		if parseErr != nil {
+			return wiki.History{}, fmt.Errorf("%v: %w", parseErr, wiki.ErrBadHistoryQuery)
+		}
+		list, err = s.PathHistory(level, kind, name)
+	}
+	if err != nil {
+		return wiki.History{}, err
+	}
+	return wiki.History{Rows: historyRows(list), CanRecurse: canRecurse}, nil
+}
+
+// HistoryVersion gives the wiki the text of one version, even after its document is forgotten.
+func (wikiBackend) HistoryVersion(_ context.Context, id string) (wiki.HistoryVersion, error) {
+	s, err := openStore()
+	if err != nil {
+		return wiki.HistoryVersion{}, err
+	}
+	defer s.Close()
+	v, body, err := s.RenderVersion(id)
+	if v.ID == "" {
+		if errors.Is(err, sqlstore.ErrNotFound) {
+			return wiki.HistoryVersion{}, fmt.Errorf("%v: %w", err, wiki.ErrNotFound)
+		}
+		return wiki.HistoryVersion{}, err
+	}
+	detail := wiki.HistoryVersion{VersionID: v.ID, DocID: v.Doc, Path: versionPath(v), Parents: historyParents(v)}
+	switch {
+	case v.Forgotten:
+		detail.State = "forgotten"
+	case errors.Is(err, sqlstore.ErrPurged):
+		detail.State = "purged"
+	case errors.Is(err, sqlstore.ErrNotFound):
+		detail.State = "missing"
+	case err != nil:
+		return wiki.HistoryVersion{}, err
+	case !utf8.Valid(body):
+		detail.State = "invalid_utf8"
+	default:
+		detail.State = "readable"
+		text := string(body)
+		detail.Text = &text
+	}
+	return detail, nil
 }
 
 // namedMemory is the path of a memory, and its level.
