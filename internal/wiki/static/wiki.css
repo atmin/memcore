@@ -213,9 +213,9 @@ html:has(.cmp-comparison) { scrollbar-gutter: stable; }
 .history-list { min-width: 0; padding: 10px; border-right: 1px solid var(--border); }
 .history-tools { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 6px; min-height: 28px; padding: 0 6px; font-size: 13px; }
 .history-tools strong { font-weight: 600; }
-.history-tools label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; cursor: pointer; }
-.history-tools label[hidden] { display: none; }
-.history-tools input { margin: 0; accent-color: var(--fg); }
+.history-child-levels { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.history-child-levels[hidden] { display: none; }
+.history-child-levels input { margin: 0; accent-color: var(--fg); }
 .history-tools button, .history-earlier { padding: 4px 9px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg); color: var(--muted); font: 13px var(--sans); cursor: pointer; }
 .history-tools button:hover, .history-earlier:hover { background: var(--surface); color: var(--fg); }
 .history-date { display: flex; align-items: center; gap: 9px; margin: 12px 6px 4px; color: var(--muted); font-size: 12px; font-weight: 600; }
@@ -249,6 +249,7 @@ html:has(.cmp-comparison) { scrollbar-gutter: stable; }
 .history-links { margin: 12px 0 0; }
 .history-links:empty { display: none; }
 .timeline-switch { display: flex; margin-inline-start: auto; }
+.timeline-switch + .timeline-switch { margin-inline-start: 0; }
 .timeline-switch[hidden], .timeline-choices[hidden], .timeline-segment[hidden] { display: none; }
 .timeline-switch button, .timeline-controls button:not(.timeline-marker), .timeline-group, .history-heading > button {
   padding: 4px 9px; border: 1px solid var(--border); border-radius: 5px; background: var(--bg); color: var(--fg); font: 13px/1.35 var(--sans); cursor: pointer;
@@ -264,6 +265,17 @@ html:has(.cmp-comparison) { scrollbar-gutter: stable; }
 .timeline-dates { height: 19px; color: var(--muted); font: 12px/1.5 var(--sans); font-variant-numeric: tabular-nums; }
 .timeline-dates span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
 .timeline-rail { height: 40px; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.timeline-tracks { max-height: min(35dvh, 300px); overflow: auto; scrollbar-gutter: stable; }
+.timeline-lane { display: grid; grid-template-columns: clamp(150px, 26%, 285px) minmax(0, 1fr); align-items: center; min-width: 0; }
+.timeline-axis { position: sticky; top: 0; z-index: 1; background: var(--bg); padding: 3px 0; border-bottom: 1px solid var(--border); }
+.timeline-axis-label { color: var(--muted); font-size: 12px; }
+.timeline-lane-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 12px/1.5 var(--mono); color: var(--muted); }
+.timeline-lane-current { background: var(--surface); }
+.timeline-lane-current .timeline-lane-label { color: var(--hunk); font-weight: 600; }
+.timeline-stacked .timeline-lane { grid-template-columns: minmax(0, 1fr); }
+.timeline-stacked .timeline-lane-label { padding: 5px 8px 0; }
+.timeline-stacked .timeline-axis-label { display: none; }
+.timeline-controls .timeline-more { margin-top: 6px; }
 .timeline-rail::before, .timeline-segment { position: absolute; top: 50%; left: 0; height: 2px; transform: translateY(-50%); pointer-events: none; }
 .timeline-rail::before { content: ""; width: 100%; background: var(--border); }
 .timeline-segment { height: 3px; background: var(--hunk); }
@@ -299,6 +311,7 @@ html:has(.cmp-comparison) { scrollbar-gutter: stable; }
 .history-layout-timeline { display: block; }
 .history-layout-timeline .history-detail { position: static; max-height: none; overflow: visible; }
 .history-layout-timeline .history-tabs { margin-top: 0; }
+.history-layout-timeline .history-links { display: none; }
 @media (max-width: 760px) {
   main:has(.history-page) { padding: 12px 12px 32px; }
   .bar:has(.history-crumb), body:has(.history-page) .bar { gap: 8px; padding-inline: 12px; }

@@ -84,6 +84,80 @@ export function documentEvents(rows, timeZone) {
   })));
 }
 
+const kindFolders = new Set(["memories", "plans", "notes", "skills", "bin"]);
+const kindFiles = new Set(["conventions.md", "glossary.md"]);
+
+// levelPath keeps the escaped level components of a document path, as ParsePath does for the store.
+export function levelPath(path) {
+  if (!path) return null;
+  const parts = path.split("/");
+  if (parts.some((part) => !part || part === "." || part === "..")) return null;
+  const kind = parts.findIndex((part) => kindFolders.has(part));
+  if (kind >= 0 && kind < parts.length - 1) return parts.slice(0, kind).join("/");
+  if (kindFiles.has(parts.at(-1))) return parts.slice(0, -1).join("/");
+  return null;
+}
+
+export function inTimelineScope(path, scope, recursive) {
+  const level = levelPath(path);
+  if (level === null || scope == null) return false;
+  if (scope.split("/").some((part) => kindFolders.has(part))) return path.startsWith(scope + "/");
+  return level === scope || (recursive && (scope === "" || level.startsWith(scope + "/")));
+}
+
+const dayMillis = 86400000;
+
+// levelAxis places all changes on one axis of local calendar days. Clock changes do not change day spacing.
+export function levelAxis(rows, timeZone) {
+  const calendar = new Intl.DateTimeFormat("en-GB", { year: "numeric", month: "numeric", day: "numeric", timeZone });
+  let first = Infinity;
+  let last = -Infinity;
+  const events = historyGroups(rows, timeZone).flatMap(({ day, events }) => {
+    const parts = Object.fromEntries(calendar.formatToParts(new Date(events[0].row.time)).map(({ type, value }) => [type, value]));
+    const ordinal = Date.UTC(+parts.year, +parts.month - 1, +parts.day) / dayMillis;
+    first = Math.min(first, ordinal);
+    last = Math.max(last, ordinal);
+    return events.map(({ row, time }) => ({ row, day, time, ordinal }));
+  });
+  return { first, last, events: events.map(({ ordinal, ...event }) => ({ ...event, position: first === last ? 0.5 : (ordinal - first) / (last - first) })) };
+}
+
+// levelTicks includes the ends of the period and steps over intervening dates as the axis narrows.
+export function levelTicks({ first, last, events }, width) {
+  if (!events.length) return [];
+  const date = new Intl.DateTimeFormat("en-GB", { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
+  if (first === last) return [{ day: date.format(first * dayMillis), position: 0.5 }];
+  const span = last - first;
+  const spacing = new Date(first * dayMillis).getUTCFullYear() === new Date(last * dayMillis).getUTCFullYear() ? 66 : 96;
+  const step = Math.max(1, Math.ceil(span / Math.max(1, Math.floor(width / spacing))));
+  const ticks = [first];
+  for (let day = first + step; (last - day) * width / span >= spacing; day += step) ticks.push(day);
+  ticks.push(last);
+  return ticks.map((day) => ({ day: date.format(day * dayMillis), position: (day - first) / span }));
+}
+
+// levelLanes follow the most recent changes. A move out leaves the last path in the scope as the label.
+export function levelLanes(model, scope, recursive) {
+  const ids = new Set(model.versions.slice().reverse().map(({ doc_id }) => doc_id));
+  return [...ids].map((docID) => {
+    const rows = model.documents.get(docID);
+    let path;
+    for (let i = rows.length - 1; i >= 0 && !path; i--) {
+      const row = rows[i];
+      path = [row.path, ...(row.from || [])].find((candidate) => inTimelineScope(candidate, scope, recursive));
+    }
+    return { docID, path: path || rows.at(-1).path, rows };
+  });
+}
+
+export function laneWindow(lanes, docID, shown = HISTORY_PAGE_SIZE) {
+  const index = Math.max(0, lanes.findIndex((lane) => lane.docID === docID));
+  const limit = Math.max(shown, Math.ceil((index + 1) / HISTORY_PAGE_SIZE) * HISTORY_PAGE_SIZE);
+  return { visible: lanes.slice(0, limit), limit };
+}
+
+export const stackTimeline = (width) => width < 720;
+
 // groupEvents gives dots that cannot fit separately one control. Positions measure the usable track width.
 export function groupEvents(events, width, spacing = 36) {
   const count = Math.max(1, Math.floor(width / spacing));
@@ -148,7 +222,20 @@ export function entryFor(state, scroll = state.scroll) {
     recursive: !!state.recursive, shown: state.shown || HISTORY_PAGE_SIZE,
     tab: state.tab === "version" ? "version" : "diff", pin: view === "timeline" && mode === "document" ? state.pin ?? null : null,
     fromScope: !!state.fromScope, scroll: Number.isFinite(scroll) ? scroll : null,
+    trackScroll: state.trackScroll || 0, originShown: state.originShown || HISTORY_PAGE_SIZE,
+    originScroll: state.originScroll ?? null, originTrackScroll: state.originTrackScroll || 0,
+    documentShown: state.documentShown || HISTORY_PAGE_SIZE, entry: state.entry ?? 0,
   };
+}
+
+export function timelineQuery(state) {
+  if (state.mode === "document") {
+    return state.activeDoc ? { key: "document", query: "?" + new URLSearchParams({ doc: state.activeDoc }) } : null;
+  }
+  if (state.originScope == null) return null;
+  const params = new URLSearchParams({ scope: state.originScope });
+  if (state.recursive) params.set("recursive", "1");
+  return { key: "scope", query: "?" + params };
 }
 
 // stillSelected also checks the signal, so a reply from an old visit to the same pair cannot take over.

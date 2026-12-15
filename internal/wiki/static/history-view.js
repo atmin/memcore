@@ -1,7 +1,7 @@
 import { httpHref, schemeOf } from "./nav.js";
 import { HISTORY_PAGE_SIZE, historyOf, historyRoute, historyGroups, historyWindow, historyComparison, historyBodyIssue, historySource, latestRequest } from "./history.js";
-import { timelineModel, timelinePair, timelinePin, entryFor, stillSelected } from "./timeline.js";
-import { mountDocumentTimeline, timelineSwitch } from "./timeline-view.js";
+import { timelineModel, timelinePair, timelinePin, entryFor, stillSelected, levelPath, timelineQuery } from "./timeline.js";
+import { mountDocumentTimeline, mountLevelTimeline, timelineModes, timelineSwitch } from "./timeline-view.js";
 
 const api = "/-/api/history";
 
@@ -55,6 +55,8 @@ function versionHeading(el, row) {
 export function mountHistory(view) {
   let page;
   let mountedPath;
+  let mountedEntry;
+  let entryNumber = 0;
   const cached = {};
   history.scrollRestoration = "manual";
 
@@ -63,6 +65,8 @@ export function mountHistory(view) {
     if (!route) return;
     page?.dispose();
     mountedPath = location.pathname;
+    mountedEntry = history.state?.memcoreHistory?.entry ?? 0;
+    entryNumber = Math.max(entryNumber, mountedEntry);
     page = historyPage(view, route, cached, openDocument, focus);
   }
 
@@ -72,13 +76,16 @@ export function mountHistory(view) {
     page.save();
     const origin = history.state?.memcoreHistory;
     const entry = entryFor({ selected: row.version_id, activeDoc: row.doc_id, tab, fromScope: true,
-      originScope: origin?.originScope, originSelected: row.version_id, recursive: origin?.recursive });
+      originScope: origin?.originScope, originSelected: row.version_id, recursive: origin?.recursive,
+      originShown: origin?.shown, originScroll: origin?.scroll, originTrackScroll: origin?.trackScroll,
+      entry: ++entryNumber });
     history.pushState({ memcoreHistory: entry }, "", httpHref(href));
     open(true);
   }
 
-  window.addEventListener("popstate", () => {
-    if (location.pathname !== mountedPath) open(true);
+  window.addEventListener("popstate", (event) => {
+    const stored = event.state?.memcoreHistory;
+    if (location.pathname !== mountedPath || (stored && (stored.entry ?? 0) !== mountedEntry)) open(true);
   });
   window.addEventListener("pagehide", () => page?.save());
   open(false);
@@ -86,12 +93,14 @@ export function mountHistory(view) {
 
 function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route, cached, openDocument, focus) {
   const stored = history.state?.memcoreHistory || {};
-  const isScope = route.kind === "scope";
+  const startsInScope = route.kind === "scope";
   const state = entryFor({
-    ...stored, mode: isScope ? "level" : "document", view: isScope ? "list" : stored.view,
+    ...stored, mode: stored.mode ?? (startsInScope ? "level" : "document"),
     selected: stored.selected || (route.kind === "version" ? route.value : null),
-    originScope: isScope ? route.value : stored.originScope,
+    activeDoc: stored.activeDoc ?? (route.kind === "doc" ? route.value : null),
+    originScope: stored.originScope ?? (startsInScope ? route.value : null),
   });
+  const isScope = () => state.mode === "level";
   const listRequests = latestRequest();
   const detailRequests = latestRequest();
   const narrow = matchMedia("(max-width: 760px)");
@@ -111,7 +120,7 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
   const titlePath = el("a", { class: "history-title-path", hidden: "" });
   const count = el("strong", {}, "");
   const recursive = el("input", { type: "checkbox" });
-  const choice = el("label", { hidden: "" }, recursive, "Include child levels");
+  const choice = el("label", { class: "history-child-levels", hidden: "" }, recursive, "Include child levels");
   const back = el("button", { type: "button", hidden: "" }, "Back");
   const events = el("div", { class: "history-events" });
   const earlier = el("button", { type: "button", class: "history-earlier", hidden: "" }, "Show earlier");
@@ -127,19 +136,20 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     info, el("div", { class: "docbar history-tabs", "aria-label": "Version view" }, diffTab, versionTab),
     el("div", { class: "history-preview-area" }, preview, dragNotice), links);
   const layout = el("div", { class: "history-layout" }, list, panel);
-  const switcher = isScope ? null : timelineSwitch(el, changeView);
-  if (switcher) switcher.element.hidden = true;
+  const switcher = timelineSwitch(el, changeView);
+  switcher.element.hidden = true;
+  const modes = timelineModes(el, changeMode);
   const timelineHost = el("div", { hidden: "" });
-  const heading = el("header", { class: "history-heading" }, el("h1", {}, "History"), titlePath, switcher?.element);
+  const heading = el("header", { class: "history-heading" }, el("h1", {}, "History"), titlePath, switcher.element, modes.element);
   const box = el("section", { class: "history-page" }, heading, timelineHost, layout);
   main.replaceChildren(box);
   document.title = "History - memcore";
   permalink(historyOf(route.kind, route.value));
-  if (isScope) setPath(route.value);
+  if (isScope()) setPath(state.originScope);
   else crumbs("", false);
 
   function setPath(path) {
-    crumbs(path, !isScope);
+    crumbs(path, !isScope());
     titlePath.href = schemeOf(path);
     titlePath.textContent = path || "~";
     titlePath.hidden = false;
@@ -147,7 +157,12 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
 
   function save() {
     if (!ready) return;
-    history.replaceState({ ...history.state, memcoreHistory: entryFor(state, window.scrollY) }, "");
+    state.scroll = window.scrollY;
+    saveEntry();
+  }
+
+  function saveEntry() {
+    history.replaceState({ ...history.state, memcoreHistory: entryFor(state) }, "");
   }
 
   function scroll() {
@@ -185,7 +200,10 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     dragging = active;
     dragNotice.hidden = !active;
     preview.hidden = active;
-    if (!active && restore && previewChanged) drawPreview();
+    if (!active && restore && previewChanged) {
+      updateTimeline();
+      drawPreview();
+    }
   }
 
   function drawPreview() {
@@ -240,6 +258,7 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     const { data: version, status, error } = await readVersion(request.leftID, request.signal);
     if (!stillSelected(request, detailSelection())) return;
     request.parent = { version, status, error };
+    if (isScope()) updateTimeline();
     if (state.tab === "diff") drawPreview();
   }
 
@@ -253,6 +272,15 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     };
   }
 
+  function updateTimeline() {
+    if (!timeline || !selected) return;
+    if (dragging) {
+      previewChanged = true;
+      return;
+    }
+    timeline.set(timelinePair(model, selected.version_id, pin), pin, detail?.parent?.version);
+  }
+
   async function readSelection(result) {
     const key = detailSelection();
     if (!key) return;
@@ -264,6 +292,8 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     }
     const request = { ...key, signal: detailRequests.start(), result, parent };
     detail = request;
+    updateTimeline();
+    if (timeline && isScope() && key.leftID && !parent && !model.byID.has(key.leftID)) loadParent(request);
     drawPreview();
     if (result) return;
     const answer = await readVersion(key.rightID, request.signal);
@@ -282,12 +312,14 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     buttons.get(selected?.version_id)?.setAttribute("aria-current", "false");
     selected = row;
     state.selected = row.version_id;
-    if (!isScope) state.activeDoc = row.doc_id;
+    state.activeDoc = row.doc_id;
+    if (isScope()) state.originSelected = row.version_id;
+    updateModes();
     buttons.get(row.version_id)?.setAttribute("aria-current", "true");
     permalink(historyOf("version", row.version_id));
     info.replaceChildren(...versionHeading(el, row));
     links.replaceChildren();
-    if (isScope) {
+    if (isScope()) {
       const href = historyOf("doc", row.doc_id);
       const link = el("a", { href }, "Document history");
       link.addEventListener("click", (e) => openDocument(e, href, row, state.tab));
@@ -296,32 +328,56 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     panel.hidden = false;
     panel.scrollTop = 0;
     placeDetail();
-    if (timeline) timeline.set(timelinePair(model, row.version_id, pin), pin);
-    else if (ready && narrow.matches) buttons.get(row.version_id)?.scrollIntoView({ block: "nearest" });
+    if (!timeline && ready && narrow.matches) buttons.get(row.version_id)?.scrollIntoView({ block: "nearest" });
     readSelection(result);
     save();
   }
 
   function togglePin() {
-    if (!selected || !timeline) return;
+    if (!selected || !timeline || isScope()) return;
     pin = pin ? null : timelinePin(model, selected.version_id);
     state.pin = pin?.id ?? null;
     setDragging(false, false);
-    timeline.set(timelinePair(model, selected.version_id, pin), pin);
     readSelection();
     save();
   }
 
+  function availableScope() {
+    return state.originScope ?? levelPath(selected?.path);
+  }
+
+  function updateModes() {
+    modes.set(state.mode, state.view === "timeline", !!selected, availableScope() !== null);
+  }
+
   function placeView() {
-    const horizontal = state.view === "timeline" && !!model;
+    const horizontal = state.view === "timeline" && !!model?.versions.length;
     layout.classList.toggle("history-layout-timeline", horizontal);
     list.hidden = horizontal;
     info.hidden = horizontal;
     timelineHost.hidden = !horizontal;
-    switcher?.set(state.view);
+    switcher.set(state.view);
+    updateModes();
+    const choiceHost = state.view === "timeline" && isScope() ? heading : tools;
+    if (choice.parentElement !== choiceHost) choiceHost.append(choice);
     if (horizontal) {
       if (!timeline) {
-        timeline = mountDocumentTimeline(el, model, { choose: select, togglePin, describe, previewing: setDragging });
+        const actions = { choose: select, togglePin, describe, previewing: setDragging };
+        if (isScope()) {
+          const mounted = mountLevelTimeline(el, model, actions, {
+            scope: state.originScope, recursive: state.recursive, shown: state.shown, trackScroll: state.trackScroll,
+            onShown(shown) {
+              state.shown = shown;
+              save();
+            },
+            onScroll(value) {
+              if (timeline !== mounted) return;
+              state.trackScroll = value;
+              scroll();
+            },
+          });
+          timeline = mounted;
+        } else timeline = mountDocumentTimeline(el, model, actions);
         timelineHost.replaceChildren(timeline.element);
         heading.append(back);
       }
@@ -341,14 +397,44 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     pin = null;
     setDragging(false, false);
     placeView();
-    if (timeline && selected) timeline.set(timelinePair(model, selected.version_id), null);
-    else {
+    if (!timeline) {
       const { visible, limit } = historyWindow(rows, state.selected, state.shown);
       state.shown = limit;
       drawRows(visible);
     }
     readSelection();
     save();
+  }
+
+  function changeMode(next) {
+    if (!ready || next === state.mode) return;
+    if (next === "document" && !selected) return;
+    if (next === "document") {
+      state.originSelected = selected.version_id;
+      state.originShown = state.shown;
+      state.originScroll = window.scrollY;
+      state.originTrackScroll = state.trackScroll;
+      state.activeDoc = selected.doc_id;
+      state.shown = state.documentShown;
+      state.scroll = 0;
+      state.trackScroll = 0;
+    } else {
+      if (state.originScope === null) {
+        const scope = availableScope();
+        if (scope === null) return;
+        state.originScope = scope;
+        state.originSelected = selected.version_id;
+      }
+      state.documentShown = state.shown;
+      state.shown = state.originShown;
+      state.scroll = state.originScroll ?? 0;
+      state.trackScroll = state.originTrackScroll;
+    }
+    state.mode = next;
+    state.pin = null;
+    pin = null;
+    saveEntry();
+    loadList(true, false);
   }
 
   function showEarlier() {
@@ -366,32 +452,40 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     save();
   }
 
-  async function loadList(restore) {
+  async function loadList(restore, restoreFocus = focus) {
+    const restoreScroll = state.scroll;
     const signal = listRequests.start();
     detailRequests.cancel();
     disposeComparison?.();
     disposeComparison = undefined;
+    setDragging(false, false);
     selected = undefined;
+    model = undefined;
     panel.hidden = true;
     ready = false;
     earlier.hidden = true;
     events.replaceChildren(notice("Loading history."));
+    placeView();
+    if (isScope()) setPath(state.originScope);
 
     let version;
-    let selector = route.value;
-    if (route.kind === "version") {
-      version = await readVersion(selector, signal);
+    let request = timelineQuery(state);
+    if (!request && route.kind === "version") {
+      version = await readVersion(route.value, signal);
       if (signal.aborted) return;
       if (!version.data) {
         events.replaceChildren(notice(version.error));
         return;
       }
-      selector = version.data.doc_id;
+      state.activeDoc = version.data.doc_id;
+      if (isScope()) state.originScope = levelPath(version.data.path);
+      request = timelineQuery(state);
     }
-    const params = new URLSearchParams({ [isScope ? "scope" : "doc"]: selector });
-    if (isScope && state.recursive) params.set("recursive", "1");
-    const query = "?" + params;
-    const cacheKey = isScope ? "scope" : "document";
+    if (!request) {
+      events.replaceChildren(notice("The wiki could not identify this history scope."));
+      return;
+    }
+    const { query, key: cacheKey } = request;
     const read = cached[cacheKey]?.query === query ? cached[cacheKey].read : await readHistory(query, signal);
     if (signal.aborted) return;
     if (!read.data) {
@@ -401,42 +495,45 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     cached[cacheKey] = { query, read };
     rows = read.data.rows;
     recursive.checked = state.recursive;
-    choice.hidden = !read.data.can_recurse;
+    choice.hidden = !isScope() || !read.data.can_recurse;
     back.hidden = !state.fromScope;
     count.textContent = `${rows.length} ${rows.length === 1 ? "version" : "versions"}`;
-    if (!isScope && rows.length) setPath(rows[0].path);
+    if (!isScope() && rows.length) setPath(rows[0].path);
+    model = timelineModel(rows, !isScope());
+    switcher.element.hidden = false;
     if (!rows.length) {
       state.selected = null;
       events.replaceChildren(notice("No versions."));
       permalink(historyOf(route.kind, route.value));
       ready = true;
+      placeView();
       save();
       return;
     }
-    const found = historyWindow(rows, state.selected, state.shown);
-    state.shown = found.limit;
-    if (!isScope) {
-      model = timelineModel(rows, true);
-      pin = state.pin ? timelinePin(model, found.selected.version_id, state.pin) : null;
-      state.pin = pin?.id ?? null;
-      switcher.element.hidden = false;
-      placeView();
+    const target = isScope() && !model.byID.has(state.selected) ? state.originSelected : state.selected;
+    const found = historyWindow(rows, target, state.shown);
+    pin = state.pin ? timelinePin(model, found.selected.version_id, state.pin) : null;
+    state.pin = pin?.id ?? null;
+    placeView();
+    if (!timeline) {
+      state.shown = found.limit;
+      drawRows(found.visible);
     }
-    if (!timeline) drawRows(found.visible);
     select(found.selected, version?.data?.version_id === found.selected.version_id ? version : undefined);
     const button = buttons.get(found.selected.version_id);
-    if (restore && focus) {
+    if (restore && restoreFocus) {
       if (state.fromScope) back.focus({ preventScroll: true });
       else if (timeline) timeline.focus();
       else button?.focus({ preventScroll: true });
     }
-    if (restore && Number.isFinite(stored.scroll)) window.scrollTo(0, stored.scroll);
+    if (restore && Number.isFinite(restoreScroll)) window.scrollTo(0, restoreScroll);
     else if (restore && state.selected) button?.scrollIntoView({ block: "nearest" });
     ready = true;
     save();
   }
 
   recursive.addEventListener("change", () => {
+    if (!isScope()) return;
     state.recursive = recursive.checked;
     save();
     loadList(false);

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { timelineModel, timelinePair, timelinePin, timelineStep, documentEvents, groupEvents, nearestEvent, dragState, keyAction, entryFor, stillSelected } from "../static/timeline.js";
-import { mountDocumentTimeline } from "../static/timeline-view.js";
+import { timelineModel, timelinePair, timelinePin, timelineStep, documentEvents, groupEvents, nearestEvent, dragState, keyAction, entryFor, stillSelected, levelPath, inTimelineScope, levelAxis, levelTicks, levelLanes, laneWindow, stackTimeline, timelineQuery } from "../static/timeline.js";
+import { mountDocumentTimeline, mountLevelTimeline } from "../static/timeline-view.js";
 import { mountHistory } from "../static/history-view.js";
 
 const memory = "a".repeat(32);
@@ -238,6 +238,7 @@ test("browser entries keep list and timeline context without storing any text", 
     view: "timeline", mode: "document", selected: id(3), activeDoc: memory,
     originScope: "work/memories", originSelected: id(2), recursive: true, shown: 100,
     tab: "version", pin: id(1), fromScope: true, scroll: 380,
+    trackScroll: 0, originShown: 150, originScroll: 220, originTrackScroll: 90, documentShown: 100, entry: 3,
   };
   const entry = entryFor({ ...state, text: "private", rows: ["private"], address: "a different route" }, 380);
   assert.deepEqual(entry, state);
@@ -245,6 +246,86 @@ test("browser entries keep list and timeline context without storing any text", 
   assert.deepEqual(entryFor({ ...state, view: "list" }, 400), { ...state, view: "list", pin: null, scroll: 400 });
   assert.equal(entryFor({ ...state, mode: "level", originScope: "" }, 0).originScope, "");
   assert.equal(entryFor({ ...state, mode: "level" }, 0).pin, null);
+});
+
+test("canonical levels keep escaped components and drop the kind path", () => {
+  for (const [path, level] of [
+    ["memories/fact.md", ""], ["conventions.md", ""], ["work/glossary.md", "work"],
+    ["+bin/notes/topic/idea.md", "+bin"], ["work/+notes/memories/topic/README.md", "work/+notes"],
+    ["work/+bin/skills/check/scripts/lint.sh", "work/+bin"], ["work/+README.md/conventions.md", "work/+README.md"],
+    ["work/README.md", null], ["/memories/fact.md", null], ["work//notes/a.md", null],
+  ]) assert.equal(levelPath(path), level, path);
+  for (const [path, scope, recursive, want] of [
+    ["memories/fact.md", "", false, true], ["work/memories/fact.md", "", false, false],
+    ["work/memories/fact.md", "", true, true], ["work/child/memories/fact.md", "work", false, false],
+    ["work/child/memories/fact.md", "work", true, true], ["workbench/memories/fact.md", "work", true, false],
+    ["work/notes/ideas/sub/fact.md", "work/notes/ideas", false, true],
+    ["work/notes/ideas-other/fact.md", "work/notes/ideas", false, false],
+  ]) assert.equal(inTimelineScope(path, scope, recursive), want, `${path} in ${scope}`);
+});
+
+test("a move out keeps its old lane path and a reused name keeps separate lanes", () => {
+  const first = version(1, memory, on(11), "work/notes/ideas/release.md");
+  const move = { ...version(3, memory, on(14), "elsewhere/notes/release.md", [1]), from: [first.path] };
+  const other = version(2, reused, on(13), "work/notes/ideas/deep/release.md");
+  const origin = version(4, plan, on(11), "elsewhere/plans/release.md");
+  const movedIn = { ...version(5, plan, on(14), "work/notes/ideas/release-plan.md", [4]), from: [origin.path] };
+  const model = timelineModel([move, movedIn, other, first], false);
+  const lanes = levelLanes(model, "work/notes/ideas", false);
+  assert.deepEqual(new Map(lanes.map((lane) => [lane.docID, lane.path])), new Map([[memory, first.path], [reused, other.path], [plan, movedIn.path]]));
+  assert.equal(timelinePair(model, move.version_id).right.path, move.path);
+  assert.equal(timelinePair(model, move.version_id).left.path, first.path);
+  assert.equal(timelinePair(model, movedIn.version_id).leftID, origin.version_id);
+  assert.equal(timelinePair(model, movedIn.version_id).left, null);
+});
+
+test("the level has one local calendar axis with stable collisions and sensible ticks", () => {
+  const zone = "Europe/Sofia";
+  const a = version(1, memory, "2026-10-24T20:55:00Z", oldPath);
+  const b = version(2, plan, "2026-10-24T21:15:00Z", planPath);
+  const c = version(3, memory, "2026-10-25T00:30:00Z", oldPath, [1]);
+  const d = version(4, memory, "2026-10-25T01:30:00Z", oldPath, [3]);
+  const e = version(5, plan, "2026-10-26T22:30:00Z", planPath, [2]);
+  const axis = levelAxis([a, b, c, d, e], zone);
+  assert.deepEqual(axis.events.map(({ day, time, position }) => [day, time, position]), [
+    ["24 Oct 2026", "23:55", 0], ["25 Oct 2026", "00:15", 1 / 3], ["25 Oct 2026", "03:30", 1 / 3],
+    ["25 Oct 2026", "03:30", 1 / 3], ["27 Oct 2026", "00:30", 1],
+  ]);
+  assert.deepEqual(levelTicks(axis, 1000).map(({ day }) => day), ["24 Oct 2026", "25 Oct 2026", "26 Oct 2026", "27 Oct 2026"]);
+  assert.deepEqual(levelTicks(axis, 140).map(({ day }) => day), ["24 Oct 2026", "27 Oct 2026"]);
+  assert.deepEqual(groupEvents(axis.events.filter(({ row }) => row.doc_id === memory), 1000).at(-1).events.map(({ row }) => row), [c, d]);
+  const model = timelineModel([e, d, c, b, a], false);
+  assert.equal(timelineStep(model, c.version_id, 1), d.version_id);
+  assert.equal(timelineStep(model, d.version_id, 1), e.version_id);
+  const sameDay = levelAxis([b, d], zone);
+  assert.deepEqual(sameDay.events.map(({ position }) => position), [0.5, 0.5]);
+  assert.deepEqual(levelTicks(sameDay, 500), [{ day: "25 Oct 2026", position: 0.5 }]);
+  assert.deepEqual(levelTicks(levelAxis([], zone), 500), []);
+  const acrossYear = levelAxis([
+    version(7, memory, "2026-12-20T12:00:00Z", oldPath), version(8, memory, "2027-01-08T12:00:00Z", oldPath),
+  ], zone);
+  const ticks = levelTicks(acrossYear, 860);
+  assert.equal(ticks.at(-1).day, "8 Jan 2027");
+  assert.ok((ticks.at(-1).position - ticks.at(-2).position) * 860 >= 96, "A full date must fit in the last gap.");
+});
+
+test("level rows page by document and reveal the selected lane", () => {
+  const lanes = Array.from({ length: 121 }, (_, i) => ({ docID: `doc${i}`, path: `root/notes/${"long-path-".repeat(16)}${i}.md` }));
+  assert.deepEqual(laneWindow(lanes, "doc0", 50), { visible: lanes.slice(0, 50), limit: 50 });
+  assert.deepEqual(laneWindow(lanes, "doc92", 50), { visible: lanes.slice(0, 100), limit: 100 });
+  assert.deepEqual(laneWindow(lanes, "doc12", 150), { visible: lanes, limit: 150 });
+  assert.equal(stackTimeline(719.9), true);
+  assert.equal(stackTimeline(720), false);
+});
+
+test("timeline queries follow the active mode across stored browser entries", () => {
+  const fields = { view: "timeline", mode: "level", selected: id(3), activeDoc: memory, originScope: "work/notes/ideas", originSelected: id(3) };
+  const scope = entryFor(fields);
+  const doc = entryFor({ ...scope, mode: "document", selected: id(4), recursive: true });
+  assert.deepEqual(timelineQuery(JSON.parse(JSON.stringify(scope))), { key: "scope", query: "?scope=work%2Fnotes%2Fideas" });
+  assert.deepEqual(timelineQuery(JSON.parse(JSON.stringify(doc))), { key: "document", query: "?doc=" + memory });
+  assert.deepEqual(timelineQuery(entryFor({ ...doc, mode: "level", originScope: "" })), { key: "scope", query: "?scope=&recursive=1" });
+  assert.equal(timelineQuery(entryFor({ mode: "document" })), null);
 });
 
 test("only the current pair and view can receive a success or a failure", async () => {
@@ -287,6 +368,7 @@ function timelineDOM(t, width = 900) {
   const win = Object.assign(new EventTarget(), { scrollY: 0, scrollTo() {} });
   const frames = new Map();
   const cleanups = [];
+  let observed;
   let nextFrame = 0;
   function set(name, value) {
     if (!Object.hasOwn(globals, name)) globals[name] = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -302,7 +384,11 @@ function timelineDOM(t, width = 900) {
   set("document", doc);
   set("window", win);
   set("matchMedia", () => Object.assign(new EventTarget(), { matches: false }));
-  set("ResizeObserver", class { observe() {} disconnect() {} });
+  set("ResizeObserver", class {
+    constructor(callback) { this.callback = callback; }
+    observe() { observed = this.callback; }
+    disconnect() { observed = null; }
+  });
   set("requestAnimationFrame", (callback) => { frames.set(++nextFrame, callback); return nextFrame; });
   set("cancelAnimationFrame", (id) => frames.delete(id));
   class Element extends EventTarget {
@@ -321,16 +407,22 @@ function timelineDOM(t, width = 900) {
     append(...kids) {
       for (const kid of kids.flat().filter((child) => child != null)) {
         if (kid instanceof Element) {
-          if (kid.parentElement) kid.parentElement.nodes = kid.parentElement.nodes.filter((node) => node !== kid);
+          if (kid.parentElement) {
+            if (kid.contains(doc.activeElement)) doc.activeElement = null;
+            kid.parentElement.nodes = kid.parentElement.nodes.filter((node) => node !== kid);
+          }
           kid.parentElement = this;
         }
         this.nodes.push(kid);
       }
     }
     replaceChildren(...kids) {
-      for (const child of this.children) child.parentElement = null;
+      for (const child of this.children) {
+        if (child.contains(doc.activeElement)) doc.activeElement = null;
+        child.parentElement = null;
+      }
       this.nodes = [];
-      this.append(...kids);
+      this.append(...kids.map((kid) => kid === null ? "null" : kid));
     }
     get children() { return this.nodes.filter((node) => node instanceof Element); }
     get textContent() { return this.nodes.map((node) => node instanceof Element ? node.textContent : node).join(""); }
@@ -349,7 +441,16 @@ function timelineDOM(t, width = 900) {
   const findClass = (node, name) => all(node).find((child) => child.classList.has(name));
   const button = (node, label) => all(node).find((child) => child.tag === "button" && child.textContent === label);
   const fire = (node, name, values) => node.dispatchEvent(Object.assign(new Event(name, { cancelable: true }), values));
-  return { set, el, doc, win, all, findClass, button, fire, frames, cleanups };
+  const resize = (next) => {
+    width = next;
+    observed([{ contentRect: { width } }]);
+  };
+  function drawFrame() {
+    const callbacks = [...frames.values()];
+    frames.clear();
+    for (const callback of callbacks) callback();
+  }
+  return { set, el, doc, win, all, findClass, button, fire, frames, cleanups, resize, drawFrame };
 }
 
 const timelineActions = { choose() {}, togglePin() {}, previewing() {}, describe: () => "Revision" };
@@ -396,6 +497,49 @@ test("a count and its choices distinguish both versions and unpinning keeps focu
   view.set(timelinePair(model, merge.version_id), null);
   assert.equal(unpin.disabled, true);
   assert.ok(view.element.contains(doc.activeElement) && !doc.activeElement.disabled);
+});
+
+test("resizing Level groups real changes and a choice selects its version", (t) => {
+  const { el, all, findClass, fire, doc, resize, drawFrame, cleanups } = timelineDOM(t);
+  const rows = [
+    { ...version(3, memory, on(19), newPath, [2]), version_id: "c".repeat(64), parents: ["b".repeat(64)] },
+    { ...version(2, memory, on(13), newPath, [1]), version_id: "b".repeat(64), parents: ["a".repeat(64)] },
+    { ...version(1, memory, on(11), newPath), version_id: "a".repeat(64) },
+  ];
+  const model = timelineModel(rows, false);
+  const chosen = [];
+  const view = mountLevelTimeline(el, model, { ...timelineActions, choose(row) {
+    chosen.push(row.version_id);
+    view.set(timelinePair(model, row.version_id), null);
+  } }, { scope: "work", recursive: false, onShown() {}, onScroll() {} });
+  cleanups.push(view.dispose);
+  const markers = () => all(view.element).filter((node) => node.classList.has("timeline-marker"));
+  const current = () => markers().find((node) => node.attrs["aria-current"] === "true");
+  view.set(timelinePair(model, rows[2].version_id), null);
+  assert.equal(markers().length, 3);
+  current().focus();
+  resize(120);
+  assert.equal(markers().length, 3, "The resize callback defers DOM changes.");
+  drawFrame();
+  assert.equal(markers().length, 2);
+  assert.equal(current(), doc.activeElement);
+  assert.equal(current().classList.has("timeline-group"), true);
+  assert.equal(view.element.classList.has("timeline-stacked"), true);
+  assert.equal(findClass(view.element, "timeline-count").textContent, "1 / 3");
+  fire(current(), "click");
+  const choices = findClass(view.element, "timeline-choices");
+  const times = levelAxis(rows).events.map(({ time }) => time);
+  assert.deepEqual(choices.children.map((node) => node.dataset.version), [rows[2].version_id, rows[1].version_id]);
+  choices.children.forEach((node, at) => assert.ok(node.textContent.includes(`${times[at]}, ${node.dataset.version.slice(0, 12)}`)));
+  fire(choices.children[1], "click");
+  assert.deepEqual(chosen, [rows[1].version_id]);
+  assert.equal(choices.hidden, true);
+  assert.equal(findClass(view.element, "timeline-count").textContent, "2 / 3");
+  resize(720);
+  drawFrame();
+  assert.equal(markers().length, 3);
+  assert.equal(view.element.classList.has("timeline-stacked"), false);
+  assert.match(current().attrs["aria-label"], /bbbbbbbbbbbb/);
 });
 
 test("a view switch retries failed reads and repeated selection keeps the mounted comparison", async (t) => {
@@ -454,4 +598,235 @@ test("a view switch retries failed reads and repeated selection keeps the mounte
   assert.equal(disposed, beforeDrag);
   assert.equal(location.pathname, pathname);
   assert.ok(replacements.every((route) => route === undefined));
+});
+
+test("Level and Document keep a folder and its selection across an off-scope step", async (t) => {
+  const { el, set, fire, button, findClass } = timelineDOM(t);
+  const folder = "work/notes/ideas";
+  const first = version(1, memory, on(11), "elsewhere/notes/release.md");
+  const movedIn = { ...version(3, memory, on(13), folder + "/release.md", [1]), from: [first.path] };
+  const movedOut = { ...version(4, memory, on(14), "elsewhere/notes/release.md", [3]), from: [movedIn.path] };
+  const later = version(5, memory, on(14), "elsewhere/notes/release.md", [4]);
+  const scopeRows = [movedOut, movedIn];
+  const documentRows = [later, movedOut, movedIn, first];
+  const location = { pathname: "/-/history/scope/" + folder };
+  const history = { state: null, replaceState(value) { this.state = value; } };
+  set("location", location);
+  set("history", history);
+  const requests = [];
+  set("fetch", async (url) => {
+    requests.push(url);
+    const query = new URL(url, "http://local").searchParams;
+    if (query.has("scope")) return { ok: true, json: () => ({ rows: scopeRows, can_recurse: false }) };
+    if (query.has("doc")) return { ok: true, json: () => ({ rows: documentRows, can_recurse: false }) };
+    const row = documentRows.find(({ version_id }) => version_id === query.get("id"));
+    return { ok: true, json: () => ({ ...row, state: "readable", text: row.version_id }) };
+  });
+  const main = el("main", {});
+  const settle = () => new Promise(setImmediate);
+  const show = () => mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {
+    return { element: el("div", {}, "Comparison"), dispose() {} };
+  } });
+  show();
+  await settle();
+  fire(button(main, "Timeline"), "click");
+  assert.equal(history.state.memcoreHistory.mode, "level");
+  assert.equal(findClass(main, "timeline-lane-label").textContent, movedIn.path);
+  fire(button(main, "Earlier"), "click");
+  await settle();
+  assert.match(findClass(main, "timeline-captions").textContent, /Outside scope/);
+  fire(button(main, "Document"), "click");
+  await settle();
+  assert.equal(history.state.memcoreHistory.selected, movedIn.version_id);
+  assert.equal(history.state.memcoreHistory.mode, "document");
+  fire(button(main, "Level"), "click");
+  await settle();
+  assert.match(findClass(main, "timeline-captions").textContent, /Outside scope/, "A cached parent is also labelled outside the scope.");
+  assert.equal(findClass(main, "timeline-left"), undefined, "An outside parent does not gain a point.");
+  fire(button(main, "Document"), "click");
+  await settle();
+  fire(button(main, "Later"), "click");
+  fire(button(main, "Later"), "click");
+  await settle();
+  assert.equal(history.state.memcoreHistory.selected, later.version_id);
+  show();
+  await settle();
+  assert.equal(history.state.memcoreHistory.mode, "document");
+  assert.equal(history.state.memcoreHistory.selected, later.version_id);
+  fire(button(main, "Level"), "click");
+  await settle();
+  assert.equal(history.state.memcoreHistory.selected, movedIn.version_id);
+  assert.equal(history.state.memcoreHistory.originScope, folder);
+  assert.equal(location.pathname, "/-/history/scope/" + folder);
+  assert.ok(requests.filter((url) => url.includes("scope=")).every((url) => url === "/-/api/history?scope=work%2Fnotes%2Fideas"));
+  assert.ok(requests.includes("/-/api/history?doc=" + memory));
+});
+
+test("Back restores a separate Level list entry even when the pathname is unchanged", async (t) => {
+  const { el, set, fire, button, all, win } = timelineDOM(t);
+  const row = version(1, memory, on(11), "work/notes/release.md");
+  const location = { pathname: `/-/history/doc/${memory}` };
+  const history = {
+    state: { memcoreHistory: entryFor({ mode: "level", originScope: "work", selected: row.version_id, activeDoc: memory }) },
+    replaceState(value) { this.state = value; },
+    pushState(value) { this.before = this.state; this.state = value; },
+    back() { this.state = this.before; fire(win, "popstate", { state: this.state }); },
+  };
+  set("location", location);
+  set("history", history);
+  set("fetch", async (url) => ({ ok: true, json: () => url.includes("version?") ? { ...row, state: "readable", text: "a fact" } : { rows: [row], can_recurse: false } }));
+  const main = el("main", {});
+  const settle = () => new Promise(setImmediate);
+  mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {
+    return { element: el("div", {}, "Comparison"), dispose() {} };
+  } });
+  await settle();
+  const open = all(main).find((node) => node.tag === "a" && node.textContent === "Document history");
+  fire(open, "click", { button: 0 });
+  await settle();
+  assert.equal(history.state.memcoreHistory.mode, "document");
+  fire(button(main, "Back"), "click");
+  await settle();
+  assert.equal(history.state.memcoreHistory.mode, "level");
+  assert.ok(all(main).some((node) => node.tag === "a" && node.textContent === "Document history"));
+});
+
+test("a direct version link restores Level and its child-level choice without changing the route", async (t) => {
+  const { el, set, fire, button, all, doc } = timelineDOM(t);
+  const first = version(1, memory, on(11), "+bin/notes/ideas/release.md");
+  const selected = version(2, memory, on(13), first.path, [1]);
+  const rows = [selected, first];
+  const location = { pathname: `/-/history/version/${selected.version_id}` };
+  const history = { state: null, replaceState(value) { this.state = value; } };
+  set("location", location);
+  set("history", history);
+  const requests = [];
+  set("fetch", async (url) => {
+    requests.push(url);
+    const query = new URL(url, "http://local").searchParams;
+    if (query.has("scope") || query.has("doc")) return { ok: true, json: () => ({ rows, can_recurse: query.has("scope") }) };
+    const row = rows.find(({ version_id }) => version_id === query.get("id"));
+    return { ok: true, json: () => ({ ...row, state: "readable", text: row.version_id }) };
+  });
+  const main = el("main", {});
+  const settle = () => new Promise(setImmediate);
+  const show = () => mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {
+    return { element: el("div", {}, "Comparison"), dispose() {} };
+  } });
+  show();
+  await settle();
+  fire(button(main, "Timeline"), "click");
+  fire(button(main, "Level"), "click");
+  await settle();
+  const childLevels = all(main).find((node) => node.tag === "input");
+  childLevels.focus();
+  childLevels.checked = true;
+  fire(childLevels, "change");
+  assert.ok(doc.activeElement === childLevels, "Focus survives while the history reloads.");
+  const toggle = button(main, "List");
+  toggle.focus();
+  await settle();
+  assert.ok(doc.activeElement === toggle, "Reloading does not reclaim focus.");
+  const at = requests.length;
+  show();
+  await settle();
+  assert.equal(history.state.memcoreHistory.mode, "level");
+  assert.equal(history.state.memcoreHistory.recursive, true);
+  assert.equal(history.state.memcoreHistory.originScope, "+bin");
+  assert.equal(requests[at], "/-/api/history?scope=%2Bbin&recursive=1");
+  fire(button(main, "Document"), "click");
+  await settle();
+  assert.equal(history.state.memcoreHistory.mode, "document");
+  assert.equal(history.state.memcoreHistory.selected, selected.version_id);
+  assert.equal(location.pathname, `/-/history/version/${selected.version_id}`);
+  assert.ok(requests.includes("/-/api/history?doc=" + memory));
+});
+
+test("Level reads an unlisted first parent even in Version and assigns scope only with a known path", async (t) => {
+  const first = version(1, memory, on(11), oldPath);
+  const moved = { ...version(2, memory, on(13), newPath, [1]), from: [first.path] };
+  const created = version(3, plan, on(11), planPath);
+  for (const [name, response, label] of [
+    ["outside", { ok: true, json: () => ({ ...first, state: "purged" }) }, "Earlier · Outside scope"],
+    ["unknown", { ok: false, status: 404, text: () => "No version." }, "Earlier · Not on this timeline"],
+    ["failed", { ok: false, status: 503, text: () => "Unable to read." }, "Earlier · Not on this timeline"],
+  ]) await t.test(name, async (t) => {
+    const { el, set, findClass, fire, button } = timelineDOM(t);
+    set("location", { pathname: "/-/history/scope/work" });
+    set("history", { state: { memcoreHistory: entryFor({ mode: "level", view: "timeline", tab: "version" }) }, replaceState(value) { this.state = value; } });
+    let reply;
+    set("fetch", async (url) => {
+      const query = new URL(url, "http://local").searchParams;
+      if (query.has("scope")) return { ok: true, json: () => ({ rows: [moved, created], can_recurse: false }) };
+      if (query.get("id") === first.version_id) return new Promise((resolve) => { reply = resolve; });
+      return { ok: true, json: () => ({ ...(query.get("id") === moved.version_id ? moved : created), state: "readable", text: "" }) };
+    });
+    const main = el("main", {});
+    mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {} });
+    const settle = () => new Promise(setImmediate);
+    await settle();
+    const before = findClass(main, "timeline-captions").children[0].children[0];
+    assert.equal(before.children[0].textContent, "Earlier · Not on this timeline");
+    assert.equal(before.children.length, 2);
+    assert.doesNotMatch(before.textContent, /null/);
+    assert.ok(reply, "Version starts the parent read.");
+    reply(response);
+    await settle();
+    assert.equal(before.children[0].textContent, label);
+    if (response.ok) assert.equal(before.children[2].textContent, first.path);
+    else assert.doesNotMatch(before.textContent, /null/);
+    assert.match(findClass(main, "history-preview").textContent, /empty text/);
+    fire(button(main, "Earlier"), "click");
+    await settle();
+    assert.equal(before.children[0].textContent, "Earlier");
+    assert.equal(before.textContent, "EarlierNo earlier version");
+  });
+});
+
+test("direct links first open Level at the currently selected path, even after reloading Document", async (t) => {
+  const first = version(1, memory, on(11), "memories/release.md");
+  const moved = version(2, memory, on(13), newPath, [1]);
+  const later = version(3, memory, on(14), newPath, [2]);
+  for (const route of [`doc/${memory}`, `version/${moved.version_id}`]) await t.test(route.split("/")[0], async (t) => {
+    const { el, set, fire, button } = timelineDOM(t);
+    const pathname = "/-/history/" + route;
+    const history = { state: null, replaceState(value) { this.state = value; } };
+    set("location", { pathname });
+    set("history", history);
+    const requests = [];
+    set("fetch", async (url) => {
+      const query = new URL(url, "http://local").searchParams;
+      requests.push(query);
+      if (query.has("scope")) return { ok: true, json: () => ({ rows: [moved, first], can_recurse: true }) };
+      if (query.has("doc")) return { ok: true, json: () => ({ rows: [later, moved, first], can_recurse: false }) };
+      const row = [later, moved, first].find(({ version_id }) => version_id === query.get("id"));
+      return { ok: true, json: () => ({ ...row, state: "readable", text: "" }) };
+    });
+    const main = el("main", {});
+    const show = () => mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {} });
+    const settle = () => new Promise(setImmediate);
+    show();
+    await settle();
+    fire(button(main, "Timeline"), "click");
+    fire(button(main, "Earlier"), "click");
+    if (route.startsWith("doc/")) fire(button(main, "Earlier"), "click");
+    await settle();
+    show();
+    await settle();
+    assert.equal(history.state.memcoreHistory.selected, first.version_id);
+    assert.equal(history.state.memcoreHistory.originScope, null);
+    fire(button(main, "Level"), "click");
+    await settle();
+    assert.equal(history.state.memcoreHistory.originScope, "");
+    assert.equal(requests.find((q) => q.has("scope")).get("scope"), "");
+    assert.equal(history.state.memcoreHistory.selected, first.version_id);
+    fire(button(main, "Document"), "click");
+    await settle();
+    fire(button(main, "Later"), "click");
+    fire(button(main, "Later"), "click");
+    fire(button(main, "Level"), "click");
+    await settle();
+    assert.equal(history.state.memcoreHistory.originScope, "");
+    assert.equal(history.state.memcoreHistory.selected, first.version_id);
+  });
 });

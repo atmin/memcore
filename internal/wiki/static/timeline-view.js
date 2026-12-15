@@ -1,4 +1,5 @@
-import { documentEvents, groupEvents, nearestEvent, dragState, keyAction, timelinePair, timelineStep } from "./timeline.js";
+import { HISTORY_PAGE_SIZE } from "./history.js";
+import { documentEvents, groupEvents, nearestEvent, dragState, keyAction, timelinePair, timelineStep, levelAxis, levelTicks, levelLanes, laneWindow, stackTimeline, inTimelineScope } from "./timeline.js";
 
 export function timelineSwitch(el, change) {
   const list = el("button", { type: "button" }, "List");
@@ -15,29 +16,60 @@ export function timelineSwitch(el, change) {
   };
 }
 
+export function timelineModes(el, change) {
+  const document = el("button", { type: "button" }, "Document");
+  const level = el("button", { type: "button" }, "Level");
+  const element = el("div", { class: "timeline-switch", role: "group", "aria-label": "Timeline scope", hidden: "" }, document, level);
+  document.addEventListener("click", () => change("document"));
+  level.addEventListener("click", () => change("level"));
+  return {
+    element,
+    set(mode, visible, canOpenDocument, canOpenLevel) {
+      element.hidden = !visible;
+      document.setAttribute("aria-pressed", String(mode === "document"));
+      level.setAttribute("aria-pressed", String(mode === "level"));
+      document.disabled = mode !== "document" && !canOpenDocument;
+      level.disabled = mode !== "level" && !canOpenLevel;
+    },
+  };
+}
+
 const shortID = (id) => id.slice(0, 12);
 const eventName = (event) => `${event.day}, ${event.time}, ${shortID(event.row.version_id)}`;
 
-function showCaption(el, label, event, id) {
+function showCaption(el, label, event, id, path) {
   const name = el("strong", {}, label);
-  if (!event) return [name, el("span", { class: "timeline-caption-note mono", title: id ?? "" }, id ? shortID(id) : "No earlier version")];
+  if (!event) {
+    const note = el("span", { class: "timeline-caption-note mono", title: id ?? "" }, id ? shortID(id) : "No earlier version");
+    return path ? [name, note, el("span", { class: "timeline-caption-path" }, path)] : [name, note];
+  }
   return [name, el("span", { class: "timeline-caption-note" },
     el("time", { datetime: event.row.time }, `${event.day}, ${event.time}`), " · ",
     el("code", { title: id }, shortID(id))), el("span", { class: "timeline-caption-path" }, event.row.path)];
 }
 
-// mountDocumentTimeline owns the track's controls and pointer preview. Its host supplies the comparison and reads.
-export function mountDocumentTimeline(el, model, { choose, togglePin, previewing, describe }) {
-  const points = documentEvents(model.versions);
+export function mountDocumentTimeline(el, model, actions) {
+  return mountTimelines(el, model, actions);
+}
+
+export function mountLevelTimeline(el, model, actions, level) {
+  return mountTimelines(el, model, actions, level);
+}
+
+// mountTimelines owns the tracks and pointer preview. Its host supplies the comparison and reads.
+function mountTimelines(el, model, { choose, togglePin, previewing, describe }, level) {
+  const axis = level ? levelAxis(model.versions) : null;
+  const points = axis?.events ?? documentEvents(model.versions);
   const positions = new Map(points.map((event) => [event.row.version_id, event]));
   const indices = new Map(points.map((event, index) => [event.row.version_id, index + 1]));
   const clocks = new Set(model.versions.filter((row) => timelinePair(model, row.version_id).clockDiscrepancy).map((row) => row.version_id));
   const showYear = new Set(points.map(({ day }) => day.slice(-4))).size > 1;
-  const input = el("section", { class: "timeline-controls", "aria-label": "Document timeline" });
+  const input = el("section", { class: "timeline-controls", "aria-label": level ? "Level timeline" : "Document timeline" });
   const dates = el("div", { class: "timeline-dates", "aria-hidden": "true" });
-  const segment = el("div", { class: "timeline-segment", "aria-hidden": "true", hidden: "" });
-  const markers = el("div", { class: "timeline-markers" });
-  const rail = el("div", { class: "timeline-rail", role: "group", "aria-label": "Version markers" }, segment, markers);
+  const sharedAxis = level ? el("div", { class: "timeline-lane timeline-axis" }, el("span", { class: "timeline-axis-label" }, "Document"), dates) : null;
+  const stack = level ? el("div", { class: "timeline-tracks", "aria-label": "Document tracks" }, sharedAxis) : null;
+  const documents = level ? levelLanes(model, level.scope, level.recursive) : [];
+  const more = el("button", { type: "button", class: "timeline-more", hidden: "" }, "Show earlier");
   const choices = el("div", { class: "timeline-choices", role: "group", "aria-label": "Changes at this position", hidden: "" });
   const earlier = el("button", { type: "button" }, "Earlier");
   const later = el("button", { type: "button" }, "Later");
@@ -45,26 +77,54 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
   const reason = el("span", { class: "timeline-reason" });
   const before = el("div", {});
   const after = el("div", {});
-  const pinButton = el("button", { type: "button" }, "Pin left");
+  const pinButton = el("button", level ? { type: "button", hidden: "" } : { type: "button" }, "Pin left");
   const notes = el("p", { class: "timeline-notes", hidden: "" });
-  input.append(dates, rail, choices,
+  const tracks = new Map();
+  const single = level ? null : addTrack(points);
+  const measure = level ? stack : single.rail;
+  if (single) tracks.set(null, single);
+  input.append(...[level ? stack : dates, single?.rail, level ? more : null, choices,
     el("div", { class: "timeline-step" }, el("div", { class: "timeline-buttons" }, earlier, count, later), reason),
     el("div", { class: "timeline-captions" }, el("div", { class: "timeline-caption" }, before, pinButton),
-      el("div", { class: "timeline-caption" }, after)), notes);
+      el("div", { class: "timeline-caption" }, after)), notes].filter(Boolean));
 
   let pair;
   let pin;
-  let enabled = points;
+  let external;
+  let shownLanes = level?.shown ?? HISTORY_PAGE_SIZE;
+  let drawnLanes = 0;
   let choicesFor;
   let choiceControls = [];
   let markerControls = [];
   let width = -1;
   let drag;
+  let dragTrack;
   let origin;
   let frame;
+  let resizeFrame;
+  let measuredWidth;
   let x;
   let suppressClick = false;
   const markerSpacing = matchMedia("(pointer: coarse)").matches ? 46 : 36;
+
+  function addTrack(events, lane = null) {
+    const segment = el("div", { class: "timeline-segment", "aria-hidden": "true", hidden: "" });
+    const markers = el("div", { class: "timeline-markers" });
+    const rail = el("div", { class: "timeline-rail", role: "group", "aria-label": lane ? `Versions of ${lane.path}` : "Version markers" }, segment, markers);
+    const track = { segment, markers, rail, events, lane };
+    if (lane) track.element = el("div", { class: "timeline-lane" }, el("span", { class: "timeline-lane-label", title: lane.path }, lane.path), rail);
+    rail.addEventListener("pointerdown", (event) => pointerDown(event, track));
+    rail.addEventListener("lostpointercapture", (event) => {
+      if (event.target === rail) finishPointer(event);
+    });
+    rail.addEventListener("click", (event) => {
+      if (!suppressClick || !event.detail) return;
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
+    return track;
+  }
 
   function allowed(id) {
     return !pin || pin.enabled.has(id);
@@ -143,10 +203,14 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
     const id = shown.right.version_id;
     const left = positions.get(shown.leftID);
     const right = positions.get(id);
-    segment.hidden = !left || !right;
-    if (left && right) {
-      segment.style.left = `${Math.min(left.position, right.position) * 100}%`;
-      segment.style.width = `${Math.abs(left.position - right.position) * 100}%`;
+    for (const track of tracks.values()) {
+      const current = !level || track.lane.docID === shown.right.doc_id;
+      track.element?.classList.toggle("timeline-lane-current", current);
+      track.segment.hidden = !current || !left || !right;
+      if (current && left && right) {
+        track.segment.style.left = `${Math.min(left.position, right.position) * 100}%`;
+        track.segment.style.width = `${Math.abs(left.position - right.position) * 100}%`;
+      }
     }
     for (const { group, button, ids, marks } of markerControls) {
       const leftMarker = ids.has(shown.leftID);
@@ -170,7 +234,14 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
     count.setAttribute("aria-label", `Change ${indices.get(id)} of ${points.length}`);
     const description = describe(shown.right);
     reason.textContent = [description, shown.right.reason].filter(Boolean).join(" · ");
-    before.replaceChildren(...showCaption(el, pin ? "Earlier · Pinned" : "Earlier", left, shown.leftID));
+    const externalPath = external?.version_id === shown.leftID && external.doc_id === shown.right.doc_id ? external.path : null;
+    const earlierPath = left?.row.path ?? externalPath;
+    const outside = level && earlierPath && !inTimelineScope(earlierPath, level.scope, level.recursive);
+    let earlierLabel = "Earlier";
+    if (pin) earlierLabel += " · Pinned";
+    else if (outside) earlierLabel += " · Outside scope";
+    else if (level && shown.leftID && !left) earlierLabel += " · Not on this timeline";
+    before.replaceChildren(...showCaption(el, earlierLabel, left, shown.leftID, externalPath));
     after.replaceChildren(...showCaption(el, shown.head ? "Later · Head" : "Later", right, id));
     const flags = [];
     if (shown.right.from?.length) flags.push(`From ${shown.right.from[0]}.`);
@@ -181,32 +252,47 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
     notes.hidden = !flags.length;
   }
 
-  function drawTrack(measured) {
-    if (measured === width) return;
+  function drawTrack(measured, force = false) {
+    if (!force && measured === width) return;
     width = measured;
+    if (level) input.classList.toggle("timeline-stacked", stackTimeline(measured));
+    const trackWidth = level ? dates.getBoundingClientRect().width : measured;
     const focus = document.activeElement;
     const oldControl = markerControls.find((control) => control.button === focus) ?? (choices.contains(focus) ? choicesFor : null);
     const oldID = focus?.dataset?.version ?? oldControl?.group.events[0].row.version_id;
     closeChoices();
-    markerControls = groupEvents(points, width, markerSpacing).map((group) => {
-      const many = group.events.length > 1;
-      const attrs = { type: "button", class: many ? "timeline-marker timeline-group" : "timeline-marker" };
-      if (many) attrs["aria-expanded"] = "false";
-      const marks = many ? roleMarks() : [];
-      const clock = group.events.some(({ row }) => clocks.has(row.version_id));
-      const flag = clock ? el("span", { class: "timeline-clock-flag", "aria-hidden": "true" }, "!") : null;
-      const button = el("button", attrs, marks, many ? String(group.events.length) : null, flag);
-      const control = { group, button, marks, ids: new Set(group.events.map(({ row }) => row.version_id)) };
-      button.style.left = `${group.position * 100}%`;
-      button.addEventListener("click", () => many ? openChoices(control) : chooseEvent(group.events[0].row.version_id));
-      return control;
-    });
-    markers.replaceChildren(...markerControls.map(({ button }) => button));
+    markerControls = [];
+    for (const track of tracks.values()) {
+      const controls = groupEvents(track.events, trackWidth, markerSpacing).map(makeMarker);
+      track.markers.replaceChildren(...controls.map(({ button }) => button));
+      for (const control of controls) markerControls.push(control);
+    }
+    drawDates(trackWidth);
+    paintPair(drag?.preview ? timelinePair(model, drag.preview, pin) : pair);
+    markerControls.find((control) => control.ids.has(oldID))?.button.focus({ preventScroll: true });
+  }
+
+  function makeMarker(group) {
+    const many = group.events.length > 1;
+    const attrs = { type: "button", class: many ? "timeline-marker timeline-group" : "timeline-marker" };
+    if (many) attrs["aria-expanded"] = "false";
+    const marks = many ? roleMarks() : [];
+    const clock = group.events.some(({ row }) => clocks.has(row.version_id));
+    const flag = clock ? el("span", { class: "timeline-clock-flag", "aria-hidden": "true" }, "!") : null;
+    const button = el("button", attrs, marks, many ? String(group.events.length) : null, flag);
+    const control = { group, button, marks, ids: new Set(group.events.map(({ row }) => row.version_id)) };
+    button.style.left = `${group.position * 100}%`;
+    button.addEventListener("click", () => many ? openChoices(control) : chooseEvent(group.events[0].row.version_id));
+    return control;
+  }
+
+  function drawDates(trackWidth) {
     const ticks = [];
     let lastDay;
     let lastPosition = -Infinity;
-    for (const point of points) {
-      if (lastDay === point.day || (point.position - lastPosition) * width < (showYear ? 96 : 66)) continue;
+    const ticksAt = level ? levelTicks(axis, trackWidth) : points;
+    for (const point of ticksAt) {
+      if (!level && (lastDay === point.day || (point.position - lastPosition) * trackWidth < (showYear ? 96 : 66))) continue;
       const tick = el("span", { title: point.day }, showYear ? point.day : point.day.slice(0, -5));
       tick.style.left = `${point.position * 100}%`;
       ticks.push(tick);
@@ -214,12 +300,38 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
       lastPosition = point.position;
     }
     dates.replaceChildren(...ticks);
-    paintPair(drag?.preview ? timelinePair(model, drag.preview, pin) : pair);
-    markerControls.find((control) => control.ids.has(oldID))?.button.focus({ preventScroll: true });
+  }
+
+  function drawLanes(docID) {
+    const { visible, limit } = laneWindow(documents, docID, shownLanes);
+    if (shownLanes !== limit) level.onShown(limit);
+    shownLanes = limit;
+    more.hidden = limit >= documents.length;
+    if (drawnLanes === visible.length) return;
+    for (const lane of visible.slice(drawnLanes)) {
+      const track = addTrack(lane.rows.map((row) => positions.get(row.version_id)), lane);
+      tracks.set(lane.docID, track);
+      stack.append(track.element);
+    }
+    if (drawnLanes === 0) stack.scrollTop = level.trackScroll;
+    drawnLanes = visible.length;
+    drawTrack(measure.getBoundingClientRect().width, true);
+  }
+
+  function revealLane(id) {
+    const lane = tracks.get(id)?.element;
+    if (!lane) return;
+    const bounds = stack.getBoundingClientRect();
+    const row = lane.getBoundingClientRect();
+    const top = bounds.top + (sharedAxis.getBoundingClientRect().height || 0);
+    if (row.top < top) stack.scrollTop -= top - row.top;
+    else if (row.bottom > bounds.bottom) stack.scrollTop += row.bottom - bounds.bottom;
   }
 
   function pointAt(clientX) {
+    const { rail, events } = dragTrack;
     const rect = rail.getBoundingClientRect();
+    const enabled = pin ? events.filter((event) => allowed(event.row.version_id)) : events;
     return rect.width ? nearestEvent(enabled, (clientX - rect.left) / rect.width)?.row.version_id : null;
   }
 
@@ -232,10 +344,11 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
     paintPair(timelinePair(model, selected, pin));
   }
 
-  function pointerDown(e) {
+  function pointerDown(e, track) {
     if (e.button !== 0 || !e.isPrimary || e.altKey || e.ctrlKey || e.shiftKey || e.metaKey) return;
     suppressClick = false;
     drag = dragState(drag, { type: "start", pointer: e.pointerId });
+    dragTrack = track;
     origin = { x: e.clientX, y: e.clientY };
   }
 
@@ -243,6 +356,7 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
     if (drag?.pointer !== e.pointerId) return;
     const dx = Math.abs(e.clientX - origin.x);
     const dy = Math.abs(e.clientY - origin.y);
+    const { rail } = dragTrack;
     if (!rail.hasPointerCapture(e.pointerId)) {
       if (dx < 5 || (e.pointerType === "touch" && dx < dy)) return;
       rail.setPointerCapture(e.pointerId);
@@ -253,6 +367,7 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
 
   function finishPointer(e) {
     if (drag?.pointer !== e.pointerId) return;
+    const rail = dragTrack.rail;
     const captured = rail.hasPointerCapture(e.pointerId);
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
@@ -274,6 +389,15 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
   earlier.addEventListener("click", () => move(-1));
   later.addEventListener("click", () => move(1));
   pinButton.addEventListener("click", togglePin);
+  if (level) {
+    more.addEventListener("click", () => {
+      shownLanes += HISTORY_PAGE_SIZE;
+      level.onShown(shownLanes);
+      drawLanes(pair?.right.doc_id);
+      if (more.hidden) later.focus({ preventScroll: true });
+    });
+    stack.addEventListener("scroll", () => level.onScroll(stack.scrollTop), { passive: true });
+  }
   input.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && choicesFor && choices.contains(e.target)) {
       e.preventDefault();
@@ -285,36 +409,34 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
     e.preventDefault();
     move(step);
   });
-  rail.addEventListener("pointerdown", pointerDown);
   window.addEventListener("pointermove", pointerMove);
   window.addEventListener("pointerup", finishPointer);
   window.addEventListener("pointercancel", finishPointer);
   window.addEventListener("blur", cancelPointer);
-  rail.addEventListener("lostpointercapture", (e) => {
-    if (e.target === rail) finishPointer(e);
+  const resize = new ResizeObserver(([entry]) => {
+    measuredWidth = entry.contentRect.width;
+    if (resizeFrame !== undefined) return;
+    // Stacking can change the scrollbar and the observed width. Apply it outside the observer notification.
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = undefined;
+      drawTrack(measuredWidth);
+    });
   });
-  rail.addEventListener("click", (e) => {
-    if (!suppressClick || !e.detail) return;
-    suppressClick = false;
-    e.preventDefault();
-    e.stopPropagation();
-  }, true);
-  const resize = new ResizeObserver(([entry]) => drawTrack(entry.contentRect.width));
-  resize.observe(rail);
+  resize.observe(measure);
 
   return {
     element: input,
-    set(next, fixed) {
+    set(next, fixed, earlierVersion) {
       const focused = document.activeElement;
       pair = next;
-      if (pin !== fixed) {
-        pin = fixed;
-        enabled = pin ? points.filter((event) => allowed(event.row.version_id)) : points;
-      }
-      if (width < 0) drawTrack(rail.getBoundingClientRect().width);
+      pin = fixed;
+      external = earlierVersion;
+      if (level && next) drawLanes(next.right.doc_id);
+      if (width < 0) drawTrack(measure.getBoundingClientRect().width);
       else paintPair(next);
       if (!next) return;
       const id = next.right.version_id;
+      if (level) revealLane(next.right.doc_id);
       earlier.setAttribute("aria-disabled", String(timelineStep(model, id, -1, pin) === id));
       later.setAttribute("aria-disabled", String(timelineStep(model, id, 1, pin) === id));
       const disablePin = !pin && (!next.left || !model.complete);
@@ -331,6 +453,7 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
     },
     dispose() {
       resize.disconnect();
+      if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
       window.removeEventListener("pointermove", pointerMove);
       window.removeEventListener("pointerup", finishPointer);
       window.removeEventListener("pointercancel", finishPointer);
@@ -338,6 +461,7 @@ export function mountDocumentTimeline(el, model, { choose, togglePin, previewing
       if (frame !== undefined) cancelAnimationFrame(frame);
       const pointer = drag?.pointer;
       drag = null;
+      const rail = dragTrack?.rail;
       if (pointer != null && rail.hasPointerCapture(pointer)) rail.releasePointerCapture(pointer);
     },
   };
