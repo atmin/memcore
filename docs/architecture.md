@@ -15,14 +15,20 @@ Each part is one package of `internal/`, and `cmd/memcore` holds the entry point
 7. **Thinking** (`thinking`). The work that needs judgment: a reflect pass extracts your corrections from a transcript, and judges each one. memcore ships no model. It runs your agent headless for this work, with no tools, no settings and no transcript. Only one file knows the agent, Claude Code, so another agent is one more file. The commands give thinking the text, and thinking imports nothing of them.
 8. **Wiki** (`wiki`). The HTTP server that shows the store in a browser, and its page. The server only reads. It imports nothing of the commands, which give it the data. The page embeds three vendored files, marked, DOMPurify and Prism, pinned by SHA-256.
 
-   `nav.js` handles navigation and `tokens.js` handles highlighting. `diff.js` builds both views of a comparison and maps the two columns to one scroll distance. `wiki.js` measures the changed lines and uses that distance to keep the columns and their SVG bands aligned. `node --test` checks the helpers and comparison. See [Wiki](wiki.md).
+   The Go package `github.com/atmin/git-ribbon/viewer` embeds the two files of the Git Ribbon viewer.
+   The wiki serves both unchanged from its own origin. The executable runs no Git command and links no Git library.
+
+   `nav.js` handles navigation and `tokens.js` handles highlighting.
+   `wiki.js` binds the viewer to the header through `comparison.js`.
+   Review and History choose the texts and call `showDiff`. Git Ribbon handles Side by side and Unified.
+   See [Wiki](wiki.md#the-files-of-the-page).
 
    History reads a metadata list from the store, then reads each selected version separately. The CLI and wiki share the rows. `history.js` groups rows by the browser's day. `history-view.js` renders the history page and keeps its selection in the browser entry.
 
-   `history-view.js` imports `timeline.js` and `timeline-view.js`. `timeline.js` finds ancestry, comparison pairs and positions on the date axis. `timeline-view.js` draws the tracks and handles keys and pointer gestures. Both history views use the comparison from `wiki.js`.
+   `history-view.js` imports `timeline.js` and `timeline-view.js`. `timeline.js` finds ancestry, comparison pairs and positions on the date axis. `timeline-view.js` draws the tracks and handles keys and pointer gestures.
 9. **UI** (`ui`). The icon of memcore, and the opener that sends a link of the wiki to the default browser.
 
-The module depends on two libraries: `modernc.org/sqlite`, a SQLite in pure Go, and `github.com/klauspost/compress`. The standard library does the rest, including the requests to the bucket and the encryption of an object.
+The three direct dependencies are `modernc.org/sqlite` in pure Go, `github.com/klauspost/compress` and `github.com/atmin/git-ribbon`. The standard library does the rest, including the requests to the bucket and the encryption of an object.
 
 Redaction stays local, with patterns and entropy.
 

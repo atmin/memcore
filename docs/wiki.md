@@ -96,48 +96,58 @@ A change of view and each Copy use the answer that the page loaded. Raw and Down
 
 ### The limits
 
-Prism and Side by side require at most 262,144 UTF-8 bytes and 10,000 lines per text. A text counts one line, plus one for each line feed. Source, History's Version view and the fences of Rendered handle larger texts as follows.
+Count one line per text plus one for each line feed. Both limits include the stated number of bytes and lines.
+
+| Feature | UTF-8 bytes per text | Lines per text |
+| --- | ---: | ---: |
+| Prism | 262,144 (256 KiB) | 10,000 |
+| Side by side | 1,048,576 (1 MiB) | 10,000 |
+
+If either text exceeds a limit for Side by side, Review and History show Unified and disable Side by side.
+The viewer compares the original texts without formatting or syntax colours.
+
+In Side by side, pairs of changed lines share a budget of 4,096 tokens for word marks.
+When a pair exceeds the remaining budget, the viewer marks whole lines for that pair and every later pair.
+
+Source, History's Version view and the fences of Rendered use the Prism limits.
+
 - A text over 10,000 lines shows as one plain text node, with no line spans and no numbers.
-- A text over the bytes alone shows as plain line spans. Source and Version keep their numbers.
+- A text over the byte limit alone shows as plain line spans. Source and Version keep their numbers.
 - The fences of one article render at most 10,000 line spans together. A fence past that shows as one plain text node.
 
 Copy, Raw and Download always give the whole text, also over the limits.
 
-Review and History use Unified when either text exceeds either limit. Pairs of changed lines share a budget of 4,096 tokens. When a pair exceeds the remaining budget, that pair and every later pair keep whole-line marks.
-
 ### The files of the page
 
-The page embeds three vendored files, pinned by SHA-256: marked, DOMPurify and Prism 1.30.0. memcore fetches no file at run time, so the wiki works offline. Prism comes under the MIT licence, and `internal/wiki/static/README.md` holds that licence whole.
+The executable embeds the files of the page. The wiki serves them from its own origin and works offline.
+The folder `vendor/` holds marked, DOMPurify and Prism 1.30.0.
+The [Git Ribbon viewer](https://github.com/atmin/git-ribbon/tree/v0.7.0/viewer) Go package supplies `viewer.js` and `viewer.css`.
+The wiki serves both unchanged under `/-/static/`. The wiki needs no Git installation.
+The [file list](../internal/wiki/static/README.md) gives the versions, licences, SHA-256 values and update instructions.
 
-The page loads Prism with `data-manual`, so Prism highlights nothing by itself. The page calls only `Prism.tokenize`, through `tokens.js`.
+The page loads Prism with `data-manual`, so Prism highlights nothing by itself.
+The page calls only `Prism.tokenize`, through `tokens.js`.
 
-The page is plain JavaScript with no build step. `wiki.js` imports five ES modules.
+The page uses plain JavaScript with no build step. `wiki.js` imports six ES modules.
 
-- `nav.js` holds the pure functions of the page. They give the paths, the views, the slugs of headings, the rows of a tree and its keys. They also give the fuzzy match and the rows of the box of Cmd+K.
-- `diff.js` holds the line and word comparison and the geometry of Side by side. A table of cases in `internal/wiki/js` pins Unified and `review` to the same lines.
-- `tokens.js` chooses the language of a text, applies the limits, and splits the tokens of Prism into lines. It builds elements only through the factory that `wiki.js` gives it.
+- `nav.js` gives the paths, views, heading slugs, tree rows and keys. It also matches and lists the results of Cmd+K.
+- `tokens.js` chooses the language, applies the Prism limits and splits the tokens into lines.
 - `history.js` gives the addresses, local dates, row selection and states of the two sides of a diff.
 - `history-view.js` reads the lists and individual versions and displays them. It keeps each history view in its browser entry.
+- `comparison.js` gives Review and History one function, `showDiff`.
+- `viewer.js` supplies `mount`. Git Ribbon draws both views and handles the buttons, word marks, bands, alignment and keyboard navigation.
 
-`history-view.js` imports two more modules. `timeline.js` gives the date axis, grouped changes, comparison pairs and pin rules. `timeline-view.js` draws the tracks and handles keyboard and pointer input.
+`history-view.js` imports two more modules. `timeline.js` gives the date axis, grouped changes, comparison pairs and pin rules.
+`timeline-view.js` draws the tracks and handles keyboard and pointer input.
 
-`wiki.js` builds the page. `node --test` checks the helpers and the comparison in `wiki.js`, with no npm.
+At startup, `wiki.js` gives `createDiffViewer` the viewer's `mount` function and the header of the wiki.
+Each caller attaches an empty element and calls `showDiff(container, { oldName, newName, oldText, newText })`.
+The viewer reads the current bottom of the sticky header through a function.
+List supplies its detail panel even when the panel moves below a row. Review and Timeline use the page.
 
-`wiki.js` reaches a highlighter only through `highlightLines` of `tokens.js`. So another highlighter can replace that one function, and keep its tests.
-
-`wiki.js` passes an element factory, the two version names and the two texts to `renderDiff`. Five arguments give the Unified element. A sixth argument of `"split"` gives `{ element, blocks }` for Side by side. Each column gives its lines indices and places an end marker after its last line. Each changed line identifies its block.
-
-`splitLayout` uses each column's height and measurements of the changed ranges and paired lines. Each measurement gives `{ top, bottom }` relative to its column. The shared distance grows by the greater height of each unchanged run, pair or unpaired range. `splitOffsets` maps the visible center on that distance back to both columns and clamps their ends. `bandPath` uses the same offsets to draw each block's band in the gap.
-
-`bandsOf` computes band paths from static measurements. The tests use it to check the paths of additions, removals and replacements.
-
-`mountSplit` measures again when the viewport, columns or gap resize, and when fonts finish loading. On scroll it uses the cached geometry to move the columns and update the existing SVG paths in one animation frame. It accounts for the sticky header and the bounds of the active scroll container. Keyboard jumps use the same shared distance.
-
-During alignment, `mountSplit` checks new selections within one column made without a pointer. If alignment would hide the selection, `splitSelection` gives the destination for one scroll correction. That includes Find when the browser exposes its match as a DOM selection. The native Find bar may highlight matches without exposing them as selections.
-
-Leaving Side by side cancels any pending frame and releases the geometry observer and listeners. Disposing of the comparison also disconnects the width observer and removes the view button listeners. History disposes of a comparison when it replaces the preview or mounts another history entry. Review keeps its comparisons for the life of the page.
-
-A diff library can replace `diff.js` and keep its tests. Such a library is a new dependency. It is vendored, pinned by SHA-256, and served from the origin of the wiki, as DOMPurify is.
+`node --test 'internal/wiki/js/*.test.js'` checks the page without npm.
+Only the agreement test uses `go list -mod=readonly` to locate the released module.
+It checks Unified against the same cases as `memcore review` in [diff-cases.json](../internal/wiki/js/diff-cases.json).
 
 ## Navigation
 
@@ -194,6 +204,10 @@ List opens first and shows each change under the browser's local day and time. A
 
 Choose a row to inspect its Diff or Version. On a narrow screen, the detail opens below that row. The diff uses the first parent. A first version or a forget gives an empty side. When the parent or either body is unavailable, the page names the cause and omits the diff. Version still shows any readable text as source.
 
+History gives the shared viewer a pair only when the texts differ. For equal texts it explains what stayed the same.
+Choosing the same row again keeps the comparison. History calls `dispose()` before replacing a preview, reloading the list or leaving the history entry.
+A late reply for an earlier selection cannot replace the current comparison.
+
 Choose Timeline to put the track above the comparison. In Level, the documents share a local date axis. A move out of the scope leaves its previous path on the row. The comparison names the paths of the versions it uses.
 
 Side by side keeps corresponding lines at the center as you scroll a long diff. In List, scroll the detail panel. In Timeline, scroll the page. For the shared bands and keyboard controls, see [The review page](#the-review-page).
@@ -220,7 +234,9 @@ The addresses use these forms.
 
 The review page at `memcore://app/review` shows what `review` prints. A held version is a version of a skill, a script or a conventions file that no accept covers yet. Each held version shows a summary, a link to its document and its notes. When the held body is unavailable, the notes give the cause in place of a comparison. The conflicts, refused objects and undelivered versions follow as text.
 
-A comparison has two buttons, **Side by side** and **Unified**. It opens in Side by side when both texts fit the limits and the comparison is at least 720 CSS px wide. Below that width, the comparison shows Unified and disables Side by side. When the width returns, the comparison restores your last choice.
+Review compares the accepted text with the held text. Each comparison keeps its own controls for the life of the page.
+
+A comparison has two buttons, **Side by side** and **Unified**. It opens in Side by side when both texts fit the [limits](#the-limits) and the comparison is at least 720 CSS px wide. Below that width, the comparison shows Unified and disables Side by side. When the width returns, the comparison restores your last choice.
 
 Side by side names both versions and shows their lines with their original numbers. Long lines wrap. Signs and bands mark added, removed and changed lines. Marks within replacement lines show the words that differ.
 
@@ -228,7 +244,11 @@ Scroll the page to move both columns. In a long comparison, they move at differe
 
 An addition tapers to its insertion point on the old side. A removal tapers to its former position on the new side. A first version has an empty old column, and a held forget has an empty new column.
 
-Unified matches the diff of `memcore review`, with up to 3 kept lines around each change.
+Unified matches the patch from `memcore review`, with up to three lines of context around each change.
+Equal texts give an empty patch. The viewer shows “No differences.” separately.
+
+You can select text in either column. When the browser exposes a Find match as a selection, the viewer keeps it visible during alignment.
+Some browsers only highlight the match.
 
 Click the comparison or reach it with Tab to focus it. In Side by side, Down starts at the first changed block and Up starts at the last. Further presses move one block at a time and stop at either end. The page marks the active block's lines and band and centers the block when there is room. Menu keys, text selection and browser shortcuts keep their usual behaviour.
 
@@ -344,10 +364,10 @@ The page also bounds what a document reaches:
 - The page sets `innerHTML` once, with the output of DOMPurify. In Rendered, Prism runs after the cleaning.
 - Source passes no text through `innerHTML`. Prism gets the raw text, and the page adds the tokens as text.
 - Each token of Prism enters the page as text. No script calls `Prism.highlight` or `Prism.highlightElement`.
-- Review and History add version names and diff lines as text. History shows earlier Markdown as source text. The SVG paths use finite coordinates from measured line boundaries.
+- The viewer adds names and diff lines as literal text. The wiki supplies no annotation or write callbacks. History shows earlier Markdown as source text.
 - The raw text is `text/plain` with `nosniff`, so a browser never renders it as HTML or runs it.
 - The id of a heading starts with `user-content-`, so a heading never takes an id of the page.
-- The limits of 262,144 UTF-8 bytes and 10,000 lines bound Prism and Side by side. One article renders at most 10,000 line spans.
+- The [limits](#the-limits) bound Prism at 256 KiB and Side by side at 1 MiB per text. Each allows at most 10,000 lines. One article renders at most 10,000 line spans.
 
 ## What stays possible
 

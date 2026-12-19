@@ -302,7 +302,7 @@ Git Ribbon carries the [Apache License, Version 2.0](https://github.com/atmin/gi
 
 ## Update a file
 
-Download the new version over the old file, and hash it:
+For marked or DOMPurify, download the new version over the old file and hash it. This example updates marked.
 
 ```sh
 curl -fsSL "https://cdn.jsdelivr.net/npm/marked@<version>/lib/marked.umd.js" \
@@ -313,3 +313,25 @@ shasum -a 256 internal/wiki/static/vendor/marked.umd.js
 Prism has its own command, in its section above.
 
 Change the version, the source and the SHA-256 in this file in the same commit.
+
+For Git Ribbon, use a release tag. The [viewer contract](https://github.com/atmin/git-ribbon/blob/v0.7.0/viewer/doc.go) describes the read-only interface.
+Run these commands from the root of memcore. Replace `<version>` with the release number.
+
+```sh
+go get "github.com/atmin/git-ribbon/viewer@v<version>"
+dir=$(go list -mod=readonly -f '{{.Dir}}' github.com/atmin/git-ribbon/viewer)
+shasum -a 256 "$dir/viewer.js" "$dir/viewer.css"
+git diff -- go.mod go.sum
+go list -deps ./cmd/memcore | grep github.com/atmin/git-ribbon
+```
+
+Check both files against the release. Only the viewer package should appear in the dependency list.
+Update both hashes and the links to the tag. Check the licence against `$dir/../LICENSE`.
+Run the comparison checks and follow the printed browser checks for Review and History.
+
+```sh
+go test -run '^(TestViewerAssets|TestViewerHashes|TestViewerWiring|TestVendorHashes|TestNoInlineScript|TestReviewPageWritesNothing)$' ./internal/wiki
+go test -run '^(TestUnifiedMatchesThePage|TestLineChangesPastTheBudget)$' ./internal/commands
+node --test 'internal/wiki/js/*.test.js'
+go run ./scripts/wiki-check
+```

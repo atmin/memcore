@@ -464,6 +464,46 @@ func historyFixture(st *sqlstore.Store) (sqlstore.Version, error) {
 	return revised, nil
 }
 
+// limitsFixture keeps the changed line and its Unified context short. The rest fills each text to the byte limit.
+func limitsFixture(st *sqlstore.Store) error {
+	const header = `---
+name: comparison
+description: "Read when you check the comparison limits."
+type: project
+---
+
+# Comparison limits
+
+`
+	const tail = "\n\n## Sample text\n\n"
+	const limit = 1 << 20
+	line := strings.Repeat("Sample text. ", 20) + "\n"
+	padding := strings.Repeat(line, limit/len(line)+1)
+	var parents []string
+	for _, v := range []struct {
+		step string
+		size int
+	}{
+		{"Step one.", limit},
+		{"Step two.", limit},
+		{"Last step.", limit + 1},
+	} {
+		start := header + v.step + tail
+		text := start + padding[:v.size-len(start)-1] + "\n"
+		if len(text) != v.size || strings.Count(text, "\n")+1 >= 10000 {
+			return fmt.Errorf("build the limits fixture: %d bytes, want %d and fewer than 10,000 lines", len(text), v.size)
+		}
+		version, err := st.Write(sqlstore.Change{
+			Level: "limits", Kind: "memory", Name: "comparison", Parents: parents, Body: []byte(text), Reason: v.step,
+		})
+		if err != nil {
+			return fmt.Errorf("write the limits fixture: %w", err)
+		}
+		parents = []string{version.ID}
+	}
+	return nil
+}
+
 // timelineFixture gives the memory three linked versions, with the forget of a plan between its first two.
 func timelineFixture(st *sqlstore.Store) error {
 	const heading = `---
@@ -575,6 +615,10 @@ func run() error {
 		st.Close()
 		return err
 	}
+	if err := limitsFixture(st); err != nil {
+		st.Close()
+		return err
+	}
 	if err := timelineFixture(st); err != nil {
 		st.Close()
 		return err
@@ -641,7 +685,8 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 17. Escape closes the box, and so does a click outside it. Tab keeps the focus in the box. Cmd+P on macOS, or
     Ctrl+P on another system, still opens the print dialog of the browser.
 18. Every page shows Review (5) in the header. Click it and check that it opens %[1]s/-/review.
-    Give the comparisons at least 720 CSS px.
+    Check that the wiki loads viewer.js and viewer.css once each from its own origin.
+    Expect no diff.js and no Content Security Policy errors. Give the comparisons at least 720 CSS px.
     Four comparisons open in Side by side. work/bin/run.sh adds every line, with /dev/null on the left.
     work/bin/retire.sh removes every line, with /dev/null on the right and a note about the forget.
     work/bin/after-rename.sh names before-rename.sh on the left and after-rename.sh on the right.
@@ -743,6 +788,23 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     Check that the wrapped lines and the bands still meet. Check both the light and dark schemes.
     Switch to Unified and back to Side by side twice. Repeat a keyboard jump after switching back.
     Narrow below 720 CSS px, then widen it again. The last choice of split or unified view returns.
+
+43. Open %[1]s/-/history/scope/limits in List. The first two versions each hold 1,048,576 UTF-8 bytes.
+    Select “Step two.” It opens in Side by side at a comparison width of 720 CSS px or more.
+    Select “Last step.” Its 1,048,577 bytes force Unified and disable Side by side.
+    In Version, both keep line numbers without Prism colours. Prism stops at 262,144 bytes.
+44. Select the second version in Diff with non-overlay scrollbars. Resize slowly across the width limit.
+    The short patch at 719 CSS px and the long split at 720 CSS px each settle without repeated switches.
+    In a narrow window, open %[1]s/work/skills/check/SKILL.md. Choose History and select the held version.
+    Widen List until the comparison reaches 720 CSS px. Repeat checks 39 and 40 while scrolling the detail panel.
+45. Focus a short Review comparison. Scroll until its first change sits behind the header.
+    Press Down. The change appears below the header.
+    Repeat in List at %[1]s/-/history/scope/work with the move to work/bin/after-rename.sh.
+    Keep the window wide and shorten it to about 205 CSS px. Scroll to the bottom of the list and the detail panel.
+46. In List at %[1]s/-/history/scope/timeline, select 13 December and open Document history.
+    Select several versions quickly and finish on 13 December. Only the comparison with 11 December remains.
+    Choose Timeline, Pin left, Later and Unpin. The comparison now uses 13 and 14 December.
+    Choose Version. No comparison remains. Back restores the scope list and the comparison of 11 and 13 December.
 
 Ctrl-C ends the check.
 `, base, binary, cli, revised.ID)
