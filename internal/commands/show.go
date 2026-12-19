@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -12,8 +13,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/atmin/memcore/internal/archive"
 	"github.com/atmin/memcore/internal/sqlstore"
@@ -26,16 +29,33 @@ import (
 // document in conflict, after a line that names the head. For a skill, a script and a conventions file, by a path
 // or by doc:<id>, it prints the accepted version, and then each head that is not accepted, after a line that says
 // so.
+//
+// With more than one argument, it reads the options of a transcript, which need a session:<id>: --from and --to
+// keep the lines of a range of time. With one argument, it reads no option, so a path may start with a hyphen.
 func runShow(env Env, args []string) error {
-	if len(args) != 1 {
-		return usageErr("usage: memcore show <path or name>[@<version>] | doc:<id>[@<version>] | session:<id>")
+	var r lineRange
+	switch {
+	case len(args) == 0:
+		return usageErr(showUsage)
+	case len(args) > 1:
+		var o showOptions
+		var err error
+		if args, o, err = parseShowOptions(args); err != nil {
+			return err
+		}
+		if o.given() && !strings.HasPrefix(args[0], sessionPrefix) {
+			return usageErr("the options of show need a session:<id>: " + showUsage)
+		}
+		if r, err = o.lineRange(); err != nil {
+			return err
+		}
 	}
 	a, err := parseShowArg(args[0])
 	if err != nil {
 		return err
 	}
 	if a.session != "" {
-		return showSession(env, a.session)
+		return showSession(env, a.session, r)
 	}
 	s, err := openStore()
 	if err != nil {
@@ -114,6 +134,114 @@ func runShow(env Env, args []string) error {
 	}
 	_, err = env.Out.Write(out.Bytes())
 	return err
+}
+
+const showUsage = "usage: memcore show <path or name>[@<version>] | doc:<id>[@<version>] | session:<id> [--from <time>] [--to <time>]"
+
+// showOptions are the options of show, as given: each value of each option, in order.
+type showOptions struct {
+	from, to bound
+}
+
+// bound collects each value of an option of a range, which may repeat. Each value must be a time, and the last
+// one counts.
+type bound []string
+
+func (b *bound) String() string { return strings.Join(*b, " ") }
+
+func (b *bound) Set(value string) error {
+	*b = append(*b, value)
+	return nil
+}
+
+// parseShowOptions reads the options of show before or after its one argument, and returns that argument and the
+// options.
+func parseShowOptions(args []string) ([]string, showOptions, error) {
+	var o showOptions
+	flags := flag.NewFlagSet("show", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.Var(&o.from, "from", "the first time of the range")
+	flags.Var(&o.to, "to", "the last time of the range")
+	pos, err := parseInterleaved(flags, args)
+	if err != nil {
+		return nil, showOptions{}, usageErr(err.Error() + ": " + showUsage)
+	}
+	if len(pos) != 1 {
+		return nil, showOptions{}, usageErr(showUsage)
+	}
+	return pos, o, nil
+}
+
+// given reports whether an option was given.
+func (o showOptions) given() bool { return len(o.from) > 0 || len(o.to) > 0 }
+
+// lineRange returns the range of the options. Each value of a bound must be a time, also an empty one, and a
+// --from later than the last instant of the --to is an error.
+func (o showOptions) lineRange() (lineRange, error) {
+	var r lineRange
+	var errs []error
+	for _, v := range o.from {
+		t, _, err := parseBound("--from", v)
+		r.from, r.hasFrom, errs = t, true, append(errs, err)
+	}
+	for _, v := range o.to {
+		t, second, err := parseBound("--to", v)
+		r.to, r.toSecond, r.hasTo, errs = t, second, true, append(errs, err)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return lineRange{}, err
+	}
+	if r.hasFrom && r.hasTo && !r.holdsTo(r.from) {
+		return lineRange{}, inputErrf("--from %s is later than --to %s: --from takes the first time of the range, and --to the last",
+			o.from[len(o.from)-1], o.to[len(o.to)-1])
+	}
+	return r, nil
+}
+
+// boundForm is the form of a bound of a range: a date, the letter T, a time in whole seconds with an optional
+// fraction after a dot, and Z or an offset of at most 23:59. time.Parse checks the range of each other value.
+var boundForm = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$`)
+
+// parseBound reads the value of the option name as a bound of a range. It reports whether the value holds whole
+// seconds, with no fraction.
+func parseBound(name, value string) (time.Time, bool, error) {
+	m := boundForm.FindStringSubmatch(value)
+	var t time.Time
+	err := errors.New("no time")
+	if m != nil {
+		t, err = time.Parse(time.RFC3339, value)
+	}
+	if err != nil {
+		return time.Time{}, false, inputErrf("%s %q is no time: give a time as history prints it, as 2026-12-17T19:37:43Z, or with a fraction and an offset, as 2026-12-17T21:37:43.250+02:00", name, value)
+	}
+	return t, m[1] == "", nil
+}
+
+// lineRange is the range of time of show session:<id>. It holds each line at or after from, and at or before to.
+// A to in whole seconds holds its whole second: it ends at the next whole second, which it leaves out.
+type lineRange struct {
+	from, to       time.Time
+	hasFrom, hasTo bool
+	toSecond       bool
+}
+
+// given reports whether an option of the range was given.
+func (r lineRange) given() bool { return r.hasFrom || r.hasTo }
+
+// holds reports whether the instant t is inside the range.
+func (r lineRange) holds(t time.Time) bool {
+	return !(r.hasFrom && t.Before(r.from)) && r.holdsTo(t)
+}
+
+// holdsTo reports whether the instant t is at or before the last instant of to.
+func (r lineRange) holdsTo(t time.Time) bool {
+	switch {
+	case !r.hasTo:
+		return true
+	case r.toSecond:
+		return t.Before(r.to.Add(time.Second))
+	}
+	return !t.After(r.to)
 }
 
 // parseShowArg reads the argument of show as parseDocArg does, and also takes two more forms of a path: a path
@@ -478,8 +606,10 @@ func hasLiveHead(s *sqlstore.Store, level string) (bool, error) {
 
 // showSession prints the transcript of the archive that id selects: its header as one line, then each line as its
 // time, who spoke and its text. id is the key of a transcript, or a prefix of a session. An id that fits several
-// transcripts prints their keys, and an error.
-func showSession(env Env, id string) error {
+// transcripts prints their keys, and an error. With a range, it prints only the lines inside the range. A line
+// with no valid time counts at the time of the line before it, and a first line with no valid time is outside
+// every range.
+func showSession(env Env, id string, r lineRange) error {
 	dir, err := storeDir()
 	if err != nil {
 		return err
@@ -521,7 +651,15 @@ func showSession(env Env, id string) error {
 	if err := enc.Encode(ts[0].Header); err != nil {
 		return fmt.Errorf("print the header of the transcript: %w", err)
 	}
+	var at time.Time // the time of the line, or of the line before it
+	timed := false
 	for _, l := range lines {
+		if t, err := time.Parse(time.RFC3339, l.Time); err == nil {
+			at, timed = t, true
+		}
+		if r.given() && (!timed || !r.holds(at)) {
+			continue
+		}
 		fmt.Fprintf(&w, "%s %s: %s\n", l.Time, l.Who, l.Text)
 	}
 	if _, err := env.Out.Write(w.Bytes()); err != nil {

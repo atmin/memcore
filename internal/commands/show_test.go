@@ -376,6 +376,15 @@ func TestShowSessionListsSeveralMatches(t *testing.T) {
 	if !strings.Contains(err.Error(), "fits 2 transcripts") {
 		t.Errorf("the error is %v, want the count of transcripts", err)
 	}
+	for _, opts := range [][]string{{"--from", "2026-11-05T00:00:00Z"}} {
+		out, err := run(t, t.TempDir(), "", append([]string{"show", "session:abc"}, opts...)...)
+		if err == nil || !strings.Contains(err.Error(), "fits 2 transcripts") {
+			t.Errorf("show session:abc %v returned %v, want the count of transcripts", opts, err)
+		}
+		if out != "session:codex/p/abc-1.jsonl\nsession:codex/p/abc-2.jsonl\n" {
+			t.Errorf("show session:abc %v prints\n%s\nwant the key of each transcript", opts, out)
+		}
+	}
 }
 
 func TestShowSessionSelectsEachOfTwoTranscriptsByItsKey(t *testing.T) {
@@ -406,8 +415,8 @@ func TestHelpOfShowNamesTheSession(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%v: %v\n%s", args, err, out)
 		}
-		if !strings.Contains(out, "session:<id>") {
-			t.Errorf("%v names no form session:<id>:\n%s", args, out)
+		if !strings.Contains(out, "session:<id> [--from <time>] [--to <time>]") {
+			t.Errorf("%v names no form session:<id> [--from <time>] [--to <time>]:\n%s", args, out)
 		}
 	}
 }
@@ -849,5 +858,196 @@ func TestDocsAtPath(t *testing.T) {
 				t.Errorf("the forgotten documents are %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// rangeLines are the lines of a transcript for the tests of a range: two lines in one second, and one line on each
+// side of that second.
+var rangeLines = []archive.Line{
+	{Time: "2026-12-17T19:37:42Z", Who: "you", Text: "Before."},
+	{Time: "2026-12-17T19:37:43.250Z", Who: "agent", Text: "Early in the second."},
+	{Time: "2026-12-17T19:37:43.900Z", Who: "call", Text: "Late in the second."},
+	{Time: "2026-12-17T19:37:44Z", Who: "agent", Text: "After."},
+}
+
+const shopHeaderLine = `{"agent":"claude","session":"s1","dir":"/work/shop"}` + "\n"
+
+// linesOf returns the header line and the printed lines of rangeLines at the indexes i.
+func linesOf(i ...int) string {
+	var w strings.Builder
+	w.WriteString(shopHeaderLine)
+	for _, n := range i {
+		l := rangeLines[n]
+		w.WriteString(l.Time + " " + l.Who + ": " + l.Text + "\n")
+	}
+	return w.String()
+}
+
+func TestShowSessionPrintsARange(t *testing.T) {
+	dir := storeEnv(t)
+	putTranscript(t, dir, shopKey, shopHeader, rangeLines)
+	for _, c := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"from", []string{"session:s1", "--from", "2026-12-17T19:37:43Z"}, linesOf(1, 2, 3)},
+		{"from with a fraction", []string{"session:s1", "--from", "2026-12-17T19:37:43.500Z"}, linesOf(2, 3)},
+		{"to a whole second", []string{"session:s1", "--to", "2026-12-17T19:37:43Z"}, linesOf(0, 1, 2)},
+		{"to with a fraction", []string{"session:s1", "--to", "2026-12-17T19:37:43.250Z"}, linesOf(0, 1)},
+		{"both", []string{"session:s1", "--from", "2026-12-17T19:37:43Z", "--to", "2026-12-17T19:37:43Z"}, linesOf(1, 2)},
+		{"from in the second of to", []string{"session:s1", "--from", "2026-12-17T19:37:43.500Z", "--to", "2026-12-17T19:37:43Z"}, linesOf(2)},
+		{"no line", []string{"session:s1", "--from", "2026-12-18T00:00:00Z"}, shopHeaderLine},
+		{"no line before", []string{"session:s1", "--to", "2026-12-16T00:00:00Z"}, shopHeaderLine},
+		{"an offset", []string{"session:s1", "--from", "2026-12-17T21:37:43+02:00"}, linesOf(1, 2, 3)},
+		{"the largest offset", []string{"session:s1", "--to", "2026-12-18T19:36:43+23:59"}, linesOf(0, 1, 2)},
+		{"a negative offset", []string{"session:s1", "--to", "2026-12-17T17:37:43.250-02:00"}, linesOf(0, 1)},
+		{"options before the address", []string{"--from", "2026-12-17T19:37:43Z", "--to", "2026-12-17T19:37:43Z", "session:s1"}, linesOf(1, 2)},
+		{"a repeated bound", []string{"session:s1", "--from", "2026-12-17T19:37:42Z", "--from", "2026-12-17T19:37:43Z"}, linesOf(1, 2, 3)},
+		{"options around the address", []string{"--from=2026-12-17T19:37:43Z", "session:s1", "--to=2026-12-17T19:37:43Z"}, linesOf(1, 2)},
+	} {
+		out, err := run(t, t.TempDir(), "", append([]string{"show"}, c.args...)...)
+		if err != nil {
+			t.Errorf("%s: show %v: %v\n%s", c.name, c.args, err, out)
+			continue
+		}
+		if out != c.want {
+			t.Errorf("%s: show %v prints\n%s\nwant\n%s", c.name, c.args, out, c.want)
+		}
+	}
+}
+
+func TestShowSessionRangeKeepsAMessageWhole(t *testing.T) {
+	dir := storeEnv(t)
+	putTranscript(t, dir, shopKey, shopHeader, []archive.Line{
+		{Time: "2026-12-17T10:00:00Z", Who: "you", Text: "First."},
+		{Time: "2026-12-17T10:00:05Z", Who: "agent", Text: "One line.\nTwo lines.\n\nFour lines."},
+		{Time: "2026-12-17T10:00:09Z", Who: "you", Text: "Last."},
+	})
+	out, err := run(t, t.TempDir(), "", "show", "session:s1", "--from", "2026-12-17T10:00:05Z", "--to", "2026-12-17T10:00:05Z")
+	if err != nil {
+		t.Fatalf("show: %v\n%s", err, out)
+	}
+	if want := shopHeaderLine + "2026-12-17T10:00:05Z agent: One line.\nTwo lines.\n\nFour lines.\n"; out != want {
+		t.Errorf("show of a range prints\n%s\nwant\n%s", out, want)
+	}
+	out, err = run(t, t.TempDir(), "", "show", "session:s1", "--from", "2026-12-17T10:00:06Z")
+	if err != nil {
+		t.Fatalf("show: %v\n%s", err, out)
+	}
+	if want := shopHeaderLine + "2026-12-17T10:00:09Z you: Last.\n"; out != want {
+		t.Errorf("show of a range after a message of several lines prints\n%s\nwant\n%s", out, want)
+	}
+}
+
+// untimedLines are the lines of a transcript with a first line that has no time, and a line with a malformed time.
+var untimedLines = []archive.Line{
+	{Time: "", Who: "you", Text: "No time."},
+	{Time: "2026-12-17T10:00:00Z", Who: "you", Text: "A."},
+	{Time: "2026-12-17 10:00:03", Who: "agent", Text: "B."},
+	{Time: "2026-12-17T10:00:05Z", Who: "you", Text: "C."},
+}
+
+func TestShowSessionRangeOfALineWithNoTime(t *testing.T) {
+	dir := storeEnv(t)
+	putTranscript(t, dir, shopKey, shopHeader, untimedLines)
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--from", "2026-12-17T10:00:00Z", "--to", "2026-12-17T10:00:00Z"}, "2026-12-17T10:00:00Z you: A.\n2026-12-17 10:00:03 agent: B.\n"},
+		{[]string{"--from", "2026-12-17T10:00:01Z"}, "2026-12-17T10:00:05Z you: C.\n"},
+		{[]string{"--to", "2026-12-17T10:00:05Z"}, "2026-12-17T10:00:00Z you: A.\n2026-12-17 10:00:03 agent: B.\n2026-12-17T10:00:05Z you: C.\n"},
+		{[]string{"--from", "2000-01-01T00:00:00Z"}, "2026-12-17T10:00:00Z you: A.\n2026-12-17 10:00:03 agent: B.\n2026-12-17T10:00:05Z you: C.\n"},
+		{[]string{"--to", "2026-12-17T09:00:00Z"}, ""},
+	} {
+		out, err := run(t, t.TempDir(), "", append([]string{"show", "session:s1"}, c.args...)...)
+		if err != nil {
+			t.Errorf("show %v: %v\n%s", c.args, err, out)
+			continue
+		}
+		if want := shopHeaderLine + c.want; out != want {
+			t.Errorf("show %v prints\n%s\nwant\n%s", c.args, out, want)
+		}
+	}
+}
+
+func TestShowSessionWithNoOptionPrintsEachLine(t *testing.T) {
+	dir := storeEnv(t)
+	putTranscript(t, dir, shopKey, shopHeader, untimedLines)
+	want := shopHeaderLine +
+		" you: No time.\n" +
+		"2026-12-17T10:00:00Z you: A.\n" +
+		"2026-12-17 10:00:03 agent: B.\n" +
+		"2026-12-17T10:00:05Z you: C.\n"
+	if out := showT(t, "session:s1"); out != want {
+		t.Errorf("show session:s1 prints\n%q\nwant\n%q", out, want)
+	}
+}
+
+func TestShowSessionRangeRefusesAWrongBound(t *testing.T) {
+	dir := storeEnv(t)
+	putTranscript(t, dir, shopKey, shopHeader, rangeLines)
+	s := openStoreT(t, dir)
+	writeFact(t, s, "---\ndescription: Read when you need a fact.\n---\n\nOne.\n")
+	s.Close()
+	const usage = "usage: memcore show "
+	for _, c := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"a comma before the fraction", []string{"session:s1", "--from", "2026-12-17T19:37:43,500Z"}, []string{"--from", "2026-12-17T19:37:43Z"}},
+		{"an hour of one digit", []string{"session:s1", "--to", "2026-12-17T9:37:43Z"}, []string{"--to", "2026-12-17T19:37:43Z"}},
+		{"an hour of 24", []string{"session:s1", "--from", "2026-12-17T24:00:00Z"}, []string{"--from", "2026-12-17T19:37:43Z"}},
+		{"a month of 13", []string{"session:s1", "--from", "2026-13-17T19:37:43Z"}, []string{"--from", "2026-12-17T19:37:43Z"}},
+		{"an offset of 24 hours", []string{"session:s1", "--to", "2026-12-17T19:37:43+24:00"}, []string{"--to", "2026-12-17T19:37:43Z"}},
+		{"an offset of 60 minutes", []string{"session:s1", "--to", "2026-12-17T19:37:43+00:60"}, []string{"--to", "2026-12-17T19:37:43Z"}},
+		{"no zone", []string{"session:s1", "--from", "2026-12-17T19:37:43"}, []string{"--from", "2026-12-17T19:37:43Z"}},
+		{"a date", []string{"session:s1", "--from", "2026-12-17"}, []string{"--from", "2026-12-17T19:37:43Z"}},
+		{"a word", []string{"session:s1", "--from", "yesterday"}, []string{"--from", "2026-12-17T19:37:43Z"}},
+		{"an empty from", []string{"session:s1", "--from="}, []string{"--from", "2026-12-17T19:37:43Z"}},
+		{"an empty to", []string{"session:s1", "--to="}, []string{"--to", "2026-12-17T19:37:43Z"}},
+		{"from after to", []string{"session:s1", "--from", "2026-12-17T19:37:44Z", "--to", "2026-12-17T19:37:43Z"}, []string{"--from", "--to"}},
+		{"from after a to with a fraction", []string{"session:s1", "--from", "2026-12-17T19:37:43.600Z", "--to", "2026-12-17T19:37:43.500Z"}, []string{"--from", "--to"}},
+		{"from at the end of a whole second", []string{"session:s1", "--from", "2026-12-17T19:37:44Z", "--to", "2026-12-17T19:37:43Z"}, []string{"--from", "--to"}},
+		{"an empty from before a valid one", []string{"session:s1", "--from=", "--from", "2026-12-17T19:37:43Z"}, []string{"--from", "2026-12-17T19:37:43Z"}},
+		{"a wrong to after a valid one", []string{"session:s1", "--to", "2026-12-17T19:37:43Z", "--to", "noon"}, []string{"--to", "noon"}},
+		{"a path", []string{"fact", "--from", "2026-12-17T19:37:43Z"}, []string{usage}},
+		{"a path with a wrong bound", []string{"fact", "--from", "yesterday"}, []string{usage}},
+		{"a path with to", []string{"--to", "2026-12-17T19:37:43Z", "fact"}, []string{usage}},
+		{"a document id", []string{"doc:abc", "--from", "2026-12-17T19:37:43Z"}, []string{usage}},
+		{"no address", []string{"--from", "2026-12-17T19:37:43Z"}, []string{usage}},
+		{"two addresses", []string{"session:s1", "session:s1", "--from", "2026-12-17T19:37:43Z"}, []string{usage}},
+		{"no value", []string{"session:s1", "--from"}, []string{usage}},
+		{"an unknown option", []string{"session:s1", "--since", "2d"}, []string{usage}},
+	} {
+		out, err := run(t, t.TempDir(), "", append([]string{"show"}, c.args...)...)
+		if err == nil {
+			t.Errorf("%s: show %v succeeded\n%s", c.name, c.args, out)
+			continue
+		}
+		if !isInput(err) {
+			t.Errorf("%s: show %v returned %v, want an input error", c.name, c.args, err)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: show %v returned %q, want %q in it", c.name, c.args, err, w)
+			}
+		}
+		if out != "" {
+			t.Errorf("%s: show %v printed\n%s\nwant nothing", c.name, c.args, out)
+		}
+	}
+}
+
+func TestShowOfAPathThatStartsWithAHyphen(t *testing.T) {
+	storeEnv(t)
+	out, err := run(t, t.TempDir(), "", "show", "-work/notes/example.md")
+	if err == nil {
+		t.Fatalf("show of a missing document succeeded\n%s", out)
+	}
+	if strings.Contains(err.Error(), "usage:") || !strings.Contains(err.Error(), "-work/notes/example.md") {
+		t.Errorf("show -work/notes/example.md returned %q, want the error of a missing document", err)
 	}
 }
