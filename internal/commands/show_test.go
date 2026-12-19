@@ -376,7 +376,7 @@ func TestShowSessionListsSeveralMatches(t *testing.T) {
 	if !strings.Contains(err.Error(), "fits 2 transcripts") {
 		t.Errorf("the error is %v, want the count of transcripts", err)
 	}
-	for _, opts := range [][]string{{"--from", "2026-11-05T00:00:00Z"}} {
+	for _, opts := range [][]string{{"--from", "2026-11-05T00:00:00Z"}, {"--who", "agent"}} {
 		out, err := run(t, t.TempDir(), "", append([]string{"show", "session:abc"}, opts...)...)
 		if err == nil || !strings.Contains(err.Error(), "fits 2 transcripts") {
 			t.Errorf("show session:abc %v returned %v, want the count of transcripts", opts, err)
@@ -415,8 +415,11 @@ func TestHelpOfShowNamesTheSession(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%v: %v\n%s", args, err, out)
 		}
-		if !strings.Contains(out, "session:<id> [--from <time>] [--to <time>]") {
-			t.Errorf("%v names no form session:<id> [--from <time>] [--to <time>]:\n%s", args, out)
+		if form := "session:<id> [--from <time>] [--to <time>] [--who <name>]"; !strings.Contains(out, form) {
+			t.Errorf("%v names no form %s:\n%s", args, form, out)
+		}
+		if names := "you, agent, call, rejected or parent"; args[0] == "help" && len(args) == 2 && !strings.Contains(out, names) {
+			t.Errorf("%v names no speakers %s:\n%s", args, names, out)
 		}
 	}
 }
@@ -1049,5 +1052,111 @@ func TestShowOfAPathThatStartsWithAHyphen(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "usage:") || !strings.Contains(err.Error(), "-work/notes/example.md") {
 		t.Errorf("show -work/notes/example.md returned %q, want the error of a missing document", err)
+	}
+}
+
+// whoLines are the lines of a transcript with each of the five speakers, and a first line with no time.
+var whoLines = []archive.Line{
+	{Time: "", Who: "parent", Text: "Untimed first."},
+	{Time: "2026-12-17T10:00:00Z", Who: "you", Text: "Fix the test."},
+	{Time: "2026-12-17T10:00:01Z", Who: "agent", Text: "I run it."},
+	{Time: "2026-12-17T10:00:02Z", Who: "call", Text: "go test ./..."},
+	{Time: "2026-12-17T10:00:03Z", Who: "rejected", Text: "rm -r build"},
+	{Time: "2026-12-17T10:00:04Z", Who: "agent", Text: "Done."},
+}
+
+// whoOf returns the header line and the printed lines of whoLines at the indexes i.
+func whoOf(i ...int) string {
+	var w strings.Builder
+	w.WriteString(shopHeaderLine)
+	for _, n := range i {
+		l := whoLines[n]
+		w.WriteString(l.Time + " " + l.Who + ": " + l.Text + "\n")
+	}
+	return w.String()
+}
+
+func TestShowSessionPrintsTheLinesOfASpeaker(t *testing.T) {
+	dir := storeEnv(t)
+	putTranscript(t, dir, shopKey, shopHeader, whoLines)
+	for _, c := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"you", []string{"session:s1", "--who", "you"}, whoOf(1)},
+		{"agent", []string{"session:s1", "--who", "agent"}, whoOf(2, 5)},
+		{"call", []string{"session:s1", "--who", "call"}, whoOf(3)},
+		{"rejected", []string{"session:s1", "--who", "rejected"}, whoOf(4)},
+		{"parent with no range keeps a line with no time", []string{"session:s1", "--who", "parent"}, whoOf(0)},
+		{"two speakers in the order of the transcript", []string{"session:s1", "--who", "agent", "--who", "you"}, whoOf(1, 2, 5)},
+		{"two speakers and only one holds a line", []string{"session:s1", "--from", "2026-12-17T10:00:00Z", "--who", "you", "--who", "parent"}, whoOf(1)},
+		{"a speaker with no line", []string{"session:s1", "--from", "2026-12-17T10:00:00Z", "--who", "parent"}, shopHeaderLine},
+		{"a range", []string{"session:s1", "--from", "2026-12-17T10:00:01Z", "--to", "2026-12-17T10:00:03Z", "--who", "agent", "--who", "call"}, whoOf(2, 3)},
+		{"the option before the address", []string{"--who", "call", "session:s1"}, whoOf(3)},
+		{"the form with an equals sign", []string{"session:s1", "--who=rejected"}, whoOf(4)},
+	} {
+		out, err := run(t, t.TempDir(), "", append([]string{"show"}, c.args...)...)
+		if err != nil {
+			t.Errorf("%s: show %v: %v\n%s", c.name, c.args, err, out)
+			continue
+		}
+		if out != c.want {
+			t.Errorf("%s: show %v prints\n%s\nwant\n%s", c.name, c.args, out, c.want)
+		}
+	}
+}
+
+func TestShowSessionWhoKeepsTheTimeOfALeftOutLine(t *testing.T) {
+	dir := storeEnv(t)
+	putTranscript(t, dir, shopKey, shopHeader, []archive.Line{
+		{Time: "2026-12-17T09:59:00Z", Who: "agent", Text: "Earlier."},
+		{Time: "2026-12-17T10:00:00Z", Who: "call", Text: "go vet ./..."},
+		{Time: "", Who: "agent", Text: "It passes."},
+		{Time: "2026-12-17T10:00:09Z", Who: "agent", Text: "Later."},
+	})
+	out, err := run(t, t.TempDir(), "", "show", "session:s1", "--from", "2026-12-17T10:00:00Z", "--to", "2026-12-17T10:00:00Z", "--who", "agent")
+	if err != nil {
+		t.Fatalf("show: %v\n%s", err, out)
+	}
+	if want := shopHeaderLine + " agent: It passes.\n"; out != want {
+		t.Errorf("show of a range of agent prints\n%q\nwant\n%q", out, want)
+	}
+}
+
+func TestShowSessionRefusesAWrongSpeaker(t *testing.T) {
+	dir := storeEnv(t)
+	putTranscript(t, dir, shopKey, shopHeader, whoLines)
+	const usage = "usage: memcore show "
+	const names = "you, agent, call, rejected or parent"
+	for _, c := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"an unknown name", []string{"session:s1", "--who", "person"}, []string{"--who", "person", names}},
+		{"a name in capitals", []string{"session:s1", "--who", "Agent"}, []string{"--who", "Agent", names}},
+		{"an empty name", []string{"session:s1", "--who="}, []string{"--who", names}},
+		{"an unknown name after a valid one", []string{"session:s1", "--who", "you", "--who", "tool"}, []string{"--who", "tool", names}},
+		{"a path", []string{"work/notes/example.md", "--who", "agent"}, []string{usage}},
+		{"a path with an unknown name", []string{"--who", "person", "work/notes/example.md"}, []string{usage}},
+		{"no value", []string{"session:s1", "--who"}, []string{usage}},
+	} {
+		out, err := run(t, t.TempDir(), "", append([]string{"show"}, c.args...)...)
+		if err == nil {
+			t.Errorf("%s: show %v succeeded\n%s", c.name, c.args, out)
+			continue
+		}
+		if !isInput(err) {
+			t.Errorf("%s: show %v returned %v, want an input error", c.name, c.args, err)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: show %v returned %q, want %q in it", c.name, c.args, err, w)
+			}
+		}
+		if out != "" {
+			t.Errorf("%s: show %v printed\n%s\nwant nothing", c.name, c.args, out)
+		}
 	}
 }

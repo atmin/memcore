@@ -31,9 +31,11 @@ import (
 // so.
 //
 // With more than one argument, it reads the options of a transcript, which need a session:<id>: --from and --to
-// keep the lines of a range of time. With one argument, it reads no option, so a path may start with a hyphen.
+// keep the lines of a range of time, and --who keeps the lines of the speakers it names. With one argument, it
+// reads no option, so a path may start with a hyphen.
 func runShow(env Env, args []string) error {
 	var r lineRange
+	var who speakers
 	switch {
 	case len(args) == 0:
 		return usageErr(showUsage)
@@ -49,13 +51,17 @@ func runShow(env Env, args []string) error {
 		if r, err = o.lineRange(); err != nil {
 			return err
 		}
+		if err := checkSpeakers(o.who); err != nil {
+			return err
+		}
+		who = o.who
 	}
 	a, err := parseShowArg(args[0])
 	if err != nil {
 		return err
 	}
 	if a.session != "" {
-		return showSession(env, a.session, r)
+		return showSession(env, a.session, r, who)
 	}
 	s, err := openStore()
 	if err != nil {
@@ -136,11 +142,35 @@ func runShow(env Env, args []string) error {
 	return err
 }
 
-const showUsage = "usage: memcore show <path or name>[@<version>] | doc:<id>[@<version>] | session:<id> [--from <time>] [--to <time>]"
+const showUsage = "usage: memcore show <path or name>[@<version>] | doc:<id>[@<version>] | session:<id> [--from <time>] [--to <time>] [--who <name>]"
 
 // showOptions are the options of show, as given: each value of each option, in order.
 type showOptions struct {
 	from, to bound
+	who      speakers
+}
+
+// whoNames are the speakers of a line of a transcript, as docs/transcripts.md § The format names them.
+var whoNames = []string{"you", "agent", "call", "rejected", "parent"}
+
+// speakers is a flag that may repeat, and collects each name of a speaker.
+type speakers []string
+
+func (p *speakers) String() string { return strings.Join(*p, ", ") }
+
+func (p *speakers) Set(name string) error {
+	*p = append(*p, name)
+	return nil
+}
+
+// checkSpeakers refuses a name that whoNames does not hold, and an empty name.
+func checkSpeakers(names speakers) error {
+	for _, name := range names {
+		if !slices.Contains(whoNames, name) {
+			return inputErrf("--who %q names no speaker: a speaker is you, agent, call, rejected or parent", name)
+		}
+	}
+	return nil
 }
 
 // bound collects each value of an option of a range, which may repeat. Each value must be a time, and the last
@@ -162,6 +192,7 @@ func parseShowOptions(args []string) ([]string, showOptions, error) {
 	flags.SetOutput(io.Discard)
 	flags.Var(&o.from, "from", "the first time of the range")
 	flags.Var(&o.to, "to", "the last time of the range")
+	flags.Var(&o.who, "who", "a speaker whose lines show keeps")
 	pos, err := parseInterleaved(flags, args)
 	if err != nil {
 		return nil, showOptions{}, usageErr(err.Error() + ": " + showUsage)
@@ -173,7 +204,7 @@ func parseShowOptions(args []string) ([]string, showOptions, error) {
 }
 
 // given reports whether an option was given.
-func (o showOptions) given() bool { return len(o.from) > 0 || len(o.to) > 0 }
+func (o showOptions) given() bool { return len(o.from) > 0 || len(o.to) > 0 || len(o.who) > 0 }
 
 // lineRange returns the range of the options. Each value of a bound must be a time, also an empty one, and a
 // --from later than the last instant of the --to is an error.
@@ -608,8 +639,9 @@ func hasLiveHead(s *sqlstore.Store, level string) (bool, error) {
 // time, who spoke and its text. id is the key of a transcript, or a prefix of a session. An id that fits several
 // transcripts prints their keys, and an error. With a range, it prints only the lines inside the range. A line
 // with no valid time counts at the time of the line before it, and a first line with no valid time is outside
-// every range.
-func showSession(env Env, id string, r lineRange) error {
+// every range. With names of speakers, it prints only their lines. It finds the time of each line before it leaves
+// out the lines of other speakers, so a line keeps the time of a line that it leaves out.
+func showSession(env Env, id string, r lineRange, who speakers) error {
 	dir, err := storeDir()
 	if err != nil {
 		return err
@@ -658,6 +690,9 @@ func showSession(env Env, id string, r lineRange) error {
 			at, timed = t, true
 		}
 		if r.given() && (!timed || !r.holds(at)) {
+			continue
+		}
+		if len(who) > 0 && !slices.Contains(who, l.Who) {
 			continue
 		}
 		fmt.Fprintf(&w, "%s %s: %s\n", l.Time, l.Who, l.Text)
