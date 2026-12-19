@@ -185,27 +185,72 @@ func TestRules(t *testing.T) {
 			if w.Code != tt.want {
 				t.Errorf("the status is %d, want %d: %s", w.Code, tt.want, w.Body)
 			}
-			// Rule 1, and rule 5: every answer, a refusal too.
-			for _, k := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Access-Control-Allow-Methods"} {
-				if v := w.Header().Get(k); v != "" {
-					t.Errorf("the answer carries %s: %s", k, v)
-				}
-			}
-			want := map[string]string{
-				"X-Content-Type-Options":       "nosniff",
-				"X-Frame-Options":              "DENY",
-				"Cross-Origin-Opener-Policy":   "same-origin",
-				"Content-Security-Policy":      CSP,
-				"Referrer-Policy":              "no-referrer",
-				"Cross-Origin-Resource-Policy": "same-origin",
-			}
-			for k, v := range want {
-				if got := w.Header().Get(k); got != v {
-					t.Errorf("the header %s is %q, want %q", k, got, v)
-				}
-			}
+			checkHeaders(t, w)
 			if tt.want == http.StatusMethodNotAllowed && w.Header().Get("Allow") != "GET, HEAD" {
 				t.Errorf("the header Allow is %q, want GET, HEAD", w.Header().Get("Allow"))
+			}
+		})
+	}
+}
+
+func checkHeaders(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	// Rule 1, and rule 5: every answer, a refusal too.
+	for _, k := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Access-Control-Allow-Methods"} {
+		if v := w.Header().Get(k); v != "" {
+			t.Errorf("the answer carries %s: %s", k, v)
+		}
+	}
+	want := map[string]string{
+		"X-Content-Type-Options":       "nosniff",
+		"X-Frame-Options":              "DENY",
+		"Cross-Origin-Opener-Policy":   "same-origin",
+		"Content-Security-Policy":      CSP,
+		"Referrer-Policy":              "no-referrer",
+		"Cache-Control":                "no-store",
+		"Cross-Origin-Resource-Policy": "same-origin",
+	}
+	for k, v := range want {
+		if got := w.Header().Get(k); got != v {
+			t.Errorf("the header %s is %q, want %q", k, got, v)
+		}
+	}
+}
+
+func TestViewerAssets(t *testing.T) {
+	h := testServer(fakeBackend{}).Handler()
+	for _, tt := range []struct {
+		method, host, file, site, dest string
+		want                           int
+		media                          string
+	}{
+		{"GET", "localhost:6362", "viewer.js", "same-origin", "script", 200, "text/javascript"},
+		{"HEAD", "localhost:6362", "viewer.js", "same-origin", "script", 200, "text/javascript"},
+		{"GET", "localhost:6362", "viewer.css", "same-origin", "style", 200, "text/css"},
+		{"HEAD", "localhost:6362", "viewer.css", "same-origin", "style", 200, "text/css"},
+		{"GET", "localhost:6362", "viewer.js.map", "same-origin", "script", 404, ""},
+		{"POST", "localhost:6362", "viewer.js", "same-origin", "script", 405, ""},
+		{"GET", "evil.example:6362", "viewer.css", "same-origin", "style", 403, ""},
+		{"GET", "localhost:6362", "viewer.js", "cross-site", "script", 403, ""},
+	} {
+		t.Run(tt.method+" "+tt.host+" "+tt.file+" "+tt.site, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, "http://"+tt.host+"/-/static/"+tt.file, nil)
+			for k, v := range browser(tt.site, "no-cors", tt.dest) {
+				r.Header.Set(k, v)
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			checkHeaders(t, w)
+			if w.Code != tt.want {
+				t.Fatalf("status %d, want %d", w.Code, tt.want)
+			}
+			if tt.media != "" {
+				if got, _, _ := strings.Cut(w.Header().Get("Content-Type"), ";"); got != tt.media {
+					t.Errorf("type %q, want %q", got, tt.media)
+				}
+			}
+			if tt.method == "HEAD" && w.Body.Len() != 0 {
+				t.Errorf("HEAD returned %d bytes", w.Body.Len())
 			}
 		})
 	}

@@ -1,11 +1,15 @@
 package wiki
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/atmin/git-ribbon/viewer"
 )
 
 func TestVendorHashes(t *testing.T) {
@@ -62,6 +66,33 @@ func TestVendorHashes(t *testing.T) {
 	} {
 		if !strings.Contains(prism, want) {
 			t.Errorf("the section of vendor/prism.js holds no %q", want)
+		}
+	}
+}
+
+func TestViewerHashes(t *testing.T) {
+	readme, err := static.ReadFile("static/README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := testServer(fakeBackend{}).Handler()
+	for _, name := range []string{"viewer.js", "viewer.css"} {
+		data, err := viewer.Assets.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		pin := "`" + name + "` SHA-256: `" + hex.EncodeToString(sum[:]) + "`"
+		if strings.Count(string(readme), pin) != 1 {
+			t.Errorf("the README must pin %s once", pin)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "http://localhost:6362/-/static/"+name, nil))
+		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), data) {
+			t.Errorf("the server did not serve %s unchanged", name)
+		}
+		if name == "viewer.css" && regexp.MustCompile(`(?i)@import|url\s*\(`).Match(data) {
+			t.Error("viewer.css refers to another resource")
 		}
 	}
 }

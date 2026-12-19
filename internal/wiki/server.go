@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/atmin/git-ribbon/viewer"
 )
 
 // Port is the port of the wiki on every machine: MEMC on a phone keypad. A setting names another port.
@@ -253,6 +255,23 @@ func (s *Server) sites(next http.Handler) http.Handler {
 // rawPrefix is the prefix of the HTTP address of the raw text of a document.
 const rawPrefix = Prefix + "raw/"
 
+// FileServerFS clears Cache-Control on errors. Keep the wiki's policy on those answers too.
+type fileResponse struct{ http.ResponseWriter }
+
+func (w fileResponse) WriteHeader(status int) {
+	if status >= 400 {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func staticFiles(files fs.FS) http.Handler {
+	handler := http.StripPrefix(Prefix+"static/", http.FileServerFS(files))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(fileResponse{w}, r)
+	})
+}
+
 // routes serves the paths of the wiki. Each path outside the reserved prefix gets the page, which asks for the
 // content of its path under the prefix. An address of the raw text that names no clean path gets a plain 404 before
 // the mux, which would redirect it to a clean path.
@@ -262,7 +281,10 @@ func (s *Server) routes() http.Handler {
 		panic(err) // the embedded folder always exists
 	}
 	mux := http.NewServeMux()
-	mux.Handle("GET "+Prefix+"static/", http.StripPrefix(Prefix+"static/", http.FileServerFS(files)))
+	assets := staticFiles(viewer.Assets)
+	mux.Handle("GET "+Prefix+"static/viewer.js", assets)
+	mux.Handle("GET "+Prefix+"static/viewer.css", assets)
+	mux.Handle("GET "+Prefix+"static/", staticFiles(files))
 	mux.HandleFunc("GET "+Prefix+"api/page", func(w http.ResponseWriter, r *http.Request) {
 		reply(w)(s.Backend.Page(r.Context(), r.URL.Query().Get("path")))
 	})
