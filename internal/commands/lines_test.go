@@ -135,8 +135,7 @@ func TestLineChangesOfLargeTexts(t *testing.T) {
 	}
 }
 
-// TestUnifiedMatchesThePage checks unified against the cases that internal/wiki/js/diff.test.js checks diff.js
-// against, so the review page of the wiki shows the diff that review prints.
+// TestUnifiedMatchesThePage checks the same Unified patches as the Git Ribbon viewer in internal/wiki/js/diff.test.js.
 func TestUnifiedMatchesThePage(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "wiki", "js", "diff-cases.json"))
 	if err != nil {

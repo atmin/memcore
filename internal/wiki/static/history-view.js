@@ -91,7 +91,7 @@ export function mountHistory(view) {
   open(false);
 }
 
-function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route, cached, openDocument, focus) {
+function historyPage({ el, main, crumbs, permalink, showDiff, reveal }, route, cached, openDocument, focus) {
   const stored = history.state?.memcoreHistory || {};
   const startsInScope = route.kind === "scope";
   const state = entryFor({
@@ -247,9 +247,10 @@ function historyPage({ el, main, crumbs, permalink, comparison, reveal }, route,
     } else if (diff.notice) {
       preview.replaceChildren(notice(diff.notice));
     } else {
-      const { element, dispose } = comparison(el, diff.oldName, diff.newName, diff.oldText, diff.newText);
-      disposeComparison = dispose;
-      preview.replaceChildren(element);
+      const slot = el("div", { class: "wiki-diff" });
+      preview.replaceChildren(slot);
+      const view = showDiff(slot, diff);
+      disposeComparison = () => view.dispose();
     }
   }
 

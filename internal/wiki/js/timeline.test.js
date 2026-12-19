@@ -542,6 +542,27 @@ test("resizing Level groups real changes and a choice selects its version", (t) 
   assert.match(current().attrs["aria-label"], /bbbbbbbbbbbb/);
 });
 
+function recordDiff(main) {
+  const pairs = [];
+  let active;
+  function showDiff(slot, pair) {
+    assert.ok(main.contains(slot));
+    assert.ok(slot.classList.has("wiki-diff"));
+    assert.deepEqual(slot.nodes, []);
+    assert.equal(active, undefined, "dispose the previous comparison before mounting another");
+    pairs.push(pair);
+    active = slot;
+    const view = { dispose() {
+      assert.equal(this, view);
+      assert.equal(active, slot);
+      assert.ok(main.contains(slot), "dispose before replacing the slot");
+      active = undefined;
+    } };
+    return view;
+  }
+  return { pairs, showDiff, get active() { return active; } };
+}
+
 test("a view switch retries failed reads and repeated selection keeps the mounted comparison", async (t) => {
   const { el, set, fire, button, findClass, win, frames } = timelineDOM(t);
   const first = version(1, memory, on(11), oldPath);
@@ -562,10 +583,9 @@ test("a view switch retries failed reads and repeated selection keeps the mounte
     return { ok: true, json: () => ({ ...row, state: "readable", text: key }) };
   });
   const main = el("main", {});
-  let disposed = 0;
-  const comparison = () => ({ element: el("div", { class: "comparison" }, "Diff"), dispose() { disposed++; } });
+  const viewer = recordDiff(main);
   const settle = () => new Promise(setImmediate);
-  mountHistory({ main, el, comparison, crumbs() {}, permalink() {}, reveal() {} });
+  mountHistory({ main, el, showDiff: viewer.showDiff, crumbs() {}, permalink() {}, reveal() {} });
   await settle();
   assert.match(findClass(main, "history-preview").textContent, /transient failure/);
   fire(button(main, "Timeline"), "click");
@@ -575,14 +595,14 @@ test("a view switch retries failed reads and repeated selection keeps the mounte
   fire(button(main, "Pin left"), "click");
   await settle();
   assert.equal(attempts.get(first.version_id), 2);
-  const mounted = findClass(main, "comparison");
+  const mounted = viewer.active;
   assert.ok(mounted);
   fire(findClass(main, "timeline-right"), "click");
-  assert.equal(findClass(main, "comparison"), mounted);
-  assert.equal(disposed, 0);
+  assert.equal(viewer.active, mounted);
+  assert.equal(viewer.pairs.length, 1);
   fire(button(main, "Unpin"), "click");
-  const unpinned = findClass(main, "comparison");
-  const beforeDrag = disposed;
+  const unpinned = viewer.active;
+  const beforeDrag = viewer.pairs.length;
   const rail = findClass(main, "timeline-rail");
   const pointer = { pointerId: 5, button: 0, isPrimary: true, clientY: 0 };
   fire(rail, "pointerdown", { ...pointer, clientX: 760 });
@@ -594,10 +614,76 @@ test("a view switch retries failed reads and repeated selection keeps the mounte
   fire(win, "pointercancel", pointer);
   assert.equal(findClass(main, "history-preview").hidden, false);
   assert.equal(findClass(main, "timeline-count").textContent, "2 / 2");
-  assert.equal(findClass(main, "comparison"), unpinned);
-  assert.equal(disposed, beforeDrag);
+  assert.equal(viewer.active, unpinned);
+  assert.equal(viewer.pairs.length, beforeDrag);
   assert.equal(location.pathname, pathname);
   assert.ok(replacements.every((route) => route === undefined));
+});
+
+test("History mounts the pin or first parent and ignores late replies after another selection", async (t) => {
+  const { el, set, fire, button, win } = timelineDOM(t);
+  const first = version(1, memory, on(11), oldPath);
+  const second = version(2, memory, on(13), newPath, [1]);
+  const third = version(3, memory, on(14), newPath, [2]);
+  const rows = [third, second, first];
+  const history = {
+    state: { memcoreHistory: entryFor({ view: "timeline", selected: second.version_id, activeDoc: memory }) },
+    replaceState(value) { this.state = value; },
+  };
+  set("location", { pathname: `/-/history/doc/${memory}` });
+  set("history", history);
+  let hold;
+  set("fetch", async (url) => {
+    if (!url.includes("version?")) return { ok: true, json: () => ({ rows }) };
+    const row = rows.find((v) => url.endsWith(v.version_id));
+    if (row === third && hold) await hold;
+    return { ok: true, json: () => ({ ...row, state: "readable", text: row.version_id }) };
+  });
+  const main = el("main", {});
+  const viewer = recordDiff(main);
+  const settle = () => new Promise(setImmediate);
+  const click = (name) => fire(button(main, name), "click");
+  const pair = (a, b) => ({
+    oldName: a.path + "@" + a.version_id.slice(0, 12), oldText: a.version_id,
+    newName: b.path + "@" + b.version_id.slice(0, 12), newText: b.version_id,
+  });
+  mountHistory({ main, el, showDiff: viewer.showDiff, crumbs() {}, permalink() {}, reveal() {} });
+  await settle();
+  assert.deepEqual(viewer.pairs, [pair(first, second)]);
+  click("Pin left");
+  click("Later");
+  await settle();
+  assert.deepEqual(viewer.pairs.at(-1), pair(first, third));
+  click("Unpin");
+  await settle();
+  assert.deepEqual(viewer.pairs.at(-1), pair(second, third));
+  click("Version");
+  assert.equal(viewer.active, undefined);
+  click("Diff");
+  assert.ok(viewer.active);
+  click("Earlier");
+  await settle();
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  click("Later");
+  assert.equal(viewer.active, undefined);
+  click("Earlier");
+  await settle();
+  const current = viewer.active;
+  assert.ok(current);
+  const count = viewer.pairs.length;
+  release();
+  await settle();
+  assert.equal(viewer.pairs.length, count);
+  assert.equal(viewer.active, current);
+  click("Level");
+  assert.equal(viewer.active, undefined);
+  await settle();
+  assert.ok(viewer.active);
+  history.state = { memcoreHistory: entryFor({ entry: 1, tab: "version", activeDoc: memory }) };
+  fire(win, "popstate", { state: history.state });
+  await settle();
+  assert.equal(viewer.active, undefined);
 });
 
 test("Level and Document keep a folder and its selection across an off-scope step", async (t) => {
@@ -624,9 +710,7 @@ test("Level and Document keep a folder and its selection across an off-scope ste
   });
   const main = el("main", {});
   const settle = () => new Promise(setImmediate);
-  const show = () => mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {
-    return { element: el("div", {}, "Comparison"), dispose() {} };
-  } });
+  const show = () => mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, showDiff() { return { dispose() {} }; } });
   show();
   await settle();
   fire(button(main, "Timeline"), "click");
@@ -677,9 +761,7 @@ test("Back restores a separate Level list entry even when the pathname is unchan
   set("fetch", async (url) => ({ ok: true, json: () => url.includes("version?") ? { ...row, state: "readable", text: "a fact" } : { rows: [row], can_recurse: false } }));
   const main = el("main", {});
   const settle = () => new Promise(setImmediate);
-  mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {
-    return { element: el("div", {}, "Comparison"), dispose() {} };
-  } });
+  mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, showDiff() { return { dispose() {} }; } });
   await settle();
   const open = all(main).find((node) => node.tag === "a" && node.textContent === "Document history");
   fire(open, "click", { button: 0 });
@@ -710,9 +792,7 @@ test("a direct version link restores Level and its child-level choice without ch
   });
   const main = el("main", {});
   const settle = () => new Promise(setImmediate);
-  const show = () => mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {
-    return { element: el("div", {}, "Comparison"), dispose() {} };
-  } });
+  const show = () => mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, showDiff() { return { dispose() {} }; } });
   show();
   await settle();
   fire(button(main, "Timeline"), "click");
@@ -762,7 +842,7 @@ test("Level reads an unlisted first parent even in Version and assigns scope onl
       return { ok: true, json: () => ({ ...(query.get("id") === moved.version_id ? moved : created), state: "readable", text: "" }) };
     });
     const main = el("main", {});
-    mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {} });
+    mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, showDiff() { return { dispose() {} }; } });
     const settle = () => new Promise(setImmediate);
     await settle();
     const before = findClass(main, "timeline-captions").children[0].children[0];
@@ -803,7 +883,7 @@ test("direct links first open Level at the currently selected path, even after r
       return { ok: true, json: () => ({ ...row, state: "readable", text: "" }) };
     });
     const main = el("main", {});
-    const show = () => mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, comparison() {} });
+    const show = () => mountHistory({ main, el, crumbs() {}, permalink() {}, reveal() {}, showDiff() { return { dispose() {} }; } });
     const settle = () => new Promise(setImmediate);
     show();
     await settle();

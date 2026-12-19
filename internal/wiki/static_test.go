@@ -97,6 +97,15 @@ func TestViewerHashes(t *testing.T) {
 	}
 }
 
+func pageFile(t *testing.T, name string) string {
+	t.Helper()
+	w := get(t, testServer(fakeBackend{}), "/-/static/"+name)
+	if w.Code != 200 {
+		t.Fatalf("%s returned %d", name, w.Code)
+	}
+	return w.Body.String()
+}
+
 // TestNoInlineScript checks that the page holds no inline script, no handler and no inline style, which the
 // Content Security Policy would refuse. Each script loads from the server: a classic script with defer, or a module
 // script, which runs deferred by itself.
@@ -135,14 +144,11 @@ func TestNoInlineScript(t *testing.T) {
 	if strings.Contains(string(js), "eval(") || strings.Contains(string(js), "new Function") {
 		t.Error("wiki.js evaluates text as code")
 	}
-	// These modules receive a factory from the page. Each run enters it as text.
+	// The comparison and the source views must keep the given text literal.
 	unsafeSinks := []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"}
 	stringTimer := regexp.MustCompile(`\b(setTimeout|setInterval|setImmediate)\s*\(\s*["'\x60]`)
-	for _, name := range []string{"tokens.js", "diff.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
-		module, err := static.ReadFile("static/" + name)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, name := range []string{"tokens.js", "comparison.js", "viewer.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
+		module := []byte(pageFile(t, name))
 		for _, bad := range unsafeSinks {
 			if strings.Contains(string(module), bad) {
 				t.Errorf("%s holds %s", name, bad)
@@ -151,7 +157,7 @@ func TestNoInlineScript(t *testing.T) {
 		if loc := stringTimer.Find(module); loc != nil {
 			t.Errorf("%s holds %q", name, loc)
 		}
-		if name == "history-view.js" || name == "timeline-view.js" {
+		if name != "history.js" && name != "timeline.js" && name != "tokens.js" {
 			continue
 		}
 		if regexp.MustCompile(`\b(document|window)\.\w|createElement`).Match(module) {
@@ -267,17 +273,9 @@ func TestEmptyRootNamesImport(t *testing.T) {
 	}
 }
 
-// TestReviewPageWritesNothing checks the single review request, the read-only review page and the local comparison.
-// The comparison uses the renderer and the pure split geometry from diff.js and holds its own view buttons.
+// TestReviewPageWritesNothing checks the single review request and the read-only comparison.
 func TestReviewPageWritesNothing(t *testing.T) {
-	data, err := static.ReadFile("static/wiki.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	js := string(data)
-	if !strings.Contains(js, `import { bandPath, renderDiff, splitDestination, splitLayout, splitOffsets, splitSelection } from "./diff.js";`) || strings.Count(js, `"./diff.js"`) != 1 {
-		t.Error(`wiki.js does not import only the renderer and split geometry from ./diff.js`)
-	}
+	js := pageFile(t, "wiki.js")
 	start := strings.Index(js, "pages.review = async function () {")
 	if start < 0 {
 		t.Fatal("wiki.js holds no pages.review")
@@ -301,58 +299,22 @@ func TestReviewPageWritesNothing(t *testing.T) {
 	if !strings.Contains(js, `resp = await fetch("/-/api/review");`) {
 		t.Error("loadReview fetches the review with options")
 	}
-	if !strings.Contains(body, "appendReviewChange(item, el, w)") || strings.Contains(body, "renderDiff(") || strings.Contains(body, "comparison(") {
-		t.Error("pages.review does not use appendReviewChange, or calls renderDiff or comparison itself")
+	if !strings.Contains(body, "main.append(item);\n      appendReviewChange(item, el, w, showDiff);") {
+		t.Error("Review must attach the item before showing the change")
 	}
-	// The helper lives before the browser IIFE, which Node imports without a DOM. The IIFE starts with a guard.
-	iife := strings.Index(js, "\n(function () {\n")
-	if iife < 0 || !strings.HasPrefix(js[iife:], "\n(function () {\n  if (typeof document === \"undefined\") return;\n") {
-		t.Fatal("the IIFE of wiki.js does not start with the guard for a missing document")
+	if !strings.Contains(js, "(function () {\n  if (typeof document === \"undefined\") return;") {
+		t.Error("wiki.js lacks its browser guard")
 	}
-	helper := js[:iife]
-	change := regexp.MustCompile(`(?ms)^export function appendReviewChange\(item, el, w\) \{.*?^\}`).FindString(helper)
-	if !strings.Contains(change, `for (const note of w.notes) item.append(el("p", { class: "muted" }, note));`) {
-		t.Error("appendReviewChange does not append the notes as text")
-	}
-	if !strings.Contains(change, "if (w.diff) item.append(comparison(el, w.old_name, w.new_name, w.old, w.new).element)") {
-		t.Error("appendReviewChange does not render the comparison only when the diff is available")
-	}
-	for _, want := range []string{
-		"export function comparison(el, oldName, newName, oldText, newText) {",
-		"export function viewFor(", "export function keyStep(", "export function nextBlock(", "export function shouldFocus(",
-		"export const SPLIT_MIN_WIDTH = 720;",
-		"renderDiff(", "fits(", "new ResizeObserver(", "document.fonts", "loadingdone", "document.createElementNS(", "scrollIntoView(",
-		"requestAnimationFrame(paint)", "cancelAnimationFrame(frame)",
-		`"Side by side"`, `"Unified"`, "aria-pressed", "dispose",
-	} {
-		if !strings.Contains(helper, want) {
-			t.Errorf("the helper of wiki.js holds no %s", want)
+	for _, name := range []string{"comparison.js", "viewer.js"} {
+		script := pageFile(t, name)
+		for _, bad := range []string{
+			"fetch(", "navigator.clipboard", "XMLHttpRequest", "sendBeacon", "WebSocket",
+			`"form"`, `"input"`, "method", "location.", "history.",
+		} {
+			if strings.Contains(script, bad) {
+				t.Errorf("%s holds %s", name, bad)
+			}
 		}
-	}
-	if !regexp.MustCompile(`import \{[^}]*\bfits\b[^}]*\} from "./tokens.js";`).MatchString(js) {
-		t.Error("wiki.js does not import fits from tokens.js")
-	}
-	// The split view may schedule its paint. The helper holds nothing that writes, sends or waits.
-	split := regexp.MustCompile(`(?ms)^function mountSplit\(.*?^\}`).FindString(helper)
-	for _, bad := range []string{
-		"fetch(", "navigator.clipboard", "innerHTML", "outerHTML", "insertAdjacentHTML", "XMLHttpRequest", "sendBeacon", "WebSocket",
-		`"form"`, `"input"`, "method", "setTimeout", "setInterval", "requestAnimationFrame", "eval(", "new Function", "location.", "history.",
-	} {
-		check := helper
-		if bad == "history." {
-			check = strings.Replace(check, `from "./history.js";`, "", 1)
-		}
-		if bad == "requestAnimationFrame" {
-			check = strings.Replace(check, split, strings.Replace(split, "requestAnimationFrame(paint)", "", 1), 1)
-		}
-		if strings.Contains(check, bad) {
-			t.Errorf("the helper of wiki.js holds %s", bad)
-		}
-	}
-	// Only the page creates SVG elements, in one place, with the namespace of SVG.
-	if n := strings.Count(js, "createElementNS("); n == 0 || n != strings.Count(js, "createElementNS(SVG_NS, ") ||
-		strings.Count(js, `const SVG_NS = "http://www.w3.org/2000/svg";`) != 1 || strings.Contains(js, `createElement("svg`) {
-		t.Error("wiki.js creates an SVG element other than through createElementNS(SVG_NS, ...), or has no single SVG_NS")
 	}
 }
 
@@ -375,54 +337,53 @@ func TestHistoryHeaderStyles(t *testing.T) {
 	}
 }
 
-// TestComparisonStyles checks the rules of the style for the bands: the SVG fills the inner gap out of layout, the
-// outlines are thin and crisp, and each colour of an outline has a value in the light and in the dark theme.
-func TestComparisonStyles(t *testing.T) {
-	gap, ok := cssRule(t, ".cmp-gap")
-	if !ok || !regexp.MustCompile(`position:\s*relative`).MatchString(gap) {
-		t.Errorf(".cmp-gap is not a positioned box for the SVG: %s", gap)
+func TestViewerWiring(t *testing.T) {
+	page := get(t, testServer(fakeBackend{}), "/-/review").Body.String()
+	if strings.Count(page, `<link rel="stylesheet" href="/-/static/viewer.css">`) != 1 || strings.Contains(page, "viewer.js") {
+		t.Error("link viewer.css once and load viewer.js through wiki.js")
 	}
-	svg, ok := cssRule(t, ".cmp-bands")
-	if !ok {
-		t.Fatal("wiki.css holds no rule for .cmp-bands")
-	}
-	for _, want := range []string{`position:\s*absolute`, `inset:\s*0`, `width:\s*100%`, `height:\s*100%`, `pointer-events:\s*none`} {
-		if !regexp.MustCompile(want).MatchString(svg) {
-			t.Errorf(".cmp-bands lacks %s: %s", want, svg)
-		}
-	}
-	data, err := static.ReadFile("static/wiki.css")
-	if err != nil {
-		t.Fatal(err)
-	}
-	css := string(data)
-	dark := strings.Index(css, "@media (prefers-color-scheme: dark)")
-	if dark < 0 {
-		t.Fatal("wiki.css holds no dark theme")
-	}
-	for _, kind := range []string{"add", "del", "change"} {
-		rule, ok := cssRule(t, ".cmp-band-"+kind)
-		if !ok {
-			t.Errorf("wiki.css holds no rule for .cmp-band-%s", kind)
-			continue
-		}
-		for _, want := range []string{`fill:\s*var\(--`, `stroke:\s*var\(--`, `stroke-width:\s*1px`, `vector-effect:\s*non-scaling-stroke`} {
-			if !regexp.MustCompile(want).MatchString(rule) {
-				t.Errorf(".cmp-band-%s lacks %s: %s", kind, want, rule)
+	css := pageFile(t, "wiki.css")
+	for _, tt := range []struct{ media, selector, declaration string }{
+		{"", "html:has(.wiki-diff)", "scrollbar-gutter: stable"},
+		{"", "html:has(.held .wiki-diff, .history-layout-timeline .wiki-diff)", "scroll-padding-top: 60px"},
+		{"width > 760px", ".history-layout:not(.history-layout-timeline) .history-detail", "scrollbar-gutter: stable"},
+		{"width > 760px", ".history-layout:not(.history-layout-timeline) .history-detail:has(.wiki-diff)", "scroll-padding-top: 60px"},
+		{"max-width: 760px", ".history-preview :is(.source, .wiki-diff)", "max-height: 65dvh"},
+	} {
+		block := css
+		if tt.media != "" {
+			_, rest, ok := strings.Cut(css, "@media ("+tt.media+") {")
+			if !ok {
+				t.Errorf("no media rule for %s", tt.media)
+				continue
 			}
+			block, _, _ = strings.Cut(rest, "\n}")
 		}
-		// The variable of the outline is set in the light theme before the dark block, and again in it.
-		m := regexp.MustCompile(`stroke:\s*var\((--[a-z-]+)\)`).FindStringSubmatch(rule)
-		if m == nil {
-			continue
-		}
-		if !strings.Contains(css[:dark], m[1]+":") || !strings.Contains(css[dark:], m[1]+":") {
-			t.Errorf("the outline %s has no value in both themes", m[1])
+		if rule, ok := ruleIn(block, tt.selector); !ok || !strings.Contains(rule, tt.declaration) {
+			t.Errorf("%s lacks %s under %q", tt.selector, tt.declaration, tt.media)
 		}
 	}
-	for _, selector := range []string{".cmp-active", ".cmp-focus:focus-visible"} {
-		if _, ok := cssRule(t, selector); !ok && !strings.Contains(css, selector+",") && !strings.Contains(css, selector+" ") {
-			t.Errorf("wiki.css holds no rule for %s", selector)
+	if strings.Contains(css, ".cmp") || strings.Contains(css, ".diff") {
+		t.Error("wiki.css still styles the comparison internals")
+	}
+	w := get(t, testServer(fakeBackend{}), "/-/static/diff.js")
+	if w.Code != 404 {
+		t.Errorf("diff.js returned %d, want 404", w.Code)
+	}
+	js := pageFile(t, "wiki.js")
+	for _, want := range []string{
+		`import { mount } from "./viewer.js";`,
+		`const showDiff = createDiffViewer(mount, document.querySelector(".bar"));`,
+		`mountHistory({ el, main, crumbs, permalink, showDiff, reveal });`,
+	} {
+		if strings.Count(js, want) != 1 {
+			t.Errorf("wiki.js must contain %q once", want)
+		}
+	}
+	for _, name := range []string{"comparison.js", "history-view.js"} {
+		script := pageFile(t, name)
+		if !strings.Contains(script, `class: "wiki-diff"`) || strings.Contains(script, "./viewer.js") {
+			t.Errorf("%s must supply its own slot to the shared viewer", name)
 		}
 	}
 }
@@ -434,7 +395,11 @@ func cssRule(t *testing.T, selector string) (string, bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(selector) + `\s*\{([^}]*)\}`).FindStringSubmatch(string(data))
+	return ruleIn(string(data), selector)
+}
+
+func ruleIn(css, selector string) (string, bool) {
+	m := regexp.MustCompile(`(?m)^[ \t]*` + regexp.QuoteMeta(selector) + `\s*\{([^}]*)\}`).FindStringSubmatch(css)
 	if m == nil {
 		return "", false
 	}

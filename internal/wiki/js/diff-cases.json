@@ -1,5 +1,5 @@
 {
-  "comment": "The shared cases of the diff of review. internal/commands/lines_test.go checks unified, and internal/wiki/js/diff.test.js checks diff.js, against each want. The rule budget is built by both runners: see budgetCase in each.",
+  "comment": "TestUnifiedMatchesThePage in internal/commands/lines_test.go and diffRows in internal/wiki/js/diff.test.js check the same patches. TestLineChangesPastTheBudget and budgetCase build the case past the budget.",
   "names": [
     "x@old",
     "x@new"
