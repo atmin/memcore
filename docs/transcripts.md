@@ -95,7 +95,33 @@ The search reads only an archive that a sync made. It never creates one.
 
 `show session:<id>` prints one transcript. The `<id>` is a key of the archive, or a prefix of a session. The output starts with the header line. Then it holds one line for each part of the conversation, as `<time> <who>: <text>`.
 
-When the `<id>` fits more than one transcript, `show` prints their keys and fails. Show one by its key.
+When the `<id>` fits more than one transcript, `show` prints their keys and fails, with any option. Show one by its key.
+
+Three options print one part of a transcript:
+- `--from <time>` keeps each line at or after the time.
+- `--to <time>` keeps each line at or before the time.
+- `--who <name>` keeps the lines of one speaker, the `who` of a line: `you`, `agent`, `call`, `rejected` or `parent`.
+
+`--who` may repeat. `show` then prints the lines of each named speaker, in the order of the transcript. Every other name fails, also an empty one, and the error lists the five names. A line prints when it is inside the range and a named speaker holds it.
+
+Each option needs a `session:<id>`, and stands before or after it. With another address, an option fails with the usage line. `show` with one argument reads no option, so a path may start with a hyphen.
+
+The part keeps the form of the output: the header line, then each line that prints. Each line keeps its time as the archive holds it. A line whose text holds several lines prints whole, or not at all. A part with no line prints the header line only, and `show` succeeds.
+
+A bound takes a time as `history` prints it, such as `2026-12-17T19:37:43Z`. Its form is `<date>T<time>`, an optional fraction after a dot, and `Z` or an offset `±hh:mm`. The hours of an offset are 00 to 23, and its minutes are 00 to 59. Every other bound fails, such as an empty bound, a comma before the fraction, or an hour of one digit. The error names the bound and shows a valid time. When a bound repeats, each value must be a time, and the last one counts.
+
+`show` compares instants, so `2026-12-17T21:37:43+02:00` names the same instant as `2026-12-17T19:37:43Z`. `history` cuts a write time to its second. So a `--to` with no fraction includes every line of that second. Its end is the next whole second, which the range leaves out. A `--from` later than the last instant of the `--to` fails. So `--from 2026-12-17T19:37:43.500Z --to 2026-12-17T19:37:43Z` is valid.
+
+A line with no valid time counts at the time of the line before it. A first line with no valid time is outside every range. This rule counts every line of the transcript. So a line takes the time of the line before it, even when `--who` leaves that line out. With no range, `--who` prints each line of a named speaker, also a first line with no valid time.
+
+To read the exchange between two versions of a document, take their write times from `history`:
+
+```
+memcore history work/shop/notes/example.md
+memcore show session:0f3a --from 2026-12-17T14:48:05Z --to 2026-12-17T19:37:43Z --who you --who agent
+```
+
+The range holds the whole second of each write time. So the second call prints what you and the agent said from the first write to the second write. It leaves out the calls.
 
 ## The sync of transcripts
 
