@@ -147,7 +147,7 @@ func TestNoInlineScript(t *testing.T) {
 	// The comparison and the source views must keep the given text literal.
 	unsafeSinks := []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"}
 	stringTimer := regexp.MustCompile(`\b(setTimeout|setInterval|setImmediate)\s*\(\s*["'\x60]`)
-	for _, name := range []string{"tokens.js", "review.js", "comparison.js", "viewer.js", "ribbon-reader.js", "ribbon-markdown.js", "ribbon-comparison.js", "ribbon-history.js", "ribbon-inspector.js", "history-reader.js", "history-model.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
+	for _, name := range []string{"tokens.js", "review.js", "viewer.js", "ribbon-reader.js", "ribbon-markdown.js", "ribbon-comparison.js", "ribbon-history.js", "ribbon-inspector.js", "history-reader.js", "history-model.js", "history.js", "history-view.js"} {
 		module := []byte(pageFile(t, name))
 		for _, bad := range unsafeSinks {
 			if strings.Contains(string(module), bad) {
@@ -157,7 +157,7 @@ func TestNoInlineScript(t *testing.T) {
 		if loc := stringTimer.Find(module); loc != nil {
 			t.Errorf("%s holds %q", name, loc)
 		}
-		if name != "history-reader.js" && name != "history-model.js" && name != "history.js" && name != "timeline.js" && name != "tokens.js" {
+		if name != "history-reader.js" && name != "history-model.js" && name != "history.js" && name != "tokens.js" {
 			continue
 		}
 		if regexp.MustCompile(`\b(document|window)\.\w|createElement`).Match(module) {
@@ -319,6 +319,9 @@ func TestReviewPageWritesNothing(t *testing.T) {
 }
 
 func TestHistoryHeaderStyles(t *testing.T) {
+	if _, ok := cssRule(t, ".history-stack:not([hidden])"); !ok {
+		t.Error("apply the grid only to a visible stack")
+	}
 	crumbs, ok := cssRule(t, ".bar:has(.history-crumb) .crumbs, body:has(.history-page) .crumbs")
 	if !ok || !regexp.MustCompile(`max-height:\s*44px`).MatchString(crumbs) || !regexp.MustCompile(`overflow:\s*auto`).MatchString(crumbs) {
 		t.Errorf("history breadcrumbs do not scroll within the header: %s", crumbs)
@@ -339,51 +342,26 @@ func TestHistoryHeaderStyles(t *testing.T) {
 
 func TestViewerWiring(t *testing.T) {
 	page := get(t, testServer(fakeBackend{}), "/-/review").Body.String()
-	if strings.Count(page, `<link rel="stylesheet" href="/-/static/viewer.css">`) != 1 || strings.Contains(page, "viewer.js") {
-		t.Error("link viewer.css once and load viewer.js through wiki.js")
-	}
-	css := pageFile(t, "wiki.css")
-	for _, tt := range []struct{ media, selector, declaration string }{
-		{"", "html:has(.wiki-diff)", "scrollbar-gutter: stable"},
-		{"", "html:has(.history-layout-timeline .wiki-diff)", "scroll-padding-top: 60px"},
-		{"width > 760px", ".history-layout:not(.history-layout-timeline) .history-detail", "scrollbar-gutter: stable"},
-		{"width > 760px", ".history-layout:not(.history-layout-timeline) .history-detail:has(.wiki-diff)", "scroll-padding-top: 60px"},
-		{"max-width: 760px", ".history-preview :is(.source, .wiki-diff)", "max-height: 65dvh"},
-	} {
-		block := css
-		if tt.media != "" {
-			_, rest, ok := strings.Cut(css, "@media ("+tt.media+") {")
-			if !ok {
-				t.Errorf("no media rule for %s", tt.media)
-				continue
-			}
-			block, _, _ = strings.Cut(rest, "\n}")
+	for _, file := range ribbonFiles[:5] {
+		if strings.Count(page, "/-/static/"+file) != 1 {
+			t.Errorf("link %s once", file)
 		}
-		if rule, ok := ruleIn(block, tt.selector); !ok || !strings.Contains(rule, tt.declaration) {
-			t.Errorf("%s lacks %s under %q", tt.selector, tt.declaration, tt.media)
-		}
-	}
-	if strings.Contains(css, ".cmp") || strings.Contains(css, ".diff") {
-		t.Error("wiki.css still styles the comparison internals")
-	}
-	w := get(t, testServer(fakeBackend{}), "/-/static/diff.js")
-	if w.Code != 404 {
-		t.Errorf("diff.js returned %d, want 404", w.Code)
 	}
 	js := pageFile(t, "wiki.js")
-	for _, want := range []string{
-		`import { mount } from "./viewer.js";`,
-		`const showDiff = createDiffViewer(mount, document.querySelector(".bar"));`,
-		`mountHistory({ el, main, crumbs, permalink, showDiff, reveal });`,
-	} {
-		if strings.Count(js, want) != 1 {
-			t.Errorf("wiki.js must contain %q once", want)
+	for _, name := range []string{"mountComparison", "mountInspector", "./ribbon-inspector.js", "./ribbon-comparison.js"} {
+		if !strings.Contains(js, name) {
+			t.Errorf("missing %s", name)
 		}
 	}
-	for _, name := range []string{"history-view.js"} {
-		script := pageFile(t, name)
-		if !strings.Contains(script, `class: "wiki-diff"`) || strings.Contains(script, "./viewer.js") {
-			t.Errorf("%s must supply its own slot to the shared viewer", name)
+	for _, name := range []string{"./viewer.js", "./timeline.js", "./comparison.js"} {
+		if strings.Contains(js, name) {
+			t.Errorf("unexpected import %s", name)
+		}
+	}
+	for _, name := range []string{".review-reader", ".history-reader"} {
+		rule, ok := cssRule(t, name)
+		if !ok || !strings.Contains(rule, "min-width: 0") || !strings.Contains(rule, "min-height: 0") || !strings.Contains(rule, "height: ") {
+			t.Errorf("unbounded %s", name)
 		}
 	}
 }

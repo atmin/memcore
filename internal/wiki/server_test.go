@@ -393,7 +393,7 @@ func TestDocument(t *testing.T) {
 		}
 	}
 	// A browser runs a module script only with the type of JavaScript.
-	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js", "/-/static/review.js", "/-/static/comparison.js", "/-/static/history-reader.js", "/-/static/history-model.js", "/-/static/history.js", "/-/static/history-view.js", "/-/static/timeline.js", "/-/static/timeline-view.js"} {
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js", "/-/static/review.js", "/-/static/history-reader.js", "/-/static/history-model.js", "/-/static/history.js", "/-/static/history-view.js"} {
 		w := get(t, s, f)
 		if w.Code != http.StatusOK {
 			t.Errorf("%s got %d, want 200", f, w.Code)
@@ -402,7 +402,7 @@ func TestDocument(t *testing.T) {
 			t.Errorf("%s has the type %q, want text/javascript", f, ct)
 		}
 	}
-	for _, f := range []string{"/-/", "/-", "/-/nothing", "/-/static/missing.js"} {
+	for _, f := range []string{"/-/", "/-", "/-/nothing", "/-/static/missing.js", "/-/static/comparison.js", "/-/static/timeline.js", "/-/static/timeline-view.js"} {
 		if w := get(t, s, f); w.Code != 404 {
 			t.Errorf("%s got %d, want 404", f, w.Code)
 		}

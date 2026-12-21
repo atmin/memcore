@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { httpHref } from "../static/nav.js";
 import { MAX_BYTES, MAX_LINES } from "../static/tokens.js";
-import { historyOf, historyRoute, historyGroups, historyWindow, historyLookup, historyDocuments, historyPathResult, historyComparison, historySource, latestRequest } from "../static/history.js";
+import { historyOf, historyRoute, historyLookup, historyDocuments, historyPathResult, historyComparison, historySource, latestRequest } from "../static/history.js";
 
 const doc = "d".repeat(32);
 const version = "a".repeat(64);
@@ -25,28 +25,6 @@ test("history addresses keep their scheme and escape each part once", () => {
   for (const p of ["/-/history/other", "/-/history/doc/abcd", "/-/history/scope/", "/-/history/scope/a%2Fb", "/-/history/scope/%2E%2e", "/-/history/scope/%F0", "/dev/history"]) {
     assert.equal(historyRoute(p), null, p);
   }
-});
-
-test("history groups by the browser's day and shows local times", () => {
-  const rows = ["2026-12-14T22:15:00Z", "2026-12-14T21:55:00Z"].map((time) => ({ time }));
-  const days = historyGroups(rows, "Europe/Sofia");
-  assert.deepEqual(days, [
-    { day: "15 Dec 2026", events: [{ row: rows[0], time: "00:15" }] },
-    { day: "14 Dec 2026", events: [{ row: rows[1], time: "23:55" }] },
-  ]);
-  const autumn = ["2026-10-25T02:30:00Z", "2026-10-25T01:30:00Z", "2026-10-25T00:30:00Z"].map((time) => ({ time }));
-  const shifts = historyGroups(autumn, "Europe/Sofia");
-  assert.equal(shifts.length, 1);
-  assert.deepEqual(shifts[0].events.map((event) => event.time), ["04:30", "03:30", "03:30"]);
-});
-
-test("history paging restores a deep or previous selection", () => {
-  const rows = Array.from({ length: 125 }, (_, i) => ({ version_id: `v${i}` }));
-  assert.deepEqual(historyWindow(rows), { selected: rows[0], limit: 50, visible: rows.slice(0, 50) });
-  assert.deepEqual(historyWindow(rows, "v75", 50), { selected: rows[75], limit: 100, visible: rows.slice(0, 100) });
-  assert.deepEqual(historyWindow(rows, "v10", 150), { selected: rows[10], limit: 150, visible: rows });
-  assert.equal(historyWindow(rows, "removed", 50).selected, rows[0]);
-  assert.equal(historyWindow([]).selected, null);
 });
 
 test("a missing or ambiguous page gets one history link per document", () => {

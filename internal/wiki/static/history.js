@@ -1,8 +1,6 @@
 import { hrefOf } from "./nav.js";
 import { highlightLines, languageOf, renderLines } from "./tokens.js";
 
-export const HISTORY_PAGE_SIZE = 50;
-
 // historyOf keeps each path component escaped once in a permanent address.
 export const historyOf = (kind, value = "") => `memcore://app/history/${kind}${value ? hrefOf(value) : ""}`;
 
@@ -20,28 +18,6 @@ export function historyRoute(pathname) {
   } catch (err) {
     return null;
   }
-}
-
-// historyGroups groups consecutive rows by local day without changing their order.
-export function historyGroups(rows, timeZone) {
-  const dayFormat = new Intl.DateTimeFormat("en-GB", { year: "numeric", month: "short", day: "numeric", timeZone });
-  const timeFormat = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone });
-  const groups = [];
-  for (const row of rows) {
-    const date = new Date(row.time);
-    const day = dayFormat.format(date);
-    if (groups.at(-1)?.day !== day) groups.push({ day, events: [] });
-    groups.at(-1).events.push({ row, time: timeFormat.format(date) });
-  }
-  return groups;
-}
-
-// historyWindow reveals the selection and keeps any rows that were already shown.
-export function historyWindow(rows, id, limit = HISTORY_PAGE_SIZE) {
-  const index = Math.max(0, rows.findIndex((row) => row.version_id === id));
-  const needed = Math.ceil((index + 1) / HISTORY_PAGE_SIZE) * HISTORY_PAGE_SIZE;
-  limit = Math.max(limit, needed);
-  return { selected: rows[index] ?? null, limit, visible: rows.slice(0, limit) };
 }
 
 export const historyLookup = (status, page) => status === 404 || (page?.kind === "document" && !page.doc_id);

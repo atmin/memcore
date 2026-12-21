@@ -4,10 +4,9 @@
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
 import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows } from "./nav.js";
-import { mount } from "./viewer.js";
+import { mountInspector } from "./ribbon-inspector.js";
 import { mountComparison } from "./ribbon-comparison.js";
 import { mountReview } from "./review.js";
-import { createDiffViewer } from "./comparison.js";
 import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MAX_LINES } from "./tokens.js";
 import { historyOf, historyRoute, historyLookup, historyPathResult } from "./history.js";
 import { mountHistory, readHistory } from "./history-view.js";
@@ -15,7 +14,6 @@ import { mountHistory, readHistory } from "./history-view.js";
 (function () {
   if (typeof document === "undefined") return;
   const main = document.getElementById("memcore.main");
-  const showDiff = createDiffViewer(mount, document.querySelector(".bar"));
 
   // el builds an element with attributes and children. A string child is text, never HTML.
   function el(tag, attrs, ...kids) {
@@ -888,7 +886,7 @@ import { mountHistory, readHistory } from "./history-view.js";
       if (current) renderView();
     });
     if (historyRoute(location.pathname)) {
-      mountHistory({ el, main, crumbs, permalink, showDiff, reveal });
+      mountHistory({ el, main, crumbs, permalink, mountInspector, reveal });
       return;
     }
     const p = pathOf(location.pathname);

@@ -152,3 +152,24 @@ export function selectedPairs(h, query) {
   }
   return pairs;
 }
+
+const kindFolders = new Set(["memories", "plans", "notes", "skills", "bin"]);
+const kindFiles = new Set(["conventions.md", "glossary.md"]);
+
+// levelPath keeps the escaped level components of a document path, as ParsePath does for the store.
+export function levelPath(path) {
+  if (!path) return null;
+  const parts = path.split("/");
+  if (parts.some((part) => !part || part === "." || part === "..")) return null;
+  const kind = parts.findIndex((part) => kindFolders.has(part));
+  if (kind >= 0 && kind < parts.length - 1) return parts.slice(0, kind).join("/");
+  if (kindFiles.has(parts.at(-1))) return parts.slice(0, -1).join("/");
+  return null;
+}
+
+export function inScope(path, scope, recursive) {
+  const level = levelPath(path);
+  if (level === null || scope == null) return false;
+  if (scope.split("/").some((part) => kindFolders.has(part))) return path.startsWith(scope + "/");
+  return level === scope || (recursive && (scope === "" || level.startsWith(scope + "/")));
+}

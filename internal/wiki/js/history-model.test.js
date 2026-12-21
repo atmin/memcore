@@ -83,6 +83,24 @@ test("only descendants through any known parent can use a pin", async () => {
   assert.equal(selectedPairs(pinned, pinned.model).get(doc).leftID, id(1));
 });
 
+import { levelPath, inScope } from "../static/history-model.js";
+
+test("canonical levels keep escaped components and drop the kind path", () => {
+  for (const [path, level] of [
+    ["memories/fact.md", ""], ["conventions.md", ""], ["work/glossary.md", "work"],
+    ["+bin/notes/topic/idea.md", "+bin"], ["work/+notes/memories/topic/README.md", "work/+notes"],
+    ["work/+bin/skills/check/scripts/lint.sh", "work/+bin"], ["work/+README.md/conventions.md", "work/+README.md"],
+    ["work/README.md", null], ["/memories/fact.md", null], ["work//notes/a.md", null],
+  ]) assert.equal(levelPath(path), level, path);
+  for (const [path, scope, recursive, want] of [
+    ["memories/fact.md", "", false, true], ["work/memories/fact.md", "", false, false],
+    ["work/memories/fact.md", "", true, true], ["work/child/memories/fact.md", "work", false, false],
+    ["work/child/memories/fact.md", "work", true, true], ["workbench/memories/fact.md", "work", true, false],
+    ["work/notes/ideas/sub/fact.md", "work/notes/ideas", false, true],
+    ["work/notes/ideas-other/fact.md", "work/notes/ideas", false, false],
+  ]) assert.equal(inScope(path, scope, recursive), want, `${path} in ${scope}`);
+});
+
 test("long paths and reasons stay in details without widening the title", async () => {
   const long = { ...a, path: "bin/" + "a".repeat(120) + ".js", reason: "change ".repeat(100) };
   const h = await historyModel([long]);
