@@ -393,7 +393,7 @@ func TestDocument(t *testing.T) {
 		}
 	}
 	// A browser runs a module script only with the type of JavaScript.
-	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js", "/-/static/comparison.js", "/-/static/history.js", "/-/static/history-view.js", "/-/static/timeline.js", "/-/static/timeline-view.js"} {
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js", "/-/static/review.js", "/-/static/comparison.js", "/-/static/history.js", "/-/static/history-view.js", "/-/static/timeline.js", "/-/static/timeline-view.js"} {
 		w := get(t, s, f)
 		if w.Code != http.StatusOK {
 			t.Errorf("%s got %d, want 200", f, w.Code)
@@ -576,7 +576,7 @@ func TestPaths(t *testing.T) {
 
 func TestReviewAnswer(t *testing.T) {
 	review := Review{
-		Waiting: []Waiting{{Path: "bin/check", Version: "0123456789ab", Header: "bin/check has a version that is not accepted: 0123456789ab",
+		Waiting: []Waiting{{Path: "bin/check", Version: "0123456789ab", VersionID: "0123456789ab" + strings.Repeat("c", 52), PreviousPath: "bin/old", Header: "bin/check has a version that is not accepted: 0123456789ab",
 			Notes: []string{"It sets the executable flag."}, OldName: "/dev/null", NewName: "bin/check@0123456789ab", New: "echo <b>\n", Diff: true}},
 		Notices: []string{"The store has 1 conflicts:\n"},
 	}
@@ -591,7 +591,7 @@ func TestReviewAnswer(t *testing.T) {
 	if fmt.Sprintf("%#v", got) != fmt.Sprintf("%#v", review) {
 		t.Errorf("the review is\n%#v\nwant\n%#v", got, review)
 	}
-	for _, field := range []string{`"path":`, `"version":`, `"header":`, `"notes":`, `"old_name":`, `"new_name":`, `"old":`, `"new":`, `"diff":true`} {
+	for _, field := range []string{`"path":`, `"version":`, `"version_id":`, `"previous_path":`, `"header":`, `"notes":`, `"old_name":`, `"new_name":`, `"old":`, `"new":`, `"diff":true`} {
 		if !strings.Contains(w.Body.String(), field) {
 			t.Errorf("the answer holds no %s: %s", field, w.Body)
 		}
@@ -728,6 +728,15 @@ func TestHistoryAPI(t *testing.T) {
 func TestReviewPage(t *testing.T) {
 	s := testServer(fakeBackend{})
 	w := get(t, s, "/-/review")
+	wantInReview := []string{"ribbon-theme.css", "viewer.css", "ribbon-reader.css", "wiki.css"}
+	rest := w.Body.String()
+	for _, name := range wantInReview {
+		var found bool
+		_, rest, found = strings.Cut(rest, name)
+		if !found {
+			t.Fatalf("missing or misplaced %s", name)
+		}
+	}
 	wantPage(t, w)
 	if w.Header().Get("Content-Security-Policy") != CSP {
 		t.Errorf("the review page carries the policy %q", w.Header().Get("Content-Security-Policy"))

@@ -686,10 +686,35 @@ func (wikiBackend) Review(_ context.Context) (wiki.Review, error) {
 	}
 	out := wiki.Review{Waiting: make([]wiki.Waiting, 0, len(items)), Notices: notices}
 	for _, it := range items {
-		out.Waiting = append(out.Waiting, wiki.Waiting{
+		item := wiki.Waiting{VersionID: it.versionID, PreviousPath: it.previousPath,
 			Path: it.path, Version: it.version, Header: it.header, Notes: it.notes,
 			OldName: it.oldName, NewName: it.newName, Old: it.old, New: it.new, Diff: it.lines,
-		})
+		}
+		// JSON replaces invalid bytes. Never show those replacements as a change.
+		if !utf8.ValidString(item.New) {
+			item.Diff = false
+			item.Old, item.New, item.PreviousPath = "", "", ""
+			item.Notes = append(item.Notes, "The held text is not valid UTF-8.")
+		} else if !utf8.ValidString(item.Old) {
+			item.Old, item.PreviousPath, item.OldName = "", "", "/dev/null"
+			item.Notes = append(item.Notes, "The accepted text is not valid UTF-8.")
+			if item.NewName != "/dev/null" {
+				item.Notes = append(item.Notes, "Review shows the whole held text.")
+			}
+		}
+		if item.NewName == "/dev/null" && item.OldName == "/dev/null" {
+			item.Diff = false
+			item.Notes = append(item.Notes, "No readable accepted text is available for this removal.")
+		}
+		if !item.Diff {
+			// A CLI fallback can promise the whole text even for a removal.
+			for i, note := range item.Notes {
+				if prefix, ok := strings.CutSuffix(note, ", so it prints whole."); ok {
+					item.Notes[i] = prefix + "."
+				}
+			}
+		}
+		out.Waiting = append(out.Waiting, item)
 	}
 	return out, nil
 }

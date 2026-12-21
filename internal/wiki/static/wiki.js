@@ -3,9 +3,11 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows, acceptLine } from "./nav.js";
+import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows } from "./nav.js";
 import { mount } from "./viewer.js";
-import { appendReviewChange, createDiffViewer } from "./comparison.js";
+import { mountComparison } from "./ribbon-comparison.js";
+import { mountReview } from "./review.js";
+import { createDiffViewer } from "./comparison.js";
 import { languageOf, fenceLanguage, highlightLines, renderLines, renderFence, MAX_LINES } from "./tokens.js";
 import { historyOf, historyRoute, historyLookup, historyPathResult } from "./history.js";
 import { mountHistory, readHistory } from "./history-view.js";
@@ -859,25 +861,11 @@ import { mountHistory, readHistory } from "./history-view.js";
       main.replaceChildren(head, el("p", { class: "muted" }, error));
       return;
     }
-    const { waiting, notices } = review;
-    if (!waiting.length && !notices.length) {
-      main.replaceChildren(head, el("p", { class: "muted" }, "Nothing waits for a review."));
-      return;
-    }
-    const box = [head];
-    if (waiting.length) {
-      box.push(el("p", {}, "Only you run accept, at a terminal."));
-      if (waiting.length > 1) box.push(el("p", {}, el("code", { class: "accept" }, acceptLine(waiting.map((w) => w.version)))));
-    }
-    main.replaceChildren(...box);
-    for (const w of waiting) {
-      const item = el("section", { class: "held" }, el("h2", { class: "mono" }, w.header));
-      if (w.path) item.append(el("p", {}, el("a", { class: "mono", href: schemeOf(w.path) }, w.path)));
-      main.append(item);
-      appendReviewChange(item, el, w, showDiff);
-      item.append(el("p", {}, el("code", { class: "accept" }, acceptLine([w.version]))));
-    }
-    for (const n of notices) main.append(el("pre", { class: "source" }, n));
+    main.replaceChildren(head);
+    const reader = mountReview({ el, main, mountComparison, prism: globalThis.Prism }, review);
+    window.addEventListener("pagehide", (event) => {
+      if (!event.persisted) reader?.dispose();
+    });
   };
 
   // reviewCount writes the count of held versions into the link of the header: Review (<n>) when one or more are

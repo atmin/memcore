@@ -147,7 +147,7 @@ func TestNoInlineScript(t *testing.T) {
 	// The comparison and the source views must keep the given text literal.
 	unsafeSinks := []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"}
 	stringTimer := regexp.MustCompile(`\b(setTimeout|setInterval|setImmediate)\s*\(\s*["'\x60]`)
-	for _, name := range []string{"tokens.js", "comparison.js", "viewer.js", "ribbon-reader.js", "ribbon-markdown.js", "ribbon-comparison.js", "ribbon-history.js", "ribbon-inspector.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
+	for _, name := range []string{"tokens.js", "review.js", "comparison.js", "viewer.js", "ribbon-reader.js", "ribbon-markdown.js", "ribbon-comparison.js", "ribbon-history.js", "ribbon-inspector.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
 		module := []byte(pageFile(t, name))
 		for _, bad := range unsafeSinks {
 			if strings.Contains(string(module), bad) {
@@ -285,7 +285,7 @@ func TestReviewPageWritesNothing(t *testing.T) {
 		t.Fatal("pages.review has no end")
 	}
 	body := js[start : start+end]
-	for _, bad := range []string{`"button"`, `"form"`, `"input"`, "navigator.clipboard", "method", "innerHTML", "addEventListener"} {
+	for _, bad := range []string{`"button"`, `"form"`, `"input"`, "navigator.clipboard", "method", "innerHTML", "execCommand(", "submit(", "sendBeacon"} {
 		if strings.Contains(body, bad) {
 			t.Errorf("pages.review holds %s", bad)
 		}
@@ -299,17 +299,17 @@ func TestReviewPageWritesNothing(t *testing.T) {
 	if !strings.Contains(js, `resp = await fetch("/-/api/review");`) {
 		t.Error("loadReview fetches the review with options")
 	}
-	if !strings.Contains(body, "main.append(item);\n      appendReviewChange(item, el, w, showDiff);") {
-		t.Error("Review must attach the item before showing the change")
+	if !strings.Contains(body, "mountReview(") || !strings.Contains(js, "from \"./ribbon-comparison.js\"") {
+		t.Error("Review needs the shared comparison")
 	}
 	if !strings.Contains(js, "(function () {\n  if (typeof document === \"undefined\") return;") {
 		t.Error("wiki.js lacks its browser guard")
 	}
-	for _, name := range []string{"comparison.js", "viewer.js"} {
+	for _, name := range []string{"review.js", "ribbon-comparison.js", "ribbon-reader.js", "ribbon-markdown.js", "viewer.js"} {
 		script := pageFile(t, name)
 		for _, bad := range []string{
 			"fetch(", "navigator.clipboard", "XMLHttpRequest", "sendBeacon", "WebSocket",
-			`"form"`, `"input"`, "method", "location.", "history.",
+			`"form"`, `"input"`, "method", "location.", "history.", "execCommand(", "submit(",
 		} {
 			if strings.Contains(script, bad) {
 				t.Errorf("%s holds %s", name, bad)
@@ -345,7 +345,7 @@ func TestViewerWiring(t *testing.T) {
 	css := pageFile(t, "wiki.css")
 	for _, tt := range []struct{ media, selector, declaration string }{
 		{"", "html:has(.wiki-diff)", "scrollbar-gutter: stable"},
-		{"", "html:has(.held .wiki-diff, .history-layout-timeline .wiki-diff)", "scroll-padding-top: 60px"},
+		{"", "html:has(.history-layout-timeline .wiki-diff)", "scroll-padding-top: 60px"},
 		{"width > 760px", ".history-layout:not(.history-layout-timeline) .history-detail", "scrollbar-gutter: stable"},
 		{"width > 760px", ".history-layout:not(.history-layout-timeline) .history-detail:has(.wiki-diff)", "scroll-padding-top: 60px"},
 		{"max-width: 760px", ".history-preview :is(.source, .wiki-diff)", "max-height: 65dvh"},
@@ -380,7 +380,7 @@ func TestViewerWiring(t *testing.T) {
 			t.Errorf("wiki.js must contain %q once", want)
 		}
 	}
-	for _, name := range []string{"comparison.js", "history-view.js"} {
+	for _, name := range []string{"history-view.js"} {
 		script := pageFile(t, name)
 		if !strings.Contains(script, `class: "wiki-diff"`) || strings.Contains(script, "./viewer.js") {
 			t.Errorf("%s must supply its own slot to the shared viewer", name)

@@ -380,7 +380,7 @@ func TestWikiReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := wiki.Review{Waiting: []wiki.Waiting{{
-		Path: "bin/check", Version: v2.ID[:12], Header: "bin/check has a version that is not accepted: " + versionLabel(v2),
+		Path: "bin/check", PreviousPath: "bin/check", VersionID: v2.ID, Version: v2.ID[:12], Header: "bin/check has a version that is not accepted: " + versionLabel(v2),
 		OldName: "bin/check@" + v1.ID[:12], NewName: "bin/check@" + v2.ID[:12], Old: checkOne, New: checkTwo, Diff: true,
 	}}}
 	if fmt.Sprintf("%#v", got) != fmt.Sprintf("%#v", want) {
@@ -390,6 +390,67 @@ func TestWikiReview(t *testing.T) {
 	acceptVersionsT(t, s, v2)
 	if got, err := WikiBackend().Review(context.Background()); err != nil || len(got.Waiting) != 0 || len(got.Notices) != 0 {
 		t.Errorf("the review after the accept is %#v, %v; want empty lists", got, err)
+	}
+}
+
+func TestWikiReviewForgetWithoutBaseline(t *testing.T) {
+	_, s := reviewStore(t)
+	v := writeCheck(t, s)
+	acceptVersionsT(t, s, v)
+	writeVersionT(t, s, forgetChange(v))
+	if err := s.Purge(v.Body, 1); err != nil {
+		t.Fatal(err)
+	}
+	got, err := WikiBackend().Review(context.Background())
+	if err != nil || len(got.Waiting) != 1 {
+		t.Fatalf("%v %v", got, err)
+	}
+	w := got.Waiting[0]
+	notes := strings.Join(w.Notes, " ")
+	if w.Diff || strings.Contains(notes, "prints whole") {
+		t.Fatal(notes)
+	}
+	wantIn(t, "notes", notes, "purged", "removal")
+	wantIn(t, "CLI", reviewT(t), "purged, so it prints whole.")
+}
+
+func TestWikiReviewInvalidUTF8(t *testing.T) {
+	for _, tc := range []struct {
+		name, old, next string
+		forget, diff    bool
+	}{
+		{"held", "ok", "\xff", false, false}, {"accepted", "\xff", "ok", false, true},
+		{"both", "\xfe", "\xff", false, false}, {"empty", "", "", false, true},
+		{"forget", "text", "", true, true}, {"invalid baseline for a forget", "\xff", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, s := reviewStore(t)
+			v := writeVersionT(t, s, sqlstore.Change{Kind: "script", Name: "old", Body: []byte(tc.old)})
+			acceptVersionsT(t, s, v)
+			change := sqlstore.Change{Parents: []string{v.ID}, Kind: "script", Name: "new", Body: []byte(tc.next)}
+			if tc.forget {
+				change = forgetChange(v)
+			}
+			held := writeVersionT(t, s, change)
+			var got wiki.Review
+			if err := json.Unmarshal(wikiGet(t, "/-/api/review").Body.Bytes(), &got); err != nil || len(got.Waiting) != 1 {
+				t.Fatalf("%v %v", got, err)
+			}
+			item := got.Waiting[0]
+			if item.VersionID != held.ID || item.Diff != tc.diff || strings.Contains(item.Old+item.New, "\ufffd") {
+				t.Fatalf("%+v", item)
+			}
+			cli := reviewT(t)
+			if strings.ContainsAny(tc.old+tc.next, "\ufffd") {
+				wantIn(t, "notes", strings.Join(item.Notes, " "), "UTF-8")
+				wantIn(t, "CLI", cli, tc.old, tc.next)
+				if item.Old != "" || item.PreviousPath != "" || (!tc.diff && item.New != "") || (tc.diff && (item.OldName != "/dev/null" || item.New != tc.next)) {
+					t.Errorf("%+v", item)
+				}
+			} else if item.PreviousPath != "bin/old" || item.Old != tc.old || item.New != tc.next || tc.forget != (item.NewName == "/dev/null") {
+				t.Errorf("%+v", item)
+			}
+		})
 	}
 }
 
@@ -405,6 +466,12 @@ func TestWikiReviewOfAConflict(t *testing.T) {
 	}
 	if len(got.Waiting) != 0 || len(got.Notices) != 1 || !strings.HasPrefix(got.Notices[0], "The store has 1 conflicts:\n") {
 		t.Errorf("the review of a conflict is %#v, want no held version and one notice", got)
+	}
+	a := writeCheck(t, s)
+	b := writeOtherCheck(t, s)
+	got, err = WikiBackend().Review(context.Background())
+	if err != nil || len(got.Waiting) != 2 || got.Waiting[0].Path != got.Waiting[1].Path || !slices.Equal(sortedIDs(got.Waiting[0].VersionID, got.Waiting[1].VersionID), sortedIDs(a.ID, b.ID)) {
+		t.Errorf("held conflict: %+v, %v", got, err)
 	}
 }
 

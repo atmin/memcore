@@ -1021,9 +1021,9 @@ func TestReviewPartsMatchTheText(t *testing.T) {
 	}
 
 	want := []reviewItem{
-		{path: "bin/check", version: v2.ID[:12], header: "bin/check has a version that is not accepted: " + versionLabel(v2),
+		{path: "bin/check", version: v2.ID[:12], versionID: v2.ID, previousPath: "bin/check", header: "bin/check has a version that is not accepted: " + versionLabel(v2),
 			oldName: "bin/check@" + v1.ID[:12], newName: "bin/check@" + v2.ID[:12], old: checkOne, new: checkTwo, lines: true},
-		{path: "bin/other", version: other.ID[:12], header: "bin/other has a version that is not accepted: " + versionLabel(other),
+		{path: "bin/other", version: other.ID[:12], versionID: other.ID, header: "bin/other has a version that is not accepted: " + versionLabel(other),
 			notes:   []string{"Its document has no accepted version.", "It sets the executable flag."},
 			oldName: "/dev/null", newName: "bin/other@" + other.ID[:12], new: "#!/bin/sh\necho other\n", lines: true},
 	}

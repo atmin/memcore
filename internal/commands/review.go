@@ -116,10 +116,11 @@ func reviewParts(s *sqlstore.Store, dir string) ([]reviewItem, []string, error) 
 
 // reviewItem is the part of review for one held head.
 type reviewItem struct {
-	path    string   // the path of the head in the store, or "" when it has none
-	version string   // the first 12 characters of the id of the head, as accept takes them
-	header  string   // the first line, which names the head as history does
-	notes   []string // a line for each change that the changed lines do not show
+	versionID, previousPath string
+	path                    string   // the path of the head in the store, or "" when it has none
+	version                 string   // the first 12 characters of the id of the head, for display
+	header                  string   // the first line, which names the head as history does
+	notes                   []string // a line for each change that the changed lines do not show
 	// oldName, newName, old and new are the texts of the changed lines and their names. old is the accepted
 	// version, or none.
 	oldName, newName string
@@ -147,8 +148,8 @@ func (it reviewItem) text() string {
 // whose body is unreadable has no changed lines.
 func reviewHead(s *sqlstore.Store, h sqlstore.Version, acs []sqlstore.Conflict) (reviewItem, error) {
 	it := reviewItem{
-		version: h.ID[:12],
-		header:  fmt.Sprintf("%s has a version that is not accepted: %s", versionPath(h), versionLabel(h)),
+		version: h.ID[:12], versionID: h.ID,
+		header: fmt.Sprintf("%s has a version that is not accepted: %s", versionPath(h), versionLabel(h)),
 	}
 	if p, err := sqlstore.PathOf(h.Level, h.Kind, h.Name); err == nil {
 		it.path = p
@@ -203,6 +204,7 @@ func reviewHead(s *sqlstore.Store, h sqlstore.Version, acs []sqlstore.Conflict) 
 		} else if err != nil {
 			return reviewItem{}, err
 		} else {
+			it.previousPath, _ = sqlstore.PathOf(base.Level, base.Kind, base.Name)
 			it.old, it.oldName = a, versionPath(*base)+"@"+base.ID[:12]
 		}
 	}

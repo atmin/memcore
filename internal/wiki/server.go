@@ -74,15 +74,17 @@ type Review struct {
 // Waiting is one held version: a version of a skill, a script or a conventions file that no accept covers yet. It
 // holds the two texts of its changed lines, not a diff, so the page computes the diff.
 type Waiting struct {
-	Path    string   `json:"path"`    // the path of the document, with no leading slash; "" when the version has none
-	Version string   `json:"version"` // the first 12 characters of the id, as memcore accept takes them
-	Header  string   `json:"header"`  // the first line of the block, as memcore review prints it
-	Notes   []string `json:"notes"`   // a line for each change that the changed lines do not show
-	OldName string   `json:"old_name"`
-	NewName string   `json:"new_name"`
-	Old     string   `json:"old"`  // the accepted text, or "" when the diff starts from no text
-	New     string   `json:"new"`  // the held text, or "" for a forget
-	Diff    bool     `json:"diff"` // the page shows the changed lines; false when the body of the version is unreadable
+	VersionID    string   `json:"version_id"`
+	PreviousPath string   `json:"previous_path,omitempty"`
+	Path         string   `json:"path"`    // the path of the document, with no leading slash; "" when the version has none
+	Version      string   `json:"version"` // the first 12 characters of the id, for display
+	Header       string   `json:"header"`  // the first line of the block, as memcore review prints it
+	Notes        []string `json:"notes"`   // a line for each change that the changed lines do not show
+	OldName      string   `json:"old_name"`
+	NewName      string   `json:"new_name"`
+	Old          string   `json:"old"`  // the accepted text, or "" when the diff starts from no text
+	New          string   `json:"new"`  // the held text, or "" for a forget
+	Diff         bool     `json:"diff"` // the page shows the changed lines; false when the body of the version is unreadable
 }
 
 // Paths is the answer of /-/api/paths: every path that Cmd+K finds.

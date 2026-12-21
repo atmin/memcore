@@ -7,11 +7,3 @@ export function createDiffViewer(mount, bar) {
     });
   };
 }
-
-export function appendReviewChange(item, el, w, showDiff) {
-  for (const note of w.notes) item.append(el("p", { class: "muted" }, note));
-  if (!w.diff) return;
-  const slot = el("div", { class: "wiki-diff" });
-  item.append(slot);
-  showDiff(slot, { oldName: w.old_name, newName: w.new_name, oldText: w.old, newText: w.new });
-}

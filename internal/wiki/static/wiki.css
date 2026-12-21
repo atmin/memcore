@@ -135,10 +135,11 @@ main { padding: 16px 24px 48px; }
 .finder-path, .finder-text { display: block; overflow: hidden; text-overflow: ellipsis; }
 .finder-text { font: 12px/1.5 var(--sans); }
 
-.held { margin-top: 32px; }
-.held h2 { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.review-reader { height: 72dvh; min-width: 0; min-height: 0; }
+.review-target, .accept { overflow-wrap: anywhere; }
+.review-target h2 { font-size: 1em; }
 html:has(.wiki-diff) { scrollbar-gutter: stable; }
-html:has(.held .wiki-diff, .history-layout-timeline .wiki-diff) { scroll-padding-top: 60px; }
+html:has(.history-layout-timeline .wiki-diff) { scroll-padding-top: 60px; }
 .accept { font-family: var(--mono); font-size: 13px; padding: 2px 6px; background: var(--surface); border-radius: 4px; -webkit-user-select: all; user-select: all; }
 
 .history-crumb { margin-left: 10px; padding: 2px 6px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font: 13px var(--sans); text-decoration: none; }
