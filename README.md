@@ -8,9 +8,11 @@ Agents forget between sessions, so you repeat the same instructions again and ag
 
 **Status:** the store, the write-read loop and the correction loop exist. `init` sets up the store and Claude Code. It imports auto-memory, and it adds the hooks and the permissions. `orient`, `show`, `history`, `search`, `remember`, `revise`, `forget`, `move`, `draft`, `verify`, `stats` and `reflect` work on the store. `review` and `accept` hold the skills, the scripts and the conventions files until you accept them. `export` writes the documents as a tree, and `import` reads a tree. `post` and `wait` hold a discussion of you and agents in one note.
 
-A sync delivers the store to a bucket as sealed objects, and fetches the objects of your other machines. The same sync archives the transcripts of Claude Code and Codex, redacted. `search` ranks the documents, and then finds the lines of these transcripts. `purge` removes a body or a session for good. `memcore ui` opens the local wiki to browse and search the store. Review shows the diff of each held version in Side by side or Unified.
+A sync delivers the store to a bucket as sealed objects, and fetches the objects of your other machines. The same sync archives the transcripts of Claude Code and Codex, redacted. `search` ranks the documents, and then finds the lines of these transcripts. `purge` removes a body or a session for good. `memcore ui` opens the local wiki to browse and search the store.
 
-History shows changes to a level, a folder or a document in a list or on a timeline. Choose a change to see its diff. You can also read a version, even after a forget, while the store holds its text.
+Review shows all held versions in one reader. History opens on the newest change in a level, folder or document. Select a range to compare changes by document. You can inspect one version and return to the range. You can read earlier text even after a forget, while the store holds it.
+
+Git Ribbon counts changed lines and prints patches in the CLI. It also draws the comparisons and gives the whole [wiki](docs/wiki.md) its style. You need no Git installation.
 
 `memcore reflect` finds your corrections in new transcripts, and says which of them memory should have prevented. With the learn skill, an agent then turns those corrections into changes of memory.
 

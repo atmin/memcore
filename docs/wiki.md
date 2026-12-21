@@ -19,17 +19,27 @@ The server gives the page eight answers under the prefix.
 - `/-/api/page?path=<path>` gives the text of a document or the lines of a folder. A line of a folder carries `"folder": true`. A page that selects one document carries its full `doc_id`, even when Raw is unavailable. A folder gives its canonical `path`, also when opened as `README.md`. A document can carry `raw`, as [The raw text](#the-raw-text) states.
 - `/-/api/search?q=<words>` gives the best 50 documents that hold every word, with the cut of the text that matches. [The search of the documents](interface.md#the-search-of-the-documents) states the rank. With `prefix=1`, the last word also matches as a prefix, so `wik` matches `wiki`.
 - `/-/api/paths` gives the path of each document that has a page, of each level and of each topic folder. A folder carries `"folder": true`.
-- `/-/api/review` gives what `review` prints. Each held version has its path, its version id of 12 characters, its summary line and its notes. The fields `old` and `new` give the accepted and held texts. The fields `old_name` and `new_name` give their names. The boolean `diff` is false when the held body is unreadable. The server sends no computed diff. The other blocks of `review` come as text.
+- `/-/api/review` gives the held versions in `waiting` and the other blocks of `review` as text in `notices`. The browser computes the comparisons.
 - `/-/api/history` gives the metadata of the versions that a scope, document or exact path selects.
 - `/-/api/history/version?id=<id>` gives the state and available text of one version.
 - `/-/raw/<path>` gives the raw text of one version of a document, as [The raw text](#the-raw-text) states.
 - `/-/version` gives the version of memcore and the store that it serves.
 
+Each held version has a full `version_id`, a 12-character `version` for display, a `path`, a `header` and `notes`.
+The path can be empty. When the accepted version supplies the earlier text, `previous_path` gives its path.
+The fields `old_name` and `new_name` label the two sides. The fields `old` and `new` hold their texts.
+The server checks both texts for valid UTF-8 before encoding them. When `diff` is false, the notes explain why no comparison appears.
+
 ### The history answers
 
 `/-/api/history` gives `rows` and `can_recurse`. Give exactly one of `scope`, `doc` or `path`. `scope` takes a canonical level or folder path without a trailing slash. The empty value names the root. A level scope has `can_recurse` and accepts `recursive=1`.
 
-`doc` takes a full document id. `path` takes an exact document path and lists versions written there. Earlier occupants keep their own document ids. Each row has full ids, UTC time, action, paths, parent ids, reason and held state. The list reads metadata alone.
+`doc` takes a full document id. `path` takes an exact document path and lists versions written there. Earlier occupants keep their own document ids. Each row has full ids, UTC time, action, paths, parent ids, reason and held state. The server reads the list, known parents and held state in one transaction. It reads no bodies.
+
+A row with an unknown parent carries `missing_parent: true` and lists the unknown ids in `missing_parent_ids`.
+A later write time on a known first parent gives `clock_discrepancy: true`.
+The server compares nanoseconds even when that parent lies outside the scope.
+For a move, `from` gives the first parent’s path. The optional `executable` gives the new flag when it changes.
 
 `/-/api/history/version?id=<id>` takes a full version id. It gives the version id, document id, path, parent ids and state. The states are `readable`, `forgotten`, `purged`, `missing` and `invalid_utf8`. A readable body gives its whole `text`, including `""` for empty text. An unknown version gives 404. A version whose body has yet to arrive gives state `missing`.
 
@@ -59,7 +69,8 @@ An accepted forget of an older document leaves a new accepted script at the same
 
 ## The page
 
-The page uses the whole width of the window, and its content starts 24 px from the left.
+The page uses the whole width of the window. Every page uses the Git Ribbon theme and follows the system colour scheme.
+Navigation, search, documents and comparisons share the same type, spacing and focus marks.
 
 An icon after the crumbs links to the address of the scheme of the page. That address has no query and no fragment.
 - A plain click copies the address, and shows a check for 1500 ms.
@@ -101,12 +112,14 @@ Count one line per text plus one for each line feed. Both limits include the sta
 | Feature | UTF-8 bytes per text | Lines per text |
 | --- | ---: | ---: |
 | Prism | 262,144 (256 KiB) | 10,000 |
-| Side by side | 1,048,576 (1 MiB) | 10,000 |
+| Split | 1,048,576 (1 MiB) | 10,000 |
 
-If either text exceeds a limit for Side by side, Review and History show Unified and disable Side by side.
-The viewer compares the original texts without formatting or syntax colours.
+Review and History measure the width of the comparison after allowing room for the sidebar.
+Split needs at least 720 CSS pixels. If either side exceeds a Split limit, the reader offers only numbered Unified.
+If either side exceeds a Prism limit, the reader skips syntax colours on both sides.
+The reader compares the original texts.
 
-In Side by side, pairs of changed lines share a budget of 4,096 tokens for word marks.
+In Split, pairs of changed lines share a budget of 4,096 tokens for word marks.
 When a pair exceeds the remaining budget, the viewer marks whole lines for that pair and every later pair.
 
 Source, History's Version view and the fences of Rendered use the Prism limits.
@@ -121,33 +134,25 @@ Copy, Raw and Download always give the whole text, also over the limits.
 
 The executable embeds the files of the page. The wiki serves them from its own origin and works offline.
 The folder `vendor/` holds marked, DOMPurify and Prism 1.30.0.
-The [Git Ribbon viewer](https://github.com/atmin/git-ribbon/tree/v0.7.0/viewer) Go package supplies `viewer.js` and `viewer.css`.
-The wiki serves both unchanged under `/-/static/`. The wiki needs no Git installation.
-The [file list](../internal/wiki/static/README.md) gives the versions, licences, SHA-256 values and update instructions.
+The [Git Ribbon viewer](https://github.com/atmin/git-ribbon/tree/v0.10.0/viewer) supplies six JavaScript modules and five stylesheets.
+The wiki serves all eleven files unchanged under `/-/static/`. The wiki needs no Git installation.
+The [file list](../internal/wiki/static/README.md#git-ribbon) gives the names, versions, licences, SHA-256 values and update instructions.
 
-The page loads Prism with `data-manual`, so Prism highlights nothing by itself.
-The page calls only `Prism.tokenize`, through `tokens.js`.
+The page loads Prism with `data-manual`. The page and the readers use `Prism.tokenize` for syntax colours.
+The page uses plain JavaScript with no build step. `wiki.js` connects the following parts.
 
-The page uses plain JavaScript with no build step. `wiki.js` imports six ES modules.
+- `nav.js` handles paths, views, heading slugs, tree rows, keys and the results of Cmd+K.
+- `tokens.js` chooses the language, applies the Prism limits and splits tokens into lines.
+- `review.js` gives `mountComparison` from `ribbon-comparison.js` the held versions and shows the active command.
+- `history.js` handles addresses, the states of the two texts and the source of a version.
+- `history-view.js` connects `mountInspector` from `ribbon-inspector.js` to the page controls and the browser entry.
 
-- `nav.js` gives the paths, views, heading slugs, tree rows and keys. It also matches and lists the results of Cmd+K.
-- `tokens.js` chooses the language, applies the Prism limits and splits the tokens into lines.
-- `history.js` gives the addresses, local dates, row selection and states of the two sides of a diff.
-- `history-view.js` reads the lists and individual versions and displays them. It keeps each history view in its browser entry.
-- `comparison.js` gives Review and History one function, `showDiff`.
-- `viewer.js` supplies `mount`. Git Ribbon draws both views and handles the buttons, word marks, bands, alignment and keyboard navigation.
-
-`history-view.js` imports two more modules. `timeline.js` gives the date axis, grouped changes, comparison pairs and pin rules.
-`timeline-view.js` draws the tracks and handles keyboard and pointer input.
-
-At startup, `wiki.js` gives `createDiffViewer` the viewer's `mount` function and the header of the wiki.
-Each caller attaches an empty element and calls `showDiff(container, { oldName, newName, oldText, newText })`.
-The viewer reads the current bottom of the sticky header through a function.
-List supplies its detail panel even when the panel moves below a row. Review and Timeline use the page.
+History uses `history-model.js` to choose endpoints by document and ancestry.
+`history-reader.js` supplies the comparisons, details and marks for the active selection.
+Git Ribbon draws both readers and handles their scrolling, folding and keyboard controls.
 
 `node --test 'internal/wiki/js/*.test.js'` checks the page without npm.
-Only the agreement test uses `go list -mod=readonly` to locate the released module.
-It checks Unified against the same cases as `memcore review` in [diff-cases.json](../internal/wiki/js/diff-cases.json).
+The test of the two public mounts uses `go list -mod=readonly` to locate the released module.
 
 ## Navigation
 
@@ -157,7 +162,8 @@ The path at the top of each page is a row of crumbs, one for each folder above t
 - On the page of a folder that holds folders, a last crumb `›` opens a tree of those folders only.
 - A click outside the menu closes it.
 
-History beside the crumbs opens the changes to the current level, folder or document. On a history page, the Copy link icon copies the address of the selected version.
+History beside the crumbs opens the changes to the current level, folder or document. In History, Copy link gives the full version address of the active change. For a range it names the active comparison’s right version.
+Without an active change, the link names the document or scope.
 
 In a menu, these keys work:
 - Down and Up move the selection.
@@ -182,7 +188,7 @@ Each heading of a rendered document gets the id `user-content-<slug>`, and an an
 
 Each numbered line of Source has the id `L<n>`, and its number links to `#L<n>`. A text over 10,000 lines has no line ids.
 
-The page resolves a fragment itself. It looks up the heading `user-content-<fragment>`, or else the line `<fragment>` of Source, and scrolls to it. It marks a line that it reaches. Each id of the page itself starts with `memcore.`, which no slug can match. So a fragment never reaches the header, and `#review` reaches a heading Review.
+The page resolves a fragment itself. It looks up the heading `user-content-<fragment>`, or else the line `<fragment>` of Source, and scrolls to it. It marks a line that it reaches. The page reserves `memcore.` for its own ids. No slug can match that prefix. So a fragment never reaches the header, and `#review` reaches a heading Review.
 
 The page resolves the fragment after each render, and on each change of the fragment. A click on a link to the fragment that the address already has also reaches its target.
 
@@ -194,35 +200,64 @@ A change of document view replaces the current browser entry and drops the fragm
 
 For example, open a document from its folder, choose Source, click a line, and choose Rendered. The click on the line added an entry, and Rendered replaced it. So the first Back shows Source, and the second shows the folder.
 
-List, Timeline, Document and Level switches in History stay in the current browser entry. A reload restores the view, scope, selection, tab, child-level choice, visible rows and scroll. The entry also keeps a pin while you remain in the Document timeline. The Document history link in List opens a separate entry. Back restores the scope list and its state.
+In History, **Document** and **Level** switch within the current entry.
+The **Document history** link opens a separate entry. Back returns to the scope and Forward returns to the document.
+Each entry keeps its own selection and reading position.
+
+On reload, History checks the saved ids against fresh metadata.
+It restores a valid range and any version under inspection. It also keeps the scope, child-level choice and Diff or Version view.
+A valid pin stays with the document. The inspector restores its position when the data, baseline and selection still match.
+The browser entry holds no document text.
 
 ### History of changes
 
-Use History beside the crumbs of a level, a folder or a document. It also appears when the page selects one held document and Raw is unavailable. A forgotten or ambiguous path offers a history link for each matching document id. A move keeps the same document id.
+Open History beside the crumbs of a level, folder or document. A held document can have History even when Raw is unavailable.
+For a forgotten or ambiguous path, the page offers a history link for each matching document id.
 
-List opens first and shows each change under the browser's local day and time. A level with child levels offers Include child levels. The list shows 50 rows at first. Show earlier reveals 50 more. A link to an earlier version reveals its row too.
+On a fresh visit, History opens on the newest change. A version link selects that exact version.
+A level offers **Include child levels**. The inspector shows the full list in reverse server order, with local dates and times.
+In a document, parents appear before their children even when their clocks disagree.
+Open the title for the paths, reason, full ids and parent details. The details identify missing parents and later times on first parents.
 
-Choose a row to inspect its Diff or Version. On a narrow screen, the detail opens below that row. The diff uses the first parent. A first version or a forget gives an empty side. When the parent or either body is unavailable, the page names the cause and omits the diff. Version still shows any readable text as source.
+#### Select a range
 
-History gives the shared viewer a pair only when the texts differ. For equal texts it explains what stayed the same.
-Choosing the same row again keeps the comparison. History calls `dispose()` before replacing a preview, reloading the list or leaving the history entry.
-A late reply for an earlier selection cannot replace the current comparison.
+Select a change on the timeline. Hold Shift and select another to include both changes and everything between them.
+**Documents** lists the comparisons. The timeline marks changes to the active document within the range.
+In **Versions**, choose a version to inspect it against its own first parent.
+Choose **All** with the version count to return to the combined comparison and its reading position.
 
-Choose Timeline to put the track above the comparison. In Level, the documents share a local date axis. A move out of the scope leaves its previous path on the row. The comparison names the paths of the versions it uses.
+History groups changes by document id. A move keeps the id. Two documents can use the same path.
+When the changes form one chain through first parents, History compares the first change’s parent with the last change.
+It follows ancestry even when the times suggest a different order.
+If changes compete or the chain has a gap, History explains why each change gets its own comparison against its first parent.
 
-Side by side keeps corresponding lines at the center as you scroll a long diff. In List, scroll the detail panel. In Timeline, scroll the page. For the shared bands and keyboard controls, see [The review page](#the-review-page).
+For example, A edits a note, B edits a script and C moves the note. C names A as its first parent.
+Select A through C. The note compares A’s parent with C, and the script compares B’s parent with B.
+If A and C share a first parent instead, the two changes to the note appear separately.
+The script keeps its comparison.
 
-Level shows 50 document rows at first. Show earlier adds 50 more. Below 720 CSS px in the timeline, path labels sit above their tracks.
+The reader requests only the endpoints it needs. It leaves unknown counts out of the list.
+The first version starts from empty text. A forget supplies empty text on its side.
+A change can return to the same text after intervening edits. The explanation follows the active comparison.
 
-The hollow dot marks the earlier version, and the filled dot marks the selected version. If the earlier version falls outside the scope, its caption gives the path once the wiki reads it. Open a count of overlapping dots to choose by local time and short id. A `!` marks a version whose first parent has a later write time.
+If a version or body has yet to arrive, the page says which side is missing.
+It also explains a purge, invalid UTF-8 or a reply for another document or version.
+A failed request offers a retry. Late replies cannot replace a newer selection.
+**Version** shows the readable right side as source, even for Markdown or when the other side is missing.
+**Diff** returns to the comparison. Both readers use the [same comparison controls](#the-review-page).
 
-Earlier and Later step through changes in time order in Level. Document spaces its changes evenly and places parents before children even when their clocks disagree. Left and Right step in the same order when the timeline has focus. Drag along a track to preview another selection, then release to read its comparison.
+#### Follow a document
 
-Choose Document for the selected document's full timeline. Pin left fixes the earlier side at its current version. While pinned, you can select the versions that descend from it through known parents. Unpin restores the comparison with the first parent. Switching to Level or List clears the pin.
+Choose **Document** for the full history of the active document.
+With one change selected and its first parent known, **Pin left** keeps that parent on the left.
+Select one descendant at a time on the right. A descendant can follow any known parent.
+**Unpin** restores the full list and compares the selected change with its own first parent.
 
-On a direct document or version link, the first switch to Level opens the level of your selected version. Level returns to the same scope on later switches, including a folder where you opened Document. If the current version falls outside that scope, Level restores the last selected change there.
+Changing scope clears the pin. **Level** returns to the starting level or folder.
+If the current version lies outside that scope, History restores the previous valid selection there.
+From a direct document or version link, the first switch to Level uses the selected version’s level.
 
-The selected version's address still reaches it after a move. Open it in a new tab to select that version in List.
+A permanent version link still works after a move. It names one version and carries no range.
 
 The addresses use these forms.
 
@@ -232,31 +267,34 @@ The addresses use these forms.
 
 ## The review page
 
-The review page at `memcore://app/review` shows what `review` prints. A held version is a version of a skill, a script or a conventions file that no accept covers yet. Each held version shows a summary, a link to its document and its notes. When the held body is unavailable, the notes give the cause in place of a comparison. The conflicts, refused objects and undelivered versions follow as text.
+The header links to `memcore://app/review`. It shows `Review (<n>)` when `n` versions wait.
+One GET supplies the count, all held versions and the notices.
+A held version is a head of a skill, script or conventions file that still waits for your accept.
 
-Review compares the accepted text with the held text. Each comparison keeps its own controls for the life of the page.
+Use the tree to choose a version. The reader keeps versions separate even when they share a path or a short id.
+The active version has a summary, notes and a document link when it has a path.
+The notes identify moves, conflicts and changes of the executable flag, even when the texts match.
+The other conflicts, refused objects and undelivered versions follow as text.
 
-A comparison has two buttons, **Side by side** and **Unified**. It opens in Side by side when both texts fit the [limits](#the-limits) and the comparison is at least 720 CSS px wide. Below that width, the comparison shows Unified and disables Side by side. When the width returns, the comparison restores your last choice.
+Review compares the accepted text with the held text. A held forget removes the accepted text.
+Without a readable baseline, the reader shows the whole readable held text and explains why.
+For a removal without a baseline or an unreadable held body, the reader gives the reason alone.
+Invalid UTF-8 makes that side unreadable in the wiki.
 
-Side by side names both versions and shows their lines with their original numbers. Long lines wrap. Signs and bands mark added, removed and changed lines. Marks within replacement lines show the words that differ.
+Click the command to select `memcore accept <version>` for the active version.
+When several versions wait, a second command below the reader names all of them.
+Both commands use full ids. The wiki runs neither. Only you run `memcore accept`, at a terminal.
 
-Scroll the page to move both columns. In a long comparison, they move at different speeds to keep corresponding text at the center of the visible area. A long addition holds the old insertion point at the center while the new lines pass it. A removal holds the point on the new side. Near the ends, both columns let you reach their first and last lines. When both columns fit in the scroll window, the comparison keeps its natural height.
+### Comparison controls
 
-An addition tapers to its insertion point on the old side. A removal tapers to its former position on the new side. A first version has an empty old column, and a held forget has an empty new column.
+Review and History each have one reader with its own scroll area.
+**Split** aligns the texts in two columns. **Unified** shows numbered lines in one column.
+Both views let you unfold unchanged lines and move between changes.
+For a plain unified patch, use `memcore review` or `memcore history --version <id>` at the terminal.
 
-Unified matches the patch from `memcore review`, with up to three lines of context around each change.
-Equal texts give an empty patch. The viewer shows “No differences.” separately.
-
-You can select text in either column. When the browser exposes a Find match as a selection, the viewer keeps it visible during alignment.
-Some browsers only highlight the match.
-
-Click the comparison or reach it with Tab to focus it. In Side by side, Down starts at the first changed block and Up starts at the last. Further presses move one block at a time and stop at either end. The page marks the active block's lines and band and centers the block when there is room. Menu keys, text selection and browser shortcuts keep their usual behaviour.
-
-The header of each page links to Review at `memcore://app/review`. It shows `Review (<n>)` when `n` versions are held. One read request gives the header count and all review entries.
-
-The review entries have no forms or inputs. Their only buttons are Side by side and Unified. The buttons use the texts already loaded and send no request.
-
-Below each change, one click selects the whole `memcore accept <version>` command. With two or more held versions, the page also shows a command at the top that names all of them. The wiki is read-only. Only you run `memcore accept`, at a terminal.
+When the comparison is too narrow or either text exceeds the [limits](#the-limits), the reader disables Split.
+In Split, focus the comparison and press Down or Up to move between changes.
+Where **Rendered** is available, you can read formatted Markdown. Links and images stay inert.
 
 Run `go run ./scripts/wiki-check` for the manual browser check. It serves a disposable store and prints the address and checks.
 
@@ -364,10 +402,10 @@ The page also bounds what a document reaches:
 - The page sets `innerHTML` once, with the output of DOMPurify. In Rendered, Prism runs after the cleaning.
 - Source passes no text through `innerHTML`. Prism gets the raw text, and the page adds the tokens as text.
 - Each token of Prism enters the page as text. No script calls `Prism.highlight` or `Prism.highlightElement`.
-- The viewer adds names and diff lines as literal text. The wiki supplies no annotation or write callbacks. History shows earlier Markdown as source text.
+- The readers treat names and source lines as text. Formatted comparisons never activate links, images or HTML. Version shows Markdown as source. The wiki supplies no write callbacks.
 - The raw text is `text/plain` with `nosniff`, so a browser never renders it as HTML or runs it.
 - The id of a heading starts with `user-content-`, so a heading never takes an id of the page.
-- The [limits](#the-limits) bound Prism at 256 KiB and Side by side at 1 MiB per text. Each allows at most 10,000 lines. One article renders at most 10,000 line spans.
+- The [limits](#the-limits) bound Prism at 256 KiB and Split at 1 MiB per text. Each allows at most 10,000 lines. One article renders at most 10,000 line spans.
 
 ## What stays possible
 

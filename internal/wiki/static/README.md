@@ -27,7 +27,9 @@ DOMPurify removes scripts, handlers and styles from the HTML of a document. It s
 
 ## `vendor/prism.js`
 
-Prism splits the code of a document into tokens. The page calls only `Prism.tokenize`, through `tokens.js`, and writes each token as text.
+Prism splits code into tokens. For documents and the Version view, `tokens.js` calls `Prism.tokenize`.
+For comparisons in Review and History, Git Ribbon calls `Prism.tokenize` in `viewer.js`.
+Both paths add each token as text. Check both when updating Prism.
 
 The page loads Prism with `data-manual`. Without it, Prism highlights each code element with a class `language-<name>` when the page loads. The class may sit on the element or on an element around it. Prism writes that output as HTML.
 
@@ -336,11 +338,18 @@ go list -deps ./cmd/memcore | grep github.com/atmin/git-ribbon
 
 Check each file against the release. Only the viewer and textdiff packages should appear in the dependency list.
 Update the hashes and the links to the tag. Check the licence against `$dir/../LICENSE`.
-Run the comparison checks and follow the printed browser checks for Review and History.
+Check the routes in `server.go`, the stylesheet order in `index.html` and both imports in `wiki.js`.
+Keep `review.js` on `mountComparison` and `history-view.js` on `mountInspector`.
+Check the range and endpoint rules in `history-model.js` and `history-reader.js`.
+The Node test in `internal/wiki/js/ribbon.test.js` loads both exports from the release.
+
+Run the checks below. Use only the temporary store and address that the last command prints.
+Check ordinary pages, Review and History. Stop the server with Ctrl+C.
 
 ```sh
-go test -run '^(TestViewerAssets|TestViewerHashes|TestViewerWiring|TestVendorHashes|TestNoInlineScript|TestReviewPageWritesNothing)$' ./internal/wiki
+go test -run '^(TestViewerAssets|TestViewerHashes|TestViewerWiring|TestVendorHashes|TestWikiTheme|TestNoInlineScript|TestReviewPageWritesNothing|TestHistoryAPI|TestDocument)$' ./internal/wiki
 go test -run '^Test(History|Review|WikiReview|SettingsDiffBytes|ApplySettings|UndoSettings|StoreInitDryRun)' ./internal/commands
+go test ./scripts/wiki-check
 node --test 'internal/wiki/js/*.test.js'
 go run ./scripts/wiki-check
 ```

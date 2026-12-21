@@ -29,8 +29,8 @@ Each document has versions, and the head is the version that no other version re
 | | `reflect` | Runs one reflect pass: your agent, headless, lists your corrections in the new transcripts of the archive, and judges them against memories. Only you run a pass, at a terminal. `--budget <dollars>`, `--model <model>` and `--sessions <n>` limit it. `reflect --list` prints the open corrections, and `reflect --answer <id>` records what happened to one. An agent may run both. See **Reflect** below. |
 | | `export <dir>` | Writes the documents of the store as a tree of files into an empty folder. It writes no index. It refuses a store with a conflict. |
 | | `import <dir>` | Reads a tree of Markdown files into the store, and prints a report. `import --transcripts <dir>` reads a folder in the layout of the transcripts branch into the archive, and writes no document. Only you run it. See [Install](install.md). |
-| yours | `review` | Prints what waits for you: each skill, script and conventions file that is not accepted, with its changed lines, and each conflict. It prints one line when nothing waits. `ui memcore://app/review` shows the same in the wiki, with each diff in colour. |
-| | `accept <version> ...` | Accepts the versions that `review` lists, so `orient` and `show` print them. It takes a version id as `review` prints it, and accepts nothing when it refuses one. |
+| yours | `review` | Prints what waits for you: each skill, script and conventions file that is not accepted, with its changed lines, and each conflict. It prints one line when nothing waits. `ui memcore://app/review` opens [Review](wiki.md#the-review-page) with the held versions and notices. |
+| | `accept <version> ...` | Accepts the versions that `review` lists, so `orient` and `show` print them. Use a full version id or a unique prefix of at least six lower-case hex characters. It accepts nothing when it refuses one. |
 | | `purge <path>@<version>` | Removes the body of a version for good, after you confirm at your terminal. It lists every version that names the body, and keeps the version rows. `purge session:<id>` removes a session from the archive, here and in the bucket. See [Store](store.md) and [Transcripts](transcripts.md). |
 | | `ui` | Opens the wiki in the default browser. See **The wiki** below. |
 | setup | `init [<bucket>]` | Sets up a machine: the store, the voice skill of a new store, and the hooks and the deny rules of Claude Code. It imports the auto-memory of Claude Code. With a bucket, it connects the store to the empty bucket, prints the new root key once, and delivers every row. `--dry-run` rehearses it, and `--undo` removes its changes to the settings. See [Install](install.md). |
@@ -65,7 +65,7 @@ A level includes every kind and topic folder at that level. Use `--recursive` to
 
 Use `--since 7d` to include changes at or after the time seven 24-hour days before the call. The number of days must be positive. The CLI prints times in UTC.
 
-Use `history --version <id>` to open a unified diff by version id. A prefix needs at least six lower-case hex characters and must fit one version in the whole store. See [Store](store.md#history) for how the lists order changes and report missing parents.
+Use `history --version <id>` to print a unified patch against the first parent. A prefix needs at least six lower-case hex characters and must fit one version in the whole store. See [Store](store.md#history) for how the lists order changes and report missing parents. In the [wiki](wiki.md#history-of-changes), you can also compare a range and inspect one version at a time.
 
 **The wiki.** `memcore ui` opens the wiki, a local page that shows the store in the default browser. The resident memcore serves it. It only reads, so it changes no document. `ui --stop` stops the resident memcore, and `ui --install` registers the scheme `memcore`. See [Wiki](wiki.md).
 

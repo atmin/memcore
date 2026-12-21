@@ -7,6 +7,7 @@ memcore is one Go executable, built with `CGO_ENABLED=0`. It holds SQLite inside
 Each part is one package of `internal/`, and `cmd/memcore` holds the entry point.
 
 1. **Commands** (`commands`). The `memcore` command line. Its output, such as the output of `orient`, is plain text that an agent reads. The hidden commands `sync`, `serve` and `hook` live here too.
+   The commands choose the versions, names and notes. Git Ribbon’s `textdiff` package counts changed lines and prints unified patches for history, review and settings previews.
 2. **Store** (`sqlstore`, `store`). `sqlstore` holds the documents as immutable versions in one SQLite file, `memory.db`, with the rows of every machine. `store` holds the rules of the layout: levels, kinds, the frontmatter of a memory, the lines of an index and the posts of a note. See [Store](store.md) and [Layout](layout.md).
 3. **Archive** (`archive`). The transcripts of the agents, trimmed and redacted, in the SQLite file `archive.db`. It holds an FTS5 index of their text, and the state of their sync. See [Transcripts](transcripts.md).
 4. **Sync** (`bucket`, `sealed`, `mailbox`). `bucket` makes the five requests on an S3 bucket or a local folder. `sealed` holds the keys and the sealed objects. `mailbox` delivers, fetches and compacts the rows, and delivers and fetches the transcripts. See [Sync](sync.md).
@@ -15,17 +16,18 @@ Each part is one package of `internal/`, and `cmd/memcore` holds the entry point
 7. **Thinking** (`thinking`). The work that needs judgment: a reflect pass extracts your corrections from a transcript, and judges each one. memcore ships no model. It runs your agent headless for this work, with no tools, no settings and no transcript. Only one file knows the agent, Claude Code, so another agent is one more file. The commands give thinking the text, and thinking imports nothing of them.
 8. **Wiki** (`wiki`). The HTTP server that shows the store in a browser, and its page. The server only reads. It imports nothing of the commands, which give it the data. The page embeds three vendored files, marked, DOMPurify and Prism, pinned by SHA-256.
 
-   The Go package `github.com/atmin/git-ribbon/viewer` embeds the two files of the Git Ribbon viewer.
-   The wiki serves both unchanged from its own origin. The executable runs no Git command and links no Git library.
+   The wiki serves eleven files from `github.com/atmin/git-ribbon/viewer` unchanged from its own origin.
+   Git Ribbon supplies the theme for every page and draws the comparisons, tree, timeline and version list.
+   The executable runs no Git command and links no Git library.
 
-   `nav.js` handles navigation and `tokens.js` handles highlighting.
-   `wiki.js` binds the viewer to the header through `comparison.js`.
-   Review and History choose the texts and call `showDiff`. Git Ribbon handles Side by side and Unified.
+   `wiki.js` loads the page. It uses `nav.js` for navigation and `tokens.js` for highlighting.
+   In `review.js`, one reader shows all held versions from the same response that supplies the header count.
+
+   History reads metadata in one transaction. `history-model.js` groups selected changes by document id and follows first parents.
+   `history-reader.js` reads each requested endpoint separately and checks both ids.
+   `history-view.js` connects the inspector to the controls and saves the selection in the browser entry.
    See [Wiki](wiki.md#the-files-of-the-page).
 
-   History reads a metadata list from the store, then reads each selected version separately. The CLI and wiki share the rows. `history.js` groups rows by the browser's day. `history-view.js` renders the history page and keeps its selection in the browser entry.
-
-   `history-view.js` imports `timeline.js` and `timeline-view.js`. `timeline.js` finds ancestry, comparison pairs and positions on the date axis. `timeline-view.js` draws the tracks and handles keys and pointer gestures.
 9. **UI** (`ui`). The icon of memcore, and the opener that sends a link of the wiki to the default browser.
 
 The three direct dependencies are `modernc.org/sqlite` in pure Go, `github.com/klauspost/compress` and `github.com/atmin/git-ribbon`. The standard library does the rest, including the requests to the bucket and the encryption of an object.

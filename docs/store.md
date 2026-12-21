@@ -128,7 +128,9 @@ With a version, `history` prints its changed lines in unified format against its
 
 Scope lists and the wiki's lists read version and parent metadata and current held state in one read transaction. They read no bodies. A scope sorts by write time descending, then by full version id ascending. Each row gives the two ids, time, action, path, parents and reason. A move gives its endpoints. A merge and a current held head carry marks.
 
-The new lists keep a row when a parent has yet to arrive and mark the gap. A diff in the wiki requires both sides to be available. The readable version stays available when its parent or its parent's body is unavailable.
+Scope lists and wiki lists keep the row and mark the gap when a parent has yet to arrive. The wiki identifies each missing parent. It also reports a known first parent whose write time falls after the child’s, even outside the scope.
+
+[History in the wiki](wiki.md#history-of-changes) reads each requested version separately. It checks the document and version ids before comparing the texts. You can still read a version when its first parent or the parent’s body is unavailable.
 
 The scope command shortens ids to 12 hex characters when the prefix is unique across the store. A collision uses the full id. A row with a missing parent keeps the full version and parent ids. The scope command logs one event with no paths. The `--version` form logs the path of its selected version when it has a path in the tree.
 
@@ -177,9 +179,11 @@ An accept is a row of the table `accept`: the version id, the machine and the ti
 
 It prints one line when nothing waits.
 
+[Review in the wiki](wiki.md#the-review-page) uses the same held heads and accepted versions. The wiki checks both texts for valid UTF-8 before sending them as JSON. The CLI keeps the original bytes.
+
 ### `accept`
 
-`accept <version> [<version> ...]` takes the version ids that `review` prints, or their first 6 characters or more. So an accept covers exactly the content that the person read. A write after the review is a new version, and it stays unaccepted.
+`accept <version> [<version> ...]` takes full version ids or unique prefixes of at least six characters. A prefix must identify one version in the whole store. The wiki gives the full ids in both the individual command and the command for all held versions. So an accept covers exactly the content that the person read. A write after the review is a new version, and it stays unaccepted.
 
 `accept` accepts nothing when it refuses one version: an unknown one, one that fits two or more versions, or one of a kind that needs no accept. Only the person runs it. An agent that runs it gets an error.
 
