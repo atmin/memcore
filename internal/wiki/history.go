@@ -35,17 +35,19 @@ type History struct {
 
 // HistoryRow is one change in the CLI and wiki lists. It carries no body or session.
 type HistoryRow struct {
-	VersionID     string    `json:"version_id"`
-	DocID         string    `json:"doc_id"`
-	Time          time.Time `json:"time"`
-	Action        string    `json:"action"`
-	Path          string    `json:"path"`
-	From          []string  `json:"from,omitempty"`
-	Executable    *bool     `json:"executable,omitempty"`
-	Parents       []string  `json:"parents"`
-	Reason        string    `json:"reason,omitempty"`
-	Held          bool      `json:"held"`
-	MissingParent bool      `json:"missing_parent,omitempty"`
+	MissingParentIDs []string  `json:"missing_parent_ids,omitempty"`
+	ClockDiscrepancy bool      `json:"clock_discrepancy,omitempty"`
+	VersionID        string    `json:"version_id"`
+	DocID            string    `json:"doc_id"`
+	Time             time.Time `json:"time"`
+	Action           string    `json:"action"`
+	Path             string    `json:"path"`
+	From             []string  `json:"from,omitempty"`
+	Executable       *bool     `json:"executable,omitempty"`
+	Parents          []string  `json:"parents"`
+	Reason           string    `json:"reason,omitempty"`
+	Held             bool      `json:"held"`
+	MissingParent    bool      `json:"missing_parent,omitempty"`
 }
 
 // HistoryVersion is the detail of one version. A readable body has Text, even when it is empty.

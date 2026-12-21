@@ -547,6 +547,7 @@ func TestWikiHistory(t *testing.T) {
 		want       []string
 	}{
 		{"scope=work", true, []string{first.ID, move.ID}},
+		{"scope=elsewhere", true, []string{forgot.ID, move.ID}},
 		{"scope=work&recursive=1", true, append(sortedIDs(first.ID, child.ID), move.ID)},
 		{"scope=work%2Fmemories", false, []string{first.ID, move.ID}},
 		{"path=" + url.QueryEscape(original), false, []string{first.ID}},
@@ -563,6 +564,12 @@ func TestWikiHistory(t *testing.T) {
 			ids = append(ids, row.VersionID)
 			if row.VersionID == move.ID && !slices.Equal(row.From, []string{original}) {
 				t.Errorf("%s has move sources %v, want %s", tt.query, row.From, original)
+			}
+			if row.VersionID == move.ID && !row.ClockDiscrepancy {
+				t.Errorf("missing discrepancy for %s", tt.query)
+			}
+			if row.VersionID == gap.ID && !slices.Equal(row.MissingParentIDs, gap.Parents) {
+				t.Errorf("wrong missing parents for %s", tt.query)
 			}
 			if row.Held != (row.VersionID == held.ID || row.VersionID == gap.ID) || row.MissingParent != (row.VersionID == gap.ID) {
 				t.Errorf("%s has incorrect held or missing-parent state for %+v", tt.query, row)

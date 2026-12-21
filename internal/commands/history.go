@@ -281,13 +281,16 @@ func historyRows(list sqlstore.HistoryList) []wiki.HistoryRow {
 			VersionID: v.ID, DocID: v.Doc, Time: time.Unix(0, v.Time).UTC(), Path: versionPath(v),
 			Parents: historyParents(v), Reason: v.Reason, Held: list.Held[v.ID],
 		}
-		r.MissingParent = slices.ContainsFunc(v.Parents, func(id string) bool {
-			_, ok := list.Parents[id]
-			return !ok
-		})
+		for _, id := range v.Parents {
+			if _, ok := list.Parents[id]; !ok {
+				r.MissingParentIDs = append(r.MissingParentIDs, id)
+			}
+		}
+		r.MissingParent = len(r.MissingParentIDs) > 0
 		var parent sqlstore.Version
 		if len(v.Parents) > 0 {
 			parent = list.Parents[v.Parents[0]]
+			r.ClockDiscrepancy = parent.ID != "" && parent.Time > v.Time
 			if parent.ID != "" && !v.Forgotten && !parent.Forgotten {
 				if from := versionPath(parent); from != r.Path {
 					r.From = []string{from}

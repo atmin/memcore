@@ -393,7 +393,7 @@ func TestDocument(t *testing.T) {
 		}
 	}
 	// A browser runs a module script only with the type of JavaScript.
-	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js", "/-/static/review.js", "/-/static/comparison.js", "/-/static/history.js", "/-/static/history-view.js", "/-/static/timeline.js", "/-/static/timeline-view.js"} {
+	for _, f := range []string{"/-/static/wiki.js", "/-/static/nav.js", "/-/static/tokens.js", "/-/static/review.js", "/-/static/comparison.js", "/-/static/history-model.js", "/-/static/history.js", "/-/static/history-view.js", "/-/static/timeline.js", "/-/static/timeline-view.js"} {
 		w := get(t, s, f)
 		if w.Code != http.StatusOK {
 			t.Errorf("%s got %d, want 200", f, w.Code)
@@ -613,7 +613,7 @@ func TestHistoryAPI(t *testing.T) {
 	text := "<script>alert(1)</script>\n"
 	var queries []HistoryQuery
 	s := testServer(fakeBackend{
-		history:  History{Rows: []HistoryRow{{VersionID: id, DocID: doc, Path: p, Parents: []string{}, Action: "first version"}}, CanRecurse: true},
+		history:  History{Rows: []HistoryRow{{VersionID: id, DocID: doc, Path: p, Parents: []string{"known", "absent"}, MissingParent: true, MissingParentIDs: []string{"absent"}, ClockDiscrepancy: true, Action: "change"}}, CanRecurse: true},
 		queries:  &queries,
 		versions: map[string]HistoryVersion{id: {VersionID: id, DocID: doc, Path: p, Parents: []string{}, State: "readable", Text: &text}},
 	})
@@ -635,6 +635,9 @@ func TestHistoryAPI(t *testing.T) {
 		var got History
 		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 			t.Fatal(err)
+		}
+		if !strings.Contains(w.Body.String(), `"missing_parent_ids":["absent"]`) || !strings.Contains(w.Body.String(), `"clock_discrepancy":true`) {
+			t.Error(w.Body.String())
 		}
 		if !got.CanRecurse || len(got.Rows) != 1 || got.Rows[0].Path != p || got.Rows[0].VersionID != id || strings.Contains(w.Body.String(), `"text":`) {
 			t.Errorf("the metadata answer is %s", w.Body)

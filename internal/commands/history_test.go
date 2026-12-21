@@ -364,7 +364,7 @@ func TestHistoryScope(t *testing.T) {
 func TestHistoryRowsUseFirstParent(t *testing.T) {
 	first := sqlstore.Version{ID: "first", Fields: sqlstore.Fields{Kind: "script", Name: "check"}}
 	second := sqlstore.Version{ID: "second", Fields: sqlstore.Fields{Kind: "script", Name: "other", Exec: true}}
-	merge := sqlstore.Version{ID: "merge", Fields: sqlstore.Fields{Kind: first.Kind, Name: first.Name, Parents: []string{first.ID, second.ID}}}
+	merge := sqlstore.Version{ID: strings.Repeat("a", 64), Fields: sqlstore.Fields{Doc: strings.Repeat("d", 32), Kind: first.Kind, Name: first.Name, Parents: []string{first.ID, second.ID}}}
 	list := sqlstore.HistoryList{
 		Versions: []sqlstore.Version{merge, first},
 		Parents:  map[string]sqlstore.Version{first.ID: first, second.ID: second},
@@ -379,7 +379,30 @@ func TestHistoryRowsUseFirstParent(t *testing.T) {
 	}
 	wantIn(t, "the first version as JSON", string(line), `"parents":[]`)
 
+	first.Time = 1
+	first.Level = "outside"
+	list.Parents[first.ID] = first
+	list.Versions = []sqlstore.Version{merge}
 	delete(list.Parents, second.ID)
+	r := historyRows(list)[0]
+	if !r.ClockDiscrepancy || !slices.Equal(r.From, []string{"outside/bin/check"}) || !slices.Equal(r.MissingParentIDs, []string{second.ID}) {
+		t.Errorf("%+v", r)
+	}
+	checkLine := func(action string) {
+		t.Helper()
+		var out strings.Builder
+		want := merge.ID + " 1970-01-01T00:00:00Z " + action + ", merge, missing parent, doc:dddddddddddd, parents first, second\n"
+		if err := printScopeHistory(&out, historyRows(list), sqlstore.HistoryIDCollisions{}); err != nil || out.String() != want {
+			t.Errorf("%v: got %q, want %q", err, out.String(), want)
+		}
+	}
+	checkLine("move from \"outside/bin/check\" to \"bin/check\"")
+	delete(list.Parents, first.ID)
+	checkLine("change \"bin/check\"")
+	r = historyRows(list)[0]
+	if r.ClockDiscrepancy || !slices.Equal(r.MissingParentIDs, merge.Parents) {
+		t.Errorf("%+v", r)
+	}
 	if r := historyRows(list)[0]; !r.MissingParent || !slices.Equal(r.Parents, merge.Parents) {
 		t.Errorf("the merge row is %+v, want the missing-parent mark and both parent ids", r)
 	}

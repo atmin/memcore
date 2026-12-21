@@ -147,7 +147,7 @@ func TestNoInlineScript(t *testing.T) {
 	// The comparison and the source views must keep the given text literal.
 	unsafeSinks := []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"}
 	stringTimer := regexp.MustCompile(`\b(setTimeout|setInterval|setImmediate)\s*\(\s*["'\x60]`)
-	for _, name := range []string{"tokens.js", "review.js", "comparison.js", "viewer.js", "ribbon-reader.js", "ribbon-markdown.js", "ribbon-comparison.js", "ribbon-history.js", "ribbon-inspector.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
+	for _, name := range []string{"tokens.js", "review.js", "comparison.js", "viewer.js", "ribbon-reader.js", "ribbon-markdown.js", "ribbon-comparison.js", "ribbon-history.js", "ribbon-inspector.js", "history-model.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
 		module := []byte(pageFile(t, name))
 		for _, bad := range unsafeSinks {
 			if strings.Contains(string(module), bad) {
@@ -157,7 +157,7 @@ func TestNoInlineScript(t *testing.T) {
 		if loc := stringTimer.Find(module); loc != nil {
 			t.Errorf("%s holds %q", name, loc)
 		}
-		if name != "history.js" && name != "timeline.js" && name != "tokens.js" {
+		if name != "history-model.js" && name != "history.js" && name != "timeline.js" && name != "tokens.js" {
 			continue
 		}
 		if regexp.MustCompile(`\b(document|window)\.\w|createElement`).Match(module) {
