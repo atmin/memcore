@@ -1,14 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"
      viewBox="0 0 16 16" shape-rendering="crispEdges">
   <style>
-    .background { fill: #fff; }
     .letters { fill: #000; }
     @media (prefers-color-scheme: dark) {
-      .background { fill: #000; }
       .letters { fill: #fff; }
     }
   </style>
-  <path class="background" d="M0 0h16v16H0z"/>
   <path class="letters" d="M0 3h1v1H0z
     M4 3h1v1H4z
     M6 3h4v1H6z

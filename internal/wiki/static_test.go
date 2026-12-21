@@ -190,7 +190,7 @@ func TestLinksKeepScheme(t *testing.T) {
 	for _, want := range []string{
 		`const canonical = schemeHref(a.getAttribute("href"), location.href);`,
 		`el("a", { class: "gr-link", href: schemeOf(line.path) }, line.name)`,
-		`el("a", { class: "gr-link", href: schemeOf(node.path), tabindex: "-1" }, node.name)`,
+		`el("a", { class: "gr-link", href: schemeOf(node.path), tabindex: "-1" }, icon, node.name)`,
 		`el("a", { class: "gr-result", "aria-current": String(i === index), href: schemeOf(m.path), tabindex: "-1" }, ...kids)`,
 		`el("a", { class: "mono gr-link", href: schemeOf(h.path) }, h.path)`,
 		`document.addEventListener("click", follow);`,
@@ -215,8 +215,8 @@ func TestLinksKeepScheme(t *testing.T) {
 		`<a class="brand gr-link" href="memcore:///">`,
 		`<nav id="memcore.crumbs" class="crumbs" aria-label="Path"></nav>
   <a id="memcore.permalink" class="permalink gr-link" href="memcore:///" aria-label="Copy link">`,
-		`<a id="memcore.review" class="review gr-link" href="memcore://app/review">`,
-		`<a class="search gr-link" href="memcore://app/search">`,
+		`<a id="memcore.review" class="review gr-link" href="memcore://app/review" aria-label="Review"`,
+		`<a id="memcore.search" class="search gr-link" href="memcore://app/search" aria-label="Search"`,
 	} {
 		if !strings.Contains(string(page), want) {
 			t.Errorf("index.html holds no %s", want)
@@ -328,9 +328,8 @@ func TestHistoryHeaderStyles(t *testing.T) {
 	if _, ok := cssRule(t, ".history-page"); !ok {
 		t.Error("place History under the header")
 	}
-	crumbs, ok := cssRule(t, ".bar .crumbs")
-	if !ok || !regexp.MustCompile(`max-height:\s*44px`).MatchString(crumbs) || !regexp.MustCompile(`overflow:\s*auto`).MatchString(crumbs) {
-		t.Errorf("history breadcrumbs do not scroll within the header: %s", crumbs)
+	if rule, _ := cssRule(t, ".bar .crumbs"); !strings.Contains(rule, "min-width: 0") {
+		t.Error("let the path shrink to keep the copy action visible")
 	}
 	css, err := static.ReadFile("static/wiki.css")
 	if err != nil {
@@ -343,6 +342,36 @@ func TestHistoryHeaderStyles(t *testing.T) {
 	review, ok := cssRule(t, ".review")
 	if !ok || !regexp.MustCompile(`white-space:\s*nowrap`).MatchString(review) {
 		t.Errorf("Review and its count can wrap: %s", review)
+	}
+}
+
+func TestFullWidthMetadata(t *testing.T) {
+	rule, _ := cssRule(t, ".doc .frontmatter th")
+	if !strings.Contains(rule, "11ch") || strings.Contains(rule, "nowrap") {
+		t.Error("keep description on one line and let longer names wrap")
+	}
+}
+
+func TestHistoryHeaderActions(t *testing.T) {
+	page := get(t, testServer(fakeBackend{}), "/").Body.String()
+	for _, name := range []string{"history", "review", "search"} {
+		start := strings.Index(page, `id="memcore.`+name+`"`)
+		if start < 0 {
+			t.Fatalf("the header lacks %s", name)
+		}
+		action, _, _ := strings.Cut(page[start:], "</a>")
+		if !strings.Contains(action, "<svg") || !strings.Contains(action, "aria-label=") {
+			t.Errorf("%s needs an icon and an accessible name", name)
+		}
+	}
+	js := pageFile(t, "wiki.js")
+	for _, want := range []string{`"aria-current", "page"`, `"memcore.count"`, `"Parent folders"`, `"aria-label", m.path + " (folder)"`, `"Document views"`, `"File actions"`} {
+		if !strings.Contains(js, want) {
+			t.Errorf("wiki.js lacks %s", want)
+		}
+	}
+	if strings.Contains(pageFile(t, "icon.svg"), "background") {
+		t.Error("the logo needs a transparent background")
 	}
 }
 

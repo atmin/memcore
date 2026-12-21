@@ -6,7 +6,7 @@ export function mountReview({ el, main, mountComparison, prism }, { waiting, not
   const active = el("section", { class: "review-target", "aria-live": "polite" });
   const slot = el("div", { class: "review-reader" });
   if (waiting.length) {
-    main.append(el("p", {}, "Only you run accept, at a terminal."), active, slot);
+    main.append(el("p", { class: "review-instruction muted" }, "Only you run accept, at a terminal."), active, slot);
     if (waiting.length > 1) main.append(el("p", {}, "Accept all ", command(waiting.map((w) => w.version_id))));
   } else if (!notices.length) {
     main.append(el("p", { class: "gr-notice" }, "Nothing waits for a review."));
@@ -17,7 +17,8 @@ export function mountReview({ el, main, mountComparison, prism }, { waiting, not
   const versions = new Map();
   const items = waiting.map((w) => {
     versions.set(w.version_id, w);
-    const item = { id: w.version_id, path: w.path || "Version " + w.version, note: [w.header, ...w.notes].join("\n") };
+    const notes = w.diff ? w.notes : w.notes.slice(0, -1);
+    const item = { id: w.version_id, path: w.path || "Version " + w.version, note: [w.header, ...notes].join("\n") };
     if (w.previous_path && w.previous_path !== w.path) item.previousPath = w.previous_path;
     if (!w.diff) item.reason = w.notes.at(-1) || "The text is unavailable.";
     return item;
@@ -32,8 +33,6 @@ export function mountReview({ el, main, mountComparison, prism }, { waiting, not
     active.replaceChildren();
     const w = versions.get(id);
     if (!w) return;
-    active.append(el("h2", {}, w.header));
-    for (const note of w.notes) active.append(el("p", { class: "gr-notice" }, note));
     if (w.path) active.append(el("a", { class: "gr-link", href: schemeOf(w.path) }, w.path), " ");
     active.append(command([id]));
   }

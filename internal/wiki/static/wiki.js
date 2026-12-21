@@ -3,7 +3,7 @@
 // DOMPurify cleans the result. Any other document, such as a script, shows as plain text. The Content Security
 // Policy of the server stops any script that passes the cleaning. The page is a module script: it runs after the
 // vendored scripts with defer, and nav.js holds its pure functions.
-import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows } from "./nav.js";
+import { pathCrumbs, pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, finderRows } from "./nav.js";
 import { mountInspector } from "./ribbon-inspector.js";
 import { mountComparison } from "./ribbon-comparison.js";
 import { mountReview } from "./review.js";
@@ -293,7 +293,7 @@ import { mountHistory, readHistory } from "./history-view.js";
       return;
     }
     closeMenu(false);
-    const box = el("div", { class: "menu", role: "tree", tabindex: "-1", "aria-label": anchor.textContent });
+    const box = el("div", { class: "menu", role: "tree", tabindex: "-1", "aria-label": anchor.getAttribute("aria-label") || anchor.textContent });
     const r = anchor.getBoundingClientRect();
     box.style.left = Math.max(0, Math.min(r.left, window.innerWidth - 320)) + "px";
     box.style.top = r.bottom + 4 + "px";
@@ -317,12 +317,12 @@ import { mountHistory, readHistory } from "./history-view.js";
       }
     };
     const toggle = async (node) => {
-      if (state.open.has(node.path)) {
-        state.open.delete(node.path);
+      if (state.open.has(node)) {
+        state.open.delete(node);
         render();
         return;
       }
-      state.open.add(node.path);
+      state.open.add(node);
       if (!node.children) {
         render();
         await loadChildren(node);
@@ -331,7 +331,7 @@ import { mountHistory, readHistory } from "./history-view.js";
     };
     const rowOf = (row, i) => {
       const { node, depth } = row;
-      const isOpen = node.folder && state.open.has(node.path);
+      const isOpen = node.folder && state.open.has(node);
       const attrs = { class: "row gr-result", role: "treeitem", id: "memcore.tree-row-" + rowIds++, "aria-level": String(depth + 1), "aria-current": String(i === state.index), "aria-selected": String(i === state.index) };
       if (node.folder) attrs["aria-expanded"] = String(isOpen);
       if (node.error) attrs.class += " muted";
@@ -343,7 +343,8 @@ import { mountHistory, readHistory } from "./history-view.js";
           toggle(node);
         });
       }
-      const name = node.error ? el("span", {}, node.name) : el("a", { class: "gr-link", href: schemeOf(node.path), tabindex: "-1" }, node.name);
+      const icon = pathIcon(node.folder || node.self);
+      const name = node.error ? el("span", {}, node.name) : el("a", { class: "gr-link", href: schemeOf(node.path), tabindex: "-1" }, icon, node.name);
       const line = el("div", attrs, twisty, name);
       line.style.paddingLeft = 6 + depth * 16 + "px";
       if (node.folder && isOpen && node.loading) line.append(el("span", { class: "muted" }, " Loading."));
@@ -377,7 +378,7 @@ import { mountHistory, readHistory } from "./history-view.js";
         if (node && !node.error) location.assign(hrefOf(node.path));
         return;
       }
-      if (act.open || act.close) toggle(node);
+      if (act.open !== undefined || act.close !== undefined) toggle(node);
       else render();
     });
 
@@ -385,16 +386,14 @@ import { mountHistory, readHistory } from "./history-view.js";
     if (menu && menu.box === box) render();
   }
 
-  // crumbButton returns a crumb that opens a tree of the folder p: its first row opens the page of the folder, and
-  // the lines of the folder follow.
-  function crumbButton(text, p) {
-    const b = el("button", { type: "button", class: "crumb gr-action", "aria-haspopup": "tree", "aria-expanded": "false" }, text);
-    const load = async () => {
-      const self = { path: p, name: p ? p.split("/").pop() + "/" : "~", self: true };
-      const { page, error } = await loadPage(p);
-      if (error) return [self, { path: p + "/", name: error, error: true }];
-      return [self, ...nodesOf(page.lines)];
-    };
+  function pathIcon(folder) {
+    const template = document.getElementById(folder ? "memcore.folder" : "memcore.file");
+    return template.content.cloneNode(true);
+  }
+
+  function menuButton(text, load, name, extra = "") {
+    const b = el("button", { type: "button", class: "crumb gr-action" + extra,
+      "aria-haspopup": "tree", "aria-expanded": "false", "aria-label": name, title: name }, text);
     b.addEventListener("click", () => openMenu(b, load));
     b.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown" && !menu) {
@@ -405,26 +404,38 @@ import { mountHistory, readHistory } from "./history-view.js";
     return b;
   }
 
-  // crumbs shows the path as a crumb for each folder above it, and the name of a document as text.
+  function crumbButton({ name, path }) {
+    return menuButton(name, async () => {
+      const self = { path, name: path ? name + "/" : "~", self: true };
+      const { page, error } = await loadPage(path);
+      if (error) return [self, { path: path + "/", name: error, error: true }];
+      return [self, ...nodesOf(page.lines)];
+    }, name);
+  }
+
   function crumbs(p, isDocument) {
     closeMenu(false);
     const nav = document.getElementById("memcore.crumbs");
-    nav.replaceChildren(crumbButton("~", ""));
-    const parts = p ? p.split("/") : [];
-    parts.forEach((part, i) => {
-      const sub = parts.slice(0, i + 1).join("/");
-      nav.append(el("span", { class: "sep" }, "/"), isDocument && i === parts.length - 1 ? el("span", { class: "leaf" }, part) : crumbButton(part, sub));
-    });
+    const route = historyRoute(location.pathname);
+    if (route) historyCrumb(historyOf(route.kind, route.value), true);
+    const parts = pathCrumbs(p);
+    const current = parts.pop();
+    const separator = () => el("span", { class: "sep", "aria-hidden": "true" }, "/");
+    nav.replaceChildren();
+    if (parts.length) {
+      const parents = el("span", { class: "parents" });
+      for (const part of parts) parents.append(crumbButton(part), separator());
+      const folders = () => parts.map((part) => ({ ...part, folder: true }));
+      nav.append(parents, menuButton("…", folders, "Parent folders", " collapsed"));
+    }
+    if (!isDocument) nav.append(crumbButton(current));
+    else if (route) nav.append(el("a", { class: "leaf gr-link", href: schemeOf(p), title: p }, current.name));
+    else nav.append(el("span", { class: "leaf", title: p }, current.name));
   }
 
-  // moreCrumb adds a last crumb › to the folder page, when its lines hold a folder. It opens a tree of those
-  // folders only.
   function moreCrumb(page) {
     const folders = nodesOf(page.lines).filter((n) => n.folder);
-    if (!folders.length) return;
-    const b = el("button", { type: "button", class: "crumb more gr-action", "aria-haspopup": "tree", "aria-expanded": "false", "aria-label": "Folders below" }, "›");
-    b.addEventListener("click", () => openMenu(b, async () => folders));
-    document.getElementById("memcore.crumbs").append(b);
+    if (folders.length) document.getElementById("memcore.crumbs").append(menuButton("›", () => folders, "Folders below", " more"));
   }
 
   // isMac reports whether the page runs on macOS or iOS, where Cmd+K opens the box. Other systems use Ctrl+K.
@@ -475,7 +486,7 @@ import { mountHistory, readHistory } from "./history-view.js";
     closeMenu(false);
     const input = el("input", { type: "text", class: "finder-input gr-search", placeholder: "Go to a document or a folder", "aria-label": "Go to a document or a folder", autocomplete: "off", spellcheck: "false", role: "combobox", "aria-expanded": "true", "aria-controls": "memcore.finder-list", "aria-autocomplete": "list" });
     const list = el("ul", { id: "memcore.finder-list", class: "finder-list gr-list", role: "listbox", "aria-label": "Paths" });
-    const note = el("p", { class: "finder-note muted gr-notice" });
+    const note = el("p", { class: "finder-note muted", role: "status" });
     const box = el("div", { class: "finder", role: "dialog", "aria-modal": "true", "aria-label": "Go to" }, input, note, list);
     const back = el("div", { class: "finder-back" }, box);
     finder = { back, input, before: document.activeElement };
@@ -506,7 +517,7 @@ import { mountHistory, readHistory } from "./history-view.js";
         return;
       }
       if (!q.trim()) {
-        note.textContent = "Type words of a document, or letters of a path in order, such as wux for notes/ideas/wiki-ux.md.";
+        note.textContent = "Type words from a document or letters from its path.";
         return;
       }
       if (paths === null) {
@@ -518,12 +529,13 @@ import { mountHistory, readHistory } from "./history-view.js";
       index = at >= 0 ? at : Math.min(index, Math.max(0, matches.length - 1));
       note.textContent = matches.length ? "" : "No match";
       list.append(...matches.map((m, i) => {
-        // A row of text shows the path, and the text of the hit below it.
-        const kids = m.kind === "text"
-          ? [el("span", { class: "finder-path" }, markedPath(m.path, m.positions)), el("span", { class: "finder-text muted" }, m.text)]
-          : [markedPath(m.path, m.positions), m.folder ? "/" : ""];
+        const path = el("span", { class: "finder-path" }, markedPath(m.path, m.positions));
+        const kids = [pathIcon(m.folder), path];
+        if (m.kind === "text") kids.push(el("span", { class: "finder-text muted" }, m.text));
         const a = el("a", { class: "gr-result", "aria-current": String(i === index), href: schemeOf(m.path), tabindex: "-1" }, ...kids);
-        return el("li", { id: "memcore.finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
+        const option = el("li", { id: "memcore.finder-row-" + i, role: "option", "aria-selected": String(i === index) }, a);
+        if (m.folder) option.setAttribute("aria-label", m.path + " (folder)");
+        return option;
       }));
       const sel = list.children[index];
       if (sel) {
@@ -667,8 +679,11 @@ import { mountHistory, readHistory } from "./history-view.js";
     main.replaceChildren(el("p", { class: "gr-notice" }, text));
   }
 
-  function historyCrumb(href) {
-    document.getElementById("memcore.crumbs").append(el("a", { class: "history-crumb gr-link", href }, "History"));
+  function historyCrumb(href, active = false) {
+    const link = document.getElementById("memcore.history");
+    link.href = href;
+    link.hidden = false;
+    if (active) link.setAttribute("aria-current", "page");
   }
 
   function loadPathHistory(p) {
@@ -732,15 +747,17 @@ import { mountHistory, readHistory } from "./history-view.js";
       return;
     }
     const bar = el("div", { class: "docbar gr-nav" });
-    if (isMarkdown(p)) bar.append(viewButton("Rendered", "rendered", view), viewButton("Source", "source", view));
+    const views = el("div", { class: "views", role: "group", "aria-label": "Document views" });
+    if (isMarkdown(p)) views.append(viewButton("Rendered", "rendered", view), viewButton("Source", "source", view));
     const body = view === "source" ? sourceView(p, page.raw) : renderDocument(page.text || "");
-    if (view === "source") bar.append(wrapButton(body));
+    if (view === "source") views.append(wrapButton(body));
     // Raw and Download read the document at the time of the click. Copy gives the raw text of the kept answer.
-    bar.append(
+    if (views.childElementCount) bar.append(views);
+    bar.append(el("div", { class: "file-actions", role: "group", "aria-label": "File actions" },
       el("a", { class: "gr-link", href: rawOf(p) }, "Raw"),
       el("a", { class: "gr-link", href: httpHref(rawOf(p)), download: p.slice(p.lastIndexOf("/") + 1) }, "Download"),
       copyButton(page.raw, "The copy failed: select the text in Source, and copy it with the keys.")
-    );
+    ));
     main.replaceChildren(bar, body);
     if (current.historyMatches) appendHistoryMatches(current.historyMatches);
     reveal();
@@ -858,7 +875,7 @@ import { mountHistory, readHistory } from "./history-view.js";
   pages.review = async function () {
     document.title = "Review - memcore";
     permalink("memcore://app/review");
-    const head = el("h1", {}, "Review");
+    const head = el("h1", { class: "review-heading" }, "Review");
     main.replaceChildren(head, el("p", { class: "gr-notice" }, "Loading."));
     const { review, error } = await loadReview();
     if (error) {
@@ -872,12 +889,12 @@ import { mountHistory, readHistory } from "./history-view.js";
     });
   };
 
-  // reviewCount writes the count of held versions into the link of the header: Review (<n>) when one or more are
-  // held. A failed fetch leaves Review.
   async function reviewCount() {
     const { review } = await loadReview();
-    const n = review ? review.waiting.length : 0;
-    if (n > 0) document.getElementById("memcore.review").textContent = `Review (${n})`;
+    const n = review?.waiting.length;
+    if (!n) return;
+    document.getElementById("memcore.count").textContent = String(n);
+    document.getElementById("memcore.review").setAttribute("aria-label", "Review (" + n + ")");
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -900,7 +917,10 @@ import { mountHistory, readHistory } from "./history-view.js";
       const name = p.slice(2);
       crumbs("", false);
       permalink("memcore://app/" + name);
-      if (pages[name]) pages[name]();
+      if (name === "review" || name === "search") {
+        document.getElementById("memcore." + name).setAttribute("aria-current", "page");
+        pages[name]();
+      }
       else fail(`No page at memcore://app/${name}.`);
       return;
     }

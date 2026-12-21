@@ -12,6 +12,18 @@ export function pathOf(pathname) {
   return p.replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
+// A narrow header lists the same ancestors in one menu.
+export function pathCrumbs(path) {
+  const parts = [{ name: "~", path: "" }];
+  if (path) {
+    for (const name of path.split("/")) {
+      const parent = parts.at(-1).path;
+      parts.push({ name, path: parent ? parent + "/" + name : name });
+    }
+  }
+  return parts;
+}
+
 // hrefOf returns the HTTP address of a path of the store.
 export const hrefOf = (p) => "/" + p.split("/").map(encodeURIComponent).join("/");
 
@@ -70,12 +82,12 @@ export function viewOf(search, markdown, hasRaw) {
 }
 
 // visibleRows flattens a tree into the rows on screen, each with its depth. A node is { path, name, folder,
-// children }, and children is undefined until the folder loads. The set open holds the path of each open folder,
+// children }, and children is undefined until the folder loads. The set open holds each open folder node,
 // and the rows of an open folder follow it, one level deeper.
 export function visibleRows(tree, open, depth = 0, out = []) {
   for (const node of tree) {
     out.push({ node, depth });
-    if (node.folder && open.has(node.path) && node.children) visibleRows(node.children, open, depth + 1, out);
+    if (node.folder && open.has(node) && node.children) visibleRows(node.children, open, depth + 1, out);
   }
   return out;
 }
@@ -88,7 +100,7 @@ export function treeKey(rows, index, key, open) {
   const row = rows[index];
   if (!row) return null;
   const folder = row.node.folder && !row.node.error;
-  const isOpen = folder && open.has(row.node.path);
+  const isOpen = folder && open.has(row.node);
   switch (key) {
     case "ArrowDown":
       return { index: Math.min(index + 1, rows.length - 1) };

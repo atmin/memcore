@@ -38,7 +38,15 @@ for (const count of [1, 3]) {
     for (const w of waiting) {
       options.onItem(w.version_id);
       assert.ok(text(main).includes("memcore accept " + w.version_id));
-      assert.ok(text(main).includes("<img>") && text(main).includes("<script>"));
+      const item = source.items.find((i) => i.id === w.version_id);
+      const summary = [item.note, item.reason, text(main)].join("");
+      for (const fragment of ["<img>", "<script>"]) {
+        assert.equal(summary.split(fragment).length, 2);
+        assert.ok(!text(main).includes(fragment));
+      }
+      const target = main.kids.find((e) => e.tag === "section");
+      const link = target.kids.find((e) => e.tag === "a");
+      assert.equal(link?.attrs.href, w.path ? "memcore:///bin/%3Ca%3E" : undefined);
       if (!w.diff) {
         assert.ok(source.items.at(-1).reason);
         assert.ok(!text(main).includes("bin/<a>"));

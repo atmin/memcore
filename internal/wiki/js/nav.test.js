@@ -1,7 +1,7 @@
 // The tests of the pure functions of the page. node --test runs them, with no npm and no package.json.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows, acceptLine } from "../static/nav.js";
+import { pathCrumbs, pathOf, hrefOf, schemeOf, rawOf, httpHref, schemeHref, headingSlugs, fragmentTarget, isMarkdown, viewOf, visibleRows, treeKey, reselect, fuzzyScore, fuzzyRank, strongPath, finderRows, acceptLine } from "../static/nav.js";
 
 test("pathOf", () => {
   const cases = [
@@ -129,20 +129,32 @@ function sampleTree() {
 const shape = (rows) => rows.map((r) => `${r.depth}:${r.node.path}`);
 
 test("visibleRows", () => {
+  const tree = sampleTree();
+  const [a, , lazy] = tree, [b] = a.children;
   const cases = [
     ["a closed folder", [], ["0:a", "0:z.md", "0:c"]],
-    ["an open folder", ["a"], ["0:a", "1:a/b", "1:a/x.md", "0:z.md", "0:c"]],
-    ["a folder inside an open folder", ["a", "a/b"], ["0:a", "1:a/b", "2:a/b/y.md", "1:a/x.md", "0:z.md", "0:c"]],
-    ["an open folder inside a closed one", ["a/b"], ["0:a", "0:z.md", "0:c"]],
-    ["an open folder that has not loaded", ["c"], ["0:a", "0:z.md", "0:c"]],
+    ["an open folder", [a], ["0:a", "1:a/b", "1:a/x.md", "0:z.md", "0:c"]],
+    ["a folder inside an open folder", [a, b], ["0:a", "1:a/b", "2:a/b/y.md", "1:a/x.md", "0:z.md", "0:c"]],
+    ["an open folder inside a closed one", [b], ["0:a", "0:z.md", "0:c"]],
+    ["an open folder that has not loaded", [lazy], ["0:a", "0:z.md", "0:c"]],
   ];
-  for (const [name, open, want] of cases) assert.deepEqual(shape(visibleRows(sampleTree(), new Set(open))), want, name);
+  for (const [name, open, want] of cases) assert.deepEqual(shape(visibleRows(tree, new Set(open))), want, name);
+});
+
+test("expanding an ancestor does not open its other occurrence in Parent folders", () => {
+  const root = { path: "", folder: true, children: sampleTree() };
+  const top = sampleTree()[0];
+  const open = new Set([root, top]);
+  const rows = visibleRows([root, top], open);
+  assert.deepEqual(shape(rows), ["0:", "1:a", "1:z.md", "1:c", "0:a", "1:a/b", "1:a/x.md"]);
+  assert.deepEqual(treeKey(rows, 1, "ArrowRight", open), { index: 1, open: "a" });
 });
 
 test("treeKey", () => {
   // The rows with a and a/b open: 0:a 1:a/b 2:a/b/y.md 1:a/x.md 0:z.md 0:c
-  const open = new Set(["a", "a/b"]);
-  const rows = visibleRows(sampleTree(), open);
+  const tree = sampleTree();
+  const open = new Set([tree[0], tree[0].children[0]]);
+  const rows = visibleRows(tree, open);
   const closed = new Set();
   const rowsClosed = visibleRows(sampleTree(), closed);
   const cases = [
@@ -168,8 +180,8 @@ test("treeKey", () => {
 
 test("reselect", () => {
   const tree = sampleTree();
-  const before = visibleRows(tree, new Set(["a"])); // 0:a 1:a/b 1:a/x.md 0:z.md 0:c
-  const after = visibleRows(tree, new Set(["a", "a/b"])); // 0:a 1:a/b 2:a/b/y.md 1:a/x.md 0:z.md 0:c
+  const before = visibleRows(tree, new Set([tree[0]])); // 0:a 1:a/b 1:a/x.md 0:z.md 0:c
+  const after = visibleRows(tree, new Set([tree[0], tree[0].children[0]])); // 0:a 1:a/b 2:a/b/y.md 1:a/x.md 0:z.md 0:c
   const cases = [
     ["a row below a folder that loads", before, 2, after, 3],
     ["a row above it", before, 0, after, 0],
@@ -343,4 +355,14 @@ test("rawOf", () => {
     assert.equal(httpHref(rawOf(p)), http, p);
     assert.equal(pathOf(httpHref(rawOf(p)).slice("/-/raw".length)), p, p);
   }
+});
+
+test("the collapsed path keeps the root and every full ancestor, including hostile names", () => {
+  const parts = pathCrumbs("work/<script>/#%?/test.md");
+  assert.deepEqual(parts.map(({ name }) => name), ["~", "work", "<script>", "#%?", "test.md"]);
+  assert.deepEqual(parts.map(({ path }) => schemeOf(path)), [
+    "memcore:///", "memcore:///work", "memcore:///work/%3Cscript%3E",
+    "memcore:///work/%3Cscript%3E/%23%25%3F", "memcore:///work/%3Cscript%3E/%23%25%3F/test.md",
+  ]);
+  assert.deepEqual(pathCrumbs(""), [{ name: "~", path: "" }]);
 });

@@ -22,9 +22,23 @@
   <a class="brand gr-link" href="memcore:///"><img src="/-/static/icon.svg" alt="memcore" width="32" height="32"></a>
   <nav id="memcore.crumbs" class="crumbs" aria-label="Path"></nav>
   <a id="memcore.permalink" class="permalink gr-link" href="memcore:///" aria-label="Copy link"><svg class="icon-link" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><svg class="icon-check" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></a>
-  <a id="memcore.review" class="review gr-link" href="memcore://app/review">Review</a>
-  <a class="search gr-link" href="memcore://app/search">Search</a>
+  <nav class="sections" aria-label="Wiki">
+    <a id="memcore.history" class="history gr-link" aria-label="History" title="History" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l3 2"/></svg>
+      <span>History</span>
+    </a>
+    <a id="memcore.review" class="review gr-link" href="memcore://app/review" aria-label="Review" title="Review">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5H5v16h14V5h-3M8 3h8v4H8zM8 13l3 3 5-6"/></svg>
+      <span>Review</span><span id="memcore.count" class="count"></span>
+    </a>
+    <a id="memcore.search" class="search gr-link" href="memcore://app/search" aria-label="Search" title="Search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>
+      <span>Search</span>
+    </a>
+  </nav>
 </header>
+<template id="memcore.folder"><svg class="folder" viewBox="0 0 16 16" aria-hidden="true"><path d="M1 3h5l2 2h7v8H1z"/></svg></template>
+<template id="memcore.file"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1h6l4 4v10H3zM9 1v4h4M6 8h4M6 11h3"/></svg></template>
 <main id="memcore.main"><p class="gr-notice">Loading.</p></main>
 </body>
 </html>
