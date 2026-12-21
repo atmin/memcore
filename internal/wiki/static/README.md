@@ -341,10 +341,12 @@ Update the hashes and the links to the tag. Check the licence against `$dir/../L
 Check the routes in `server.go`, the stylesheet order in `index.html` and both imports in `wiki.js`.
 Keep `review.js` on `mountComparison` and `history-view.js` on `mountInspector`.
 Check the range and endpoint rules in `history-model.js` and `history-reader.js`.
+Check that the inspector accepts `actions` and `entry.message` and shows the full version id once.
+Check exact counts on equal texts. Review and split groups set `aggregate` to `false`.
 The Node test in `internal/wiki/js/ribbon.test.js` loads both exports from the release.
 
 Run the checks below. Use only the temporary store and address that the last command prints.
-Check ordinary pages, Review and History. Stop the server with Ctrl+C.
+Check ordinary pages, Review and History at desktop and phone widths, in both colour schemes. Stop the server with Ctrl+C.
 
 ```sh
 go test -run '^(TestViewerAssets|TestViewerHashes|TestViewerWiring|TestVendorHashes|TestWikiTheme|TestNoInlineScript|TestReviewPageWritesNothing|TestHistoryAPI|TestDocument)$' ./internal/wiki

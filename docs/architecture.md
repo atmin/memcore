@@ -25,7 +25,9 @@ Each part is one package of `internal/`, and `cmd/memcore` holds the entry point
 
    History reads metadata in one transaction. `history-model.js` groups selected changes by document id and follows first parents.
    `history-reader.js` reads each requested endpoint separately and checks both ids.
-   `history-view.js` connects the inspector to the controls and saves the selection in the browser entry.
+   `history-view.js` gives the inspector its controls and keeps the path in the header fixed to the route.
+   The browser entry holds the selection and the inspector’s reading position. It holds no document text.
+   Git Ribbon counts changed lines as it reads the comparisons. The wiki disables totals for split groups and Review.
    See [Wiki](wiki.md#the-files-of-the-page).
 
 9. **UI** (`ui`). The icon of memcore, and the opener that sends a link of the wiki to the default browser.

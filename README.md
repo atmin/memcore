@@ -10,7 +10,10 @@ Agents forget between sessions, so you repeat the same instructions again and ag
 
 A sync delivers the store to a bucket as sealed objects, and fetches the objects of your other machines. The same sync archives the transcripts of Claude Code and Codex, redacted. `search` ranks the documents, and then finds the lines of these transcripts. `purge` removes a body or a session for good. `memcore ui` opens the local wiki to browse and search the store.
 
-Review shows all held versions in one reader. History opens on the newest change in a level, folder or document. Select a range to compare changes by document. You can inspect one version and return to the range. You can read earlier text even after a forget, while the store holds it.
+In the wiki, choose History to see changes to the level, folder or document in the header.
+Select a range to compare changes by document. Inspect one version and return to the range.
+You can read earlier text even after a forget, while the store holds it.
+Review shows all held versions and gives you the commands to accept them at a terminal.
 
 Git Ribbon counts changed lines and prints patches in the CLI. It also draws the comparisons and gives the whole [wiki](docs/wiki.md) its style. You need no Git installation.
 

@@ -735,9 +735,9 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 10. %[1]s/work/bin/run.sh shows the script as plain text, in one box, after two lines that say that it waits
     for an accept. The line #!/bin/sh is no heading, [[ -f x ]] && [[fact]] stays as it is with no link, and
     <b>not bold</b> shows its tags.
-11. Open %[1]s/work/notes/ideas/menus.md. The path at the top shows ~ / work / notes / ideas / menus.md, and
-    menus.md is plain text. A click on ideas opens a menu under it: its first row ideas/ opens
-    %[1]s/work/notes/ideas, and the row menus.md follows.
+11. At desktop width open %[1]s/work/notes/ideas/menus.md. The path shows ~ / work / notes / ideas / menus.md.
+    The name menus.md is plain text. Open ideas. The first row ideas/ links to %[1]s/work/notes/ideas.
+    The row menus follows. Check the folder and file icons and the selected row.
 12. A click on work opens its menu. A click on the chevron of ideas/ opens the folder in place, indented, and a
     second click closes it. A click outside the menu closes it.
 13. With a menu open, Down and Up move the selection, Right opens a folder and then moves into it, Left closes it
@@ -746,14 +746,16 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 14. %[1]s/work ends its path with ›. A click on it opens a menu of the folders below work only: app and ideas/.
 15. Press Cmd+K on macOS, or Ctrl+K on another system, also in Firefox. A box opens with a hint. Type idm: the
     first row is work/notes/ideas/menus.md, with i, d and m in bold. Down and Up move the selection.
-16. In the box, type wo, select work/notes/ideas/ with Down, and press Enter: the folder opens. Open the box again,
-    type menus, and press Enter: the note opens.
+16. Type wo. Select the folder work/notes/ideas with Down and press Enter. The folder opens.
+    Open the box again, type menus and press Enter. The note opens.
 17. Escape closes the box, and so does a click outside it. Tab keeps the focus in the box. Cmd+P on macOS, or
     Ctrl+P on another system, still opens the print dialog of the browser.
 18. Open %[1]s/-/review. Check one GET of /-/api/review for the header and the reader.
-    Count the held versions. Compare the selectable commands with their full ids. No control runs a command.
+    Check the count beside Review. Each version has one summary in the reader.
+    Compare the selectable commands with their full ids. No control runs a command.
 19. Select the rename, the forget, the skill and the missing script. Check names, notes and the conflict notice.
-    In range/bin/three.sh the text stays the same through a move.
+    Check the document link and the command above the reader after each choice.
+    The move to range/bin/three.sh changes no lines. Expect zero additions and removals and no total across versions.
 20. In both readers try the tree, folds, change navigation, scrolling, numbered Unified and Split.
     Try Markdown where offered. Links and images in comparisons must stay inert.
 21. Resize each comparison through 719 and 720 CSS pixels with the sidebar open and closed.
@@ -764,7 +766,10 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     At 720 CSS pixels or wider, prism.sh and prism-over.sh both allow Split.
     Prism highlights only prism.sh. The extra byte in prism-over.sh exceeds 256 KiB.
 23. Check all pages at 1280 and 390 CSS pixels in light and dark modes. Try zoom and forced colors.
-    Check focus, the header, touch targets, menus, long paths, tables, empty results and errors.
+    Check focus, touch targets, long paths, tables, empty results and errors. Try Search from the header.
+    On a phone, check the current name and Copy link. Open Parent folders and expand the root and work.
+    Check that the two rows for work open independently. Return with Escape.
+    Check the icons for History, Review and Search on a document. The active page has a highlight.
 24. On %[1]s/work/memories/hostile.md, in the light and the dark scheme, the fence go shows colours, and the
     fence unknownlanguage stays plain. The fence html shows its script tag as text. Each Copy of a fence gives the
     whole block. Source shows [[fact]] as it is. The network panel shows no request for the raw text at a change
@@ -778,19 +783,21 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 27. %[1]s/work/bin/tool.sh opens in Source, highlighted. Wrap breaks its long token, and the number stays at the
     start of the line. %[1]s/work/bin/long.sh shows plain text with no numbers. Copy and Download of long.sh give
     both markers.
-28. Raw, Download and Copy work for hostile.md, tool.sh and long.sh, and Download saves each under its name.
+28. Check Rendered and Source together on hostile.md. Check Raw, Download and Copy together on all three documents.
+    Download saves hostile.md, tool.sh and long.sh under their own names.
     %[1]s/-/raw/work/memories/hostile.md shows the tags as text, and the title never starts with PWNED. No
     request goes to example.com. run.sh and work/skills/check/SKILL.md show their notes with no bar, and
     %[1]s/-/raw/work/bin/run.sh and %[1]s/-/raw/work/skills/check/SKILL.md give 409.
 29. Open %[1]s/-/history/scope/work. History opens on the newest revision of release-checks.md.
-    Compare the selected change and its Version. Include child levels. Look for work/app/memories/user.md.
-30. Open Document history. Read an earlier version. Go Back and Forward. Each entry keeps its position.
-    Reload. Pin left and check the available descendants. Unpin and return to Level.
+    The inspector fills the space below the header. Open Version, then press Enter on Back to diff.
+    Choose Include child levels. Look for work/app/memories/user.md. The path in the header stays at work.
+30. Select an older change. Open Document history in a new tab and in the current one.
+    Check the same full version id in both. Go Back and Forward. Each entry keeps its position after reload.
 31. Open %[1]s/work/plans/staging-rollout.md. The page shows the missing path and a history link.
     The first version shows the old plan and the forget has no body. Raw at
     %[1]s/-/raw/work/plans/staging-rollout.md gives 404. On the held skill at
     %[1]s/work/skills/check/SKILL.md, History shows the held version while Raw still gives 409.
-    In both Diff and Version, its script tag stays text and the tab title does not start with PWNED.
+    In the diff and Version, its script tag stays text and the tab title does not start with PWNED.
 32. From the root of the repo in another terminal, run these commands against the same temporary store.
 
     CGO_ENABLED=0 go build -o %[2]s ./cmd/memcore
@@ -803,13 +810,17 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 
 33. Open %[1]s/-/history/scope/range. The newest change moves one.sh to three.sh.
     Select 2 through 5 December. Two documents use one.sh. The first moves and returns to its original text.
-    Check the marks, inspect a version and return to the range. Open the details.
+    Select two.sh in Documents. Check zero additions and removals. Expect three marks across four versions.
+    In Versions, inspect 4 December. Check the reason, full id and parent. All three marks remain.
+    Return to all four versions. Check the selection across Versions, Days and Months on the timeline.
     In History for %[1]s/work/skills/check/SKILL.md, select both versions.
     Scroll down several screens. Inspect one version and return to the range. Check that the same line returns.
-34. Extend through 8 December. Each competing change has its own comparison. The gap lacks its first parent.
+34. In the range fixture select 2 through 8 December. Each competing change has its own comparison.
+    Check that the reader gives no total for these changes. The gap lacks its first parent.
     Choose Version to read the right side. Follow its full version link on this temporary server.
 35. Open %[1]s/-/history/scope/timeline. Select a range that includes the forgotten plan.
     Confirm that only requested endpoints load. Delay and fail a read. Retry it and navigate during a read.
+    Delay a Version read and return to the diff. Fail a Version read and check focus on Back to diff.
     Check the restored page, console, headers and requests. Expect no write or external request.
 
 Ctrl-C ends the check.

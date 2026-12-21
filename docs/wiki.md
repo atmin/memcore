@@ -97,7 +97,7 @@ A document with `raw` gets a bar above it. A document with no `raw` shows its `t
 - Source highlights Markdown as Markdown. It highlights any other document by the extension of its path, or else by its shebang.
 - Rendered highlights each fence of a known language, and leaves any other fence plain. Each fence has a button Copy, which copies its whole code.
 
-The bar holds these controls:
+The bar groups the views on the left and Raw, Download and Copy on the right.
 - Wrap, in Source only, breaks each long line, also inside a long token. The number stays beside the first row of its line.
 - Raw opens `memcore://app/raw/<path>`.
 - Download saves the raw text, with the last part of the path as the name of the file.
@@ -134,7 +134,7 @@ Copy, Raw and Download always give the whole text, also over the limits.
 
 The executable embeds the files of the page. The wiki serves them from its own origin and works offline.
 The folder `vendor/` holds marked, DOMPurify and Prism 1.30.0.
-The [Git Ribbon viewer](https://github.com/atmin/git-ribbon/tree/v0.10.0/viewer) supplies six JavaScript modules and five stylesheets.
+The [Git Ribbon viewer](https://github.com/atmin/git-ribbon/tree/v0.11.0/viewer) supplies six JavaScript modules and five stylesheets.
 The wiki serves all eleven files unchanged under `/-/static/`. The wiki needs no Git installation.
 The [file list](../internal/wiki/static/README.md#git-ribbon) gives the names, versions, licences, SHA-256 values and update instructions.
 
@@ -156,13 +156,19 @@ The test of the two public mounts uses `go list -mod=readonly` to locate the rel
 
 ## Navigation
 
-The path at the top of each page is a row of crumbs, one for each folder above the page. The name of a document is plain text.
+The header shows the path and Copy link on the left. Review and Search appear on the right.
+History joins them on levels, folders, documents with one id and History itself.
+On a phone, the icons keep their labels for screen readers. **Parent folders** opens the earlier parts of the path.
+The name of a document is plain text on its page. In History, the name links to that path.
+
 - A click on a crumb opens a menu of its folder. The first row names the folder and opens its page. The lines of the folder follow, in the order of the server.
 - Each folder in the menu opens in place, as a tree. Its lines load on its first opening.
 - On the page of a folder that holds folders, a last crumb `›` opens a tree of those folders only.
 - A click outside the menu closes it.
 
-History beside the crumbs opens the changes to the current level, folder or document. In History, Copy link gives the full version address of the active change. For a range it names the active comparison’s right version.
+History opens the changes to the level, folder or document in the header.
+The path stays in place as you choose changes, even across a move.
+In History, Copy link gives the full address of the active comparison’s right version.
 Without an active change, the link names the document or scope.
 
 In a menu, these keys work:
@@ -200,30 +206,34 @@ A change of document view replaces the current browser entry and drops the fragm
 
 For example, open a document from its folder, choose Source, click a line, and choose Rendered. The click on the line added an entry, and Rendered replaced it. So the first Back shows Source, and the second shows the folder.
 
-In History, **Document** and **Level** switch within the current entry.
-The **Document history** link opens a separate entry. Back returns to the scope and Forward returns to the document.
-Each entry keeps its own selection and reading position.
+From a scope, **Document history** opens a separate entry for the active document.
+It selects the right version of the active comparison. Opening the link in another tab selects the same version.
+Back restores the scope, selection and reading position. Forward returns to the document.
 
 On reload, History checks the saved ids against fresh metadata.
-It restores a valid range and any version under inspection. It also keeps the scope, child-level choice and Diff or Version view.
-A valid pin stays with the document. The inspector restores its position when the data, baseline and selection still match.
-The browser entry holds no document text.
+It restores a valid range and any version under inspection. It also keeps the choice to include child levels.
+The inspector restores its position when the data and selection still match.
+**Version** reopens only for the same right version. The browser entry holds no document text.
 
 ### History of changes
 
-Open History beside the crumbs of a level, folder or document. A held document can have History even when Raw is unavailable.
+Choose History in the header. A held document can have History even when Raw is unavailable.
 For a forgotten or ambiguous path, the page offers a history link for each matching document id.
 
 On a fresh visit, History opens on the newest change. A version link selects that exact version.
-A level offers **Include child levels**. The inspector shows the full list in reverse server order, with local dates and times.
+A level offers **Include child levels**, even if the level itself has no changes.
+The inspector fills the space below the header. It shows the full list in reverse server order, with local dates and times.
 In a document, parents appear before their children even when their clocks disagree.
-Open the title for the paths, reason, full ids and parent details. The details identify missing parents and later times on first parents.
+Open **Versions** for the reason behind each change.
+A single or inspected version shows its full id, path, time and parents.
+The details identify missing parents and later times on first parents.
 
 #### Select a range
 
-Select a change on the timeline. Hold Shift and select another to include both changes and everything between them.
+Use the timeline zoom menu to choose Months, Days or Versions. Select a change on the timeline. Hold Shift and select another to include both changes and everything between them.
 **Documents** lists the comparisons. The timeline marks changes to the active document within the range.
 In **Versions**, choose a version to inspect it against its own first parent.
+The timeline still marks every change to that document in the range.
 Choose **All** with the version count to return to the combined comparison and its reading position.
 
 History groups changes by document id. A move keeps the id. Two documents can use the same path.
@@ -236,26 +246,21 @@ Select A through C. The note compares A’s parent with C, and the script compar
 If A and C share a first parent instead, the two changes to the note appear separately.
 The script keeps its comparison.
 
-The reader requests only the endpoints it needs. It leaves unknown counts out of the list.
+The reader requests only the endpoints it needs.
 The first version starts from empty text. A forget supplies empty text on its side.
-A change can return to the same text after intervening edits. The explanation follows the active comparison.
+A change can return to the same text after intervening edits.
+The reader keeps that comparison and shows zero additions and removals.
 
 If a version or body has yet to arrive, the page says which side is missing.
 It also explains a purge, invalid UTF-8 or a reply for another document or version.
-A failed request offers a retry. Late replies cannot replace a newer selection.
+A failed list or comparison request offers a retry. Late replies cannot replace a newer selection.
 **Version** shows the readable right side as source, even for Markdown or when the other side is missing.
-**Diff** returns to the comparison. Both readers use the [same comparison controls](#the-review-page).
+**Back to diff** returns to the comparison. Both readers use the [same comparison controls](#comparison-controls).
 
 #### Follow a document
 
-Choose **Document** for the full history of the active document.
-With one change selected and its first parent known, **Pin left** keeps that parent on the left.
-Select one descendant at a time on the right. A descendant can follow any known parent.
-**Unpin** restores the full list and compares the selected change with its own first parent.
-
-Changing scope clears the pin. **Level** returns to the starting level or folder.
-If the current version lies outside that scope, History restores the previous valid selection there.
-From a direct document or version link, the first switch to Level uses the selected version’s level.
+From a level or folder, choose **Document history** to follow the active document across moves.
+The link names the full version id. You can go Back to the range, even after reading changes outside the scope.
 
 A permanent version link still works after a move. It names one version and carries no range.
 
@@ -267,12 +272,13 @@ The addresses use these forms.
 
 ## The review page
 
-The header links to `memcore://app/review`. It shows `Review (<n>)` when `n` versions wait.
+The header links to `memcore://app/review`. When versions wait, the link shows their count.
 One GET supplies the count, all held versions and the notices.
 A held version is a head of a skill, script or conventions file that still waits for your accept.
 
 Use the tree to choose a version. The reader keeps versions separate even when they share a path or a short id.
-The active version has a summary, notes and a document link when it has a path.
+The reader shows the summary and notes of each held version.
+When the active version has a path, its link appears beside the command above the reader.
 The notes identify moves, conflicts and changes of the executable flag, even when the texts match.
 The other conflicts, refused objects and undelivered versions follow as text.
 
@@ -288,6 +294,10 @@ Both commands use full ids. The wiki runs neither. Only you run `memcore accept`
 ### Comparison controls
 
 Review and History each have one reader with its own scroll area.
+The reader counts added and removed lines as it loads each comparison. It omits unknown counts.
+History shows a total when all counts are known and the comparisons cover separate documents.
+Review and split groups omit totals because changes can overlap.
+
 **Split** aligns the texts in two columns. **Unified** shows numbered lines in one column.
 Both views let you unfold unchanged lines and move between changes.
 For a plain unified patch, use `memcore review` or `memcore history --version <id>` at the terminal.
