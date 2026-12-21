@@ -87,13 +87,22 @@ THE SOFTWARE.
 
 ## Git Ribbon
 
-The [viewer package](https://github.com/atmin/git-ribbon/tree/v0.7.0/viewer) embeds two files from Git Ribbon v0.7.0.
-The wiki serves them unchanged under `/-/static/`. `TestViewerHashes` checks both files against these pins.
+The [viewer package](https://github.com/atmin/git-ribbon/tree/v0.10.0/viewer) embeds eleven files from Git Ribbon v0.10.0.
+The wiki serves them unchanged under `/-/static/`. `TestViewerHashes` checks each file against these pins.
 
-- `viewer.js` SHA-256: `16a8de1fd93dd205edf9f9b3de0a212a445c267d05e8e5363b97dbd3a7b0a598`
+- `ribbon-theme.css` SHA-256: `14aaac33b4c646410b08d9b15b260d6a325bf96474eb6782752940a874145dc1`
 - `viewer.css` SHA-256: `0d931508ca81446af5462c2c71f2df88a19875e477426c97b41065fdf6e9839f`
+- `ribbon-reader.css` SHA-256: `a01efee17188060c6b74853904f4de034081bf50ea95e403e9da9398944084b6`
+- `ribbon-history.css` SHA-256: `be54a0116898d41120a52c1a01268a2cc73fe32903bb994e5583d4af8665a80c`
+- `ribbon-inspector.css` SHA-256: `a64dda476ee4b6200fbe486e359f509e472d590d0ac48353153522058291003e`
+- `viewer.js` SHA-256: `1c3b15be4de85a5e96112b3f79128494ef6cead5a30f10792d70da0e2dcccc66`
+- `ribbon-reader.js` SHA-256: `6c17f49ee828a3cce0da6e1afedf2ebc01cb0e2165a4752c3a1798bd5fb4a84f`
+- `ribbon-markdown.js` SHA-256: `53cbd380fb8a05e37df1b8e66a7af130a735d9894b7614cb4547d8133a1a807f`
+- `ribbon-comparison.js` SHA-256: `5beea7efdb7501f0bc65eaee924bf827d86f69bcfc6df9dd388b262113ad7f27`
+- `ribbon-history.js` SHA-256: `9ea60144dd85805821515e3263cf671c6d0c3258f4bb81df41fde61c6597a015`
+- `ribbon-inspector.js` SHA-256: `8a8e0b0e2606a9e6d3729faa358db3714f9c59d7cb13119e25a4c76d15ddb6fa`
 
-Git Ribbon carries the [Apache License, Version 2.0](https://github.com/atmin/git-ribbon/blob/v0.7.0/LICENSE).
+Git Ribbon carries the [Apache License, Version 2.0](https://github.com/atmin/git-ribbon/blob/v0.10.0/LICENSE).
 
 ```text
 
@@ -314,19 +323,19 @@ Prism has its own command, in its section above.
 
 Change the version, the source and the SHA-256 in this file in the same commit.
 
-For Git Ribbon, use a release tag. The [viewer contract](https://github.com/atmin/git-ribbon/blob/v0.7.0/viewer/doc.go) describes the read-only interface.
+For Git Ribbon, use a release tag. The [viewer contract](https://github.com/atmin/git-ribbon/blob/v0.10.0/viewer/doc.go) describes the read-only interface.
 Run these commands from the root of memcore. Replace `<version>` with the release number.
 
 ```sh
-go get "github.com/atmin/git-ribbon/viewer@v<version>"
+go get "github.com/atmin/git-ribbon@v<version>"
 dir=$(go list -mod=readonly -f '{{.Dir}}' github.com/atmin/git-ribbon/viewer)
-shasum -a 256 "$dir/viewer.js" "$dir/viewer.css"
+shasum -a 256 "$dir"/*.js "$dir"/*.css
 git diff -- go.mod go.sum
 go list -deps ./cmd/memcore | grep github.com/atmin/git-ribbon
 ```
 
-Check both files against the release. Only the viewer package should appear in the dependency list.
-Update both hashes and the links to the tag. Check the licence against `$dir/../LICENSE`.
+Check each file against the release. Only the viewer package should appear in the dependency list.
+Update the hashes and the links to the tag. Check the licence against `$dir/../LICENSE`.
 Run the comparison checks and follow the printed browser checks for Review and History.
 
 ```sh

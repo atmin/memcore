@@ -282,8 +282,12 @@ func (s *Server) routes() http.Handler {
 	}
 	mux := http.NewServeMux()
 	assets := staticFiles(viewer.Assets)
-	mux.Handle("GET "+Prefix+"static/viewer.js", assets)
-	mux.Handle("GET "+Prefix+"static/viewer.css", assets)
+	for _, name := range []string{
+		"ribbon-theme.css", "viewer.css", "ribbon-reader.css", "ribbon-history.css", "ribbon-inspector.css",
+		"viewer.js", "ribbon-reader.js", "ribbon-markdown.js", "ribbon-comparison.js", "ribbon-history.js", "ribbon-inspector.js",
+	} {
+		mux.Handle("GET "+Prefix+"static/"+name, assets)
+	}
 	mux.Handle("GET "+Prefix+"static/", staticFiles(files))
 	mux.HandleFunc("GET "+Prefix+"api/page", func(w http.ResponseWriter, r *http.Request) {
 		reply(w)(s.Backend.Page(r.Context(), r.URL.Query().Get("path")))

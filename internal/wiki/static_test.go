@@ -76,7 +76,7 @@ func TestViewerHashes(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := testServer(fakeBackend{}).Handler()
-	for _, name := range []string{"viewer.js", "viewer.css"} {
+	for _, name := range ribbonFiles {
 		data, err := viewer.Assets.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
@@ -91,8 +91,8 @@ func TestViewerHashes(t *testing.T) {
 		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), data) {
 			t.Errorf("the server did not serve %s unchanged", name)
 		}
-		if name == "viewer.css" && regexp.MustCompile(`(?i)@import|url\s*\(`).Match(data) {
-			t.Error("viewer.css refers to another resource")
+		if strings.HasSuffix(name, ".css") && regexp.MustCompile(`(?i)@import|url\s*\(`).Match(data) {
+			t.Errorf("%s refers to another resource", name)
 		}
 	}
 }
@@ -147,7 +147,7 @@ func TestNoInlineScript(t *testing.T) {
 	// The comparison and the source views must keep the given text literal.
 	unsafeSinks := []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"}
 	stringTimer := regexp.MustCompile(`\b(setTimeout|setInterval|setImmediate)\s*\(\s*["'\x60]`)
-	for _, name := range []string{"tokens.js", "comparison.js", "viewer.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
+	for _, name := range []string{"tokens.js", "comparison.js", "viewer.js", "ribbon-reader.js", "ribbon-markdown.js", "ribbon-comparison.js", "ribbon-history.js", "ribbon-inspector.js", "history.js", "history-view.js", "timeline.js", "timeline-view.js"} {
 		module := []byte(pageFile(t, name))
 		for _, bad := range unsafeSinks {
 			if strings.Contains(string(module), bad) {

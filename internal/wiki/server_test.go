@@ -217,42 +217,53 @@ func checkHeaders(t *testing.T, w *httptest.ResponseRecorder) {
 	}
 }
 
+var ribbonFiles = []string{
+	"ribbon-theme.css", "viewer.css", "ribbon-reader.css", "ribbon-history.css", "ribbon-inspector.css",
+	"viewer.js", "ribbon-reader.js", "ribbon-markdown.js", "ribbon-comparison.js", "ribbon-history.js", "ribbon-inspector.js",
+}
+
 func TestViewerAssets(t *testing.T) {
 	h := testServer(fakeBackend{}).Handler()
-	for _, tt := range []struct {
-		method, host, file, site, dest string
-		want                           int
-		media                          string
-	}{
-		{"GET", "localhost:6362", "viewer.js", "same-origin", "script", 200, "text/javascript"},
-		{"HEAD", "localhost:6362", "viewer.js", "same-origin", "script", 200, "text/javascript"},
-		{"GET", "localhost:6362", "viewer.css", "same-origin", "style", 200, "text/css"},
-		{"HEAD", "localhost:6362", "viewer.css", "same-origin", "style", 200, "text/css"},
-		{"GET", "localhost:6362", "viewer.js.map", "same-origin", "script", 404, ""},
-		{"POST", "localhost:6362", "viewer.js", "same-origin", "script", 405, ""},
-		{"GET", "evil.example:6362", "viewer.css", "same-origin", "style", 403, ""},
-		{"GET", "localhost:6362", "viewer.js", "cross-site", "script", 403, ""},
-	} {
-		t.Run(tt.method+" "+tt.host+" "+tt.file+" "+tt.site, func(t *testing.T) {
-			r := httptest.NewRequest(tt.method, "http://"+tt.host+"/-/static/"+tt.file, nil)
-			for k, v := range browser(tt.site, "no-cors", tt.dest) {
-				r.Header.Set(k, v)
-			}
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, r)
-			checkHeaders(t, w)
-			if w.Code != tt.want {
-				t.Fatalf("status %d, want %d", w.Code, tt.want)
-			}
-			if tt.media != "" {
-				if got, _, _ := strings.Cut(w.Header().Get("Content-Type"), ";"); got != tt.media {
-					t.Errorf("type %q, want %q", got, tt.media)
+	for _, name := range ribbonFiles {
+		media, dest := "text/javascript", "script"
+		if strings.HasSuffix(name, ".css") {
+			media, dest = "text/css", "style"
+		}
+		for _, tt := range []struct {
+			method, host, file, site, dest string
+			want                           int
+			media                          string
+		}{
+			{"GET", "localhost:6362", name, "same-origin", dest, 200, media},
+			{"HEAD", "localhost:6362", name, "same-origin", dest, 200, media},
+			{"GET", "localhost:6362", name + ".map", "same-origin", dest, 404, ""},
+			{"GET", "localhost:6362", "x" + name, "same-origin", dest, 404, ""},
+			{"POST", "localhost:6362", name, "same-origin", dest, 405, ""},
+			{"GET", "evil.example:6362", name, "same-origin", dest, 403, ""},
+			{"GET", "localhost:6362", name, "cross-site", dest, 403, ""},
+			{"GET", "localhost:6362", name, "same-site", dest, 403, ""},
+		} {
+			t.Run(tt.method+" "+tt.host+" "+tt.file+" "+tt.site, func(t *testing.T) {
+				r := httptest.NewRequest(tt.method, "http://"+tt.host+"/-/static/"+tt.file, nil)
+				for k, v := range browser(tt.site, "no-cors", tt.dest) {
+					r.Header.Set(k, v)
 				}
-			}
-			if tt.method == "HEAD" && w.Body.Len() != 0 {
-				t.Errorf("HEAD returned %d bytes", w.Body.Len())
-			}
-		})
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, r)
+				checkHeaders(t, w)
+				if w.Code != tt.want {
+					t.Fatalf("status %d, want %d", w.Code, tt.want)
+				}
+				if tt.media != "" {
+					if got, _, _ := strings.Cut(w.Header().Get("Content-Type"), ";"); got != tt.media {
+						t.Errorf("type %q, want %q", got, tt.media)
+					}
+				}
+				if tt.method == "HEAD" && w.Body.Len() != 0 {
+					t.Errorf("HEAD returned %d bytes", w.Body.Len())
+				}
+			})
+		}
 	}
 }
 

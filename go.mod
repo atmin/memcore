@@ -3,7 +3,7 @@ module github.com/atmin/memcore
 go 1.27.1
 
 require (
-	github.com/atmin/git-ribbon v0.7.0
+	github.com/atmin/git-ribbon v0.10.0
 	github.com/klauspost/compress v1.20.5
 	modernc.org/sqlite v1.49.1
 )
