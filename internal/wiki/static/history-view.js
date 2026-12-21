@@ -1,6 +1,6 @@
-import { httpHref, schemeOf } from "./nav.js";
+import { httpHref } from "./nav.js";
 import { historyOf, historyRoute, historyBodyIssue, historySource, latestRequest } from "./history.js";
-import { historyModel, levelPath, pinFor, selectedPairs, validSelection } from "./history-model.js";
+import { historyModel, selectedPairs } from "./history-model.js";
 import { historyReader } from "./history-reader.js";
 
 const api = "/-/api/history";
@@ -25,8 +25,12 @@ function compatible(saved, model) {
     saved.range?.last === model.range?.last && saved.focus === model.focus;
 }
 
-function originOf({ range, focus, key, position }) {
-  return { range, focus, key, position };
+function initialState(route, path, entry, saved) {
+  const scope = route.kind === "scope" ? route.value : null;
+  const doc = route.kind === "doc" ? route.value : null;
+  if (saved?.path === path && saved.format === 2 && scope === saved.scope &&
+      (route.kind === "version" ? /^[0-9a-f]{32}$/.test(saved.doc) : doc === saved.doc)) return saved;
+  return { format: 2, path, entry, scope, doc, recursive: false };
 }
 
 // popstate already belongs to the destination. Cache the outgoing position under its own entry.
@@ -45,23 +49,16 @@ export function mountHistory(view) {
     const saved = supplied ?? history.state?.memcoreHistory;
     const entry = Number.isSafeInteger(saved?.entry) ? saved.entry : 0;
     entryNumber = Math.max(entryNumber, entry);
-    const state = cached.get(entry) ?? saved;
-    const path = location.pathname;
-    const restored = state?.path === path && state.format === 1 && !state.pending;
-    const initial = restored ? state : {
-      format: 1, entry, path, scope: route.kind === "scope" ? route.value : null,
-      doc: route.kind === "doc" ? route.value : null, recursive: false,
-    };
-    page = historyPage(view, route, initial, openDocument, focus, !restored);
+    const initial = initialState(route, location.pathname, entry, cached.get(entry) ?? saved);
+    page = historyPage(view, route, initial, openDocument, focus);
   }
 
   function openDocument(e, href, row) {
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    const origin = page.save();
+    page.save();
     const path = httpHref(href);
-    const next = { format: 1, path, entry: ++entryNumber, doc: row.doc_id, scope: origin.scope,
-      recursive: origin.recursive, origin: originOf(origin), range: single(row.version_id), version: origin.version };
+    const next = { format: 2, path, entry: ++entryNumber, doc: row.doc_id, scope: null, range: single(row.version_id) };
     history.pushState({ memcoreHistory: next }, "", path);
     open(true, next);
   }
@@ -75,29 +72,27 @@ export function mountHistory(view) {
   open(false);
 }
 
-function historyPage({ el, main, crumbs, permalink, mountInspector, reveal }, route, initial, openDocument, focus, fresh) {
+function historyPage({ el, main, crumbs, permalink, mountInspector, reveal }, route, initial, openDocument, focus) {
   const listRequests = latestRequest(), sourceRequests = latestRequest();
   let state = initial;
-  let inspector, data, rows, currentRow, pairs;
+  let inspector, data, currentRow, pairs;
   let disposed = false;
-  const heading = el("h1", { tabindex: "-1" }, "History");
-  const titlePath = el("a", { class: "history-path gr-link" });
+  const heading = el("h1", { class: "history-heading", tabindex: "-1" }, "History");
   const recursive = el("input", { type: "checkbox" });
   const choice = el("label", {}, recursive, "Include child levels");
   const documentLink = el("a", { class: "gr-link" }, "Document history");
   const button = (text) => el("button", { type: "button", class: "gr-action" }, text);
-  const scope = button("Level"), doc = button("Document"), pin = button("Pin left");
-  const diff = button("Diff"), version = button("Version");
-  const tools = el("div", { class: "history-tools gr-nav" }, heading, titlePath, scope, doc, documentLink, choice, pin, diff, version);
-  const explanation = el("div", { class: "gr-notice", role: "status" });
-  const restriction = el("div", { class: "gr-notice" });
+  const version = button("Version");
+  const actions = el("div", { class: "version-actions" }, choice, documentLink, version);
   const slot = el("div", { class: "history-reader" });
-  const source = el("div", { class: "history-source", hidden: "" });
-  const stack = el("div", { class: "history-stack" }, slot, source);
+  const back = button("Back to diff");
+  const body = el("div", { class: "version-body" });
+  const source = el("div", { class: "history-source", hidden: "" }, el("div", { class: "gr-nav" }, back), body);
   const message = el("div", { class: "gr-notice", role: "status" });
-  const box = el("section", { class: "history-page" }, tools, restriction, explanation, message, stack);
-  const reader = historyReader(() => data, readVersion, (text) => { explanation.textContent = text; });
+  const box = el("section", { class: "history-page" }, heading, message, slot, source);
+  const reader = historyReader(() => data, readVersion);
   main.replaceChildren(box);
+  crumbs(state.scope ?? "", false);
   document.title = "History - memcore";
 
   function snapshot() {
@@ -123,16 +118,16 @@ function historyPage({ el, main, crumbs, permalink, mountInspector, reveal }, ro
 
   async function showSource(row) {
     const signal = sourceRequests.start();
-    source.textContent = "Loading version.";
+    body.textContent = "Loading version.";
     const { data: v, error } = await readVersion(row.version_id, signal);
     if (signal.aborted) return;
-    if (!v) source.textContent = error;
-    else if (v.version_id !== row.version_id || v.doc_id !== row.doc_id) source.textContent = "The wiki returned another version.";
-    else if (v.state === "forgotten") source.textContent = "This version forgets the document. It has no body.";
-    else if (v.state !== "readable" || typeof v.text !== "string") source.textContent = "This version’s body " + historyBodyIssue(v.state);
-    else if (!v.text) source.textContent = "This version has empty text.";
+    if (!v) body.textContent = error;
+    else if (v.version_id !== row.version_id || v.doc_id !== row.doc_id) body.textContent = "The wiki returned another version.";
+    else if (v.state === "forgotten") body.textContent = "This version forgets the document. It has no body.";
+    else if (v.state !== "readable" || typeof v.text !== "string") body.textContent = "This version’s body " + historyBodyIssue(v.state);
+    else if (!v.text) body.textContent = "This version has empty text.";
     else {
-      source.replaceChildren(historySource(el, v.path, v.text, globalThis.Prism));
+      body.replaceChildren(historySource(el, v.path, v.text, globalThis.Prism));
       reveal();
     }
   }
@@ -141,32 +136,25 @@ function historyPage({ el, main, crumbs, permalink, mountInspector, reveal }, ro
     const visible = !!(state.version && currentRow);
     source.hidden = !visible;
     slot.classList.toggle("inactive", visible);
-    explanation.hidden = visible;
-    version.setAttribute("aria-pressed", String(visible));
-    diff.setAttribute("aria-pressed", String(!visible));
     sourceRequests.cancel();
-    source.replaceChildren();
-    if (visible) showSource(currentRow);
+    body.replaceChildren();
+    if (visible) {
+      back.focus({ preventScroll: true });
+      showSource(currentRow);
+    }
   }
 
   function target(row) {
     const changed = currentRow !== row;
     currentRow = row;
-    const path = row?.path ?? state.scope ?? "";
-    titlePath.href = schemeOf(path);
-    titlePath.textContent = path || "~";
-    titlePath.hidden = !row && !!state.doc;
-    crumbs(path, !!row);
-    doc.setAttribute("aria-pressed", String(!!state.doc));
-    scope.setAttribute("aria-pressed", String(!state.doc));
-    doc.disabled = !row || !!state.doc;
+    if (row && state.version !== row.version_id) state.version = false;
     version.disabled = !row;
-    scope.disabled = !state.doc || (state.scope == null && levelPath(row?.path) == null);
+    version.hidden = !data?.model.range;
     documentLink.hidden = !row || !!state.doc;
     if (row) {
-      const href = historyOf("doc", row.doc_id);
+      const href = historyOf("version", row.version_id);
       documentLink.href = href;
-      permalink(historyOf("version", row.version_id));
+      permalink(href);
     } else {
       documentLink.removeAttribute("href");
       permalink(state.doc ? historyOf("doc", state.doc) : historyOf("scope", state.scope ?? ""));
@@ -176,21 +164,16 @@ function historyPage({ el, main, crumbs, permalink, mountInspector, reveal }, ro
 
   function select(query) {
     const { key, range, focus } = query;
-    state = { ...state, key, range, focus, pin: data.pin?.id, position: null };
+    state = { ...state, key, range, focus, position: null };
     pairs = range ? selectedPairs(data, query) : new Map();
-    const one = range && range.first === range.last;
-    pin.hidden = !data.pin && !(one && pinFor(data, range.first));
-    pin.textContent = data.pin ? "Unpin" : "Pin left";
-    restriction.textContent = data.pin ? "The left version is pinned. Choose one descendant at a time." : "";
-    reader.onItem(null);
-    target(data.byID.get(focus || (one && range.first)));
+    // A failed baseline read clears the reader's active item. A sole pair still identifies the right version.
+    target(pairs.size === 1 ? pairs.values().next().value.right : null);
   }
 
   function options(initialPosition) {
     return {
-      terms, prism: globalThis.Prism, initialPosition,
+      terms, actions, prism: globalThis.Prism, initialPosition,
       compare: reader.compare, details: reader.details, highlights: reader.highlights,
-      allowSelection: (query) => validSelection(data, query),
       onSelection(query) {
         if (disposed) return;
         select(query);
@@ -198,89 +181,77 @@ function historyPage({ el, main, crumbs, permalink, mountInspector, reveal }, ro
       },
       onItem(id) {
         if (disposed || !data) return;
-        reader.onItem(id);
         const row = pairs.get(id)?.right;
-        if (row || state.range?.first !== state.range?.last && !state.focus) target(row);
+        if (row || pairs.size !== 1) target(row);
       },
     };
   }
 
-  async function load(next, restoreFocus, preferred, direct = false) {
+  async function load(restoreFocus) {
     const signal = listRequests.start();
     data = null;
     release();
-    state = { ...next, pending: direct && route.kind === "version" };
-    currentRow = null;
     target(null);
-    stack.hidden = choice.hidden = pin.hidden = true;
-    restriction.textContent = "";
+    slot.hidden = choice.hidden = true;
     message.textContent = "Loading history.";
     try {
-      let requested;
-      if (direct && route.kind === "version") {
-        requested = route.value;
+      const requested = route.kind === "version" ? route.value : null;
+      if (requested && !state.doc) {
         const result = await readVersion(requested, signal);
         if (signal.aborted) return;
         if (!result.data) throw new Error(result.error);
         if (result.data.version_id !== requested || !/^[0-9a-f]{32}$/.test(result.data.doc_id)) throw new Error("The wiki returned another version.");
-        state = { ...state, doc: result.data.doc_id };
+        state.doc = result.data.doc_id;
       }
       const params = new URLSearchParams(state.doc ? { doc: state.doc } : { scope: state.scope });
       if (!state.doc && state.recursive) params.set("recursive", "1");
       const reply = await readHistory("?" + params, signal);
       if (signal.aborted) return;
       if (!reply.data) throw new Error(reply.error);
-      rows = reply.data.rows;
+      const rows = reply.data.rows;
       if (state.doc && rows.some((row) => row.doc_id !== state.doc)) throw new Error("The wiki returned another document.");
-      if (preferred && rows.some((v) => v.version_id === preferred)) state = { ...state, range: single(preferred), focus: null };
       const loaded = await historyModel(rows, state, state, requested);
       if (signal.aborted) return;
-      state.pending = false;
       data = loaded;
+      if (state.doc && rows.length) crumbs((data.byID.get(requested) ?? rows[0]).path, true);
       choice.hidden = !!state.doc || !reply.data.can_recurse;
       recursive.checked = !!state.recursive;
       const position = compatible(state, data.model) ? state.position : undefined;
-      message.textContent = rows.length ? "" : "No changes.";
-      stack.hidden = !rows.length;
+      message.replaceChildren();
       select(data.model);
-      inspector = mountInspector(slot, data.model, options(position));
+      if (rows.length) {
+        slot.hidden = false;
+        inspector = mountInspector(slot, data.model, options(position));
+      } else {
+        message.append("No changes.");
+        if (!choice.hidden) message.append(actions);
+      }
       save();
-      if (restoreFocus) heading.focus({ preventScroll: true });
+      if (restoreFocus && source.hidden) heading.focus({ preventScroll: true });
     } catch (error) {
       if (signal.aborted) return;
-      message.textContent = error.message;
+      const retry = button("Retry");
+      retry.addEventListener("click", () => load(true));
+      message.replaceChildren(error.message, " ", retry);
     }
   }
 
-  async function changePin() {
-    const signal = listRequests.start();
-    const key = state.key, range = state.range;
-    const next = state.pin ? null : pinFor(data, range.first)?.id;
-    const updated = await historyModel(rows, state, { ...state, pin: next });
-    if (signal.aborted || state.key !== key || state.range !== range) return;
-    data = updated;
-    select(data.model);
-    inspector.update(data.model);
-    save();
-  }
-
-  function switchScope(doc, originScope, include, preferred) {
-    const origin = state.doc ? state.origin : originOf(snapshot());
-    load({ format: 1, entry: state.entry, path: state.path, doc, scope: originScope, recursive: include,
-      origin, ...(doc ? { range: single(preferred) } : origin), version: state.version }, true, preferred);
-  }
-  recursive.addEventListener("change", () => switchScope(null, state.scope, recursive.checked));
-  doc.addEventListener("click", () => switchScope(currentRow.doc_id, state.scope, state.recursive, currentRow.version_id));
-  scope.addEventListener("click", () => switchScope(null, state.scope ?? levelPath(currentRow.path), state.recursive, currentRow?.version_id));
-  pin.addEventListener("click", changePin);
+  recursive.addEventListener("change", () => {
+    state = { ...state, recursive: recursive.checked, version: false };
+    load(true);
+  });
   documentLink.addEventListener("click", (e) => openDocument(e, documentLink.href, currentRow));
-  for (const [control, show] of [[version, true], [diff, false]]) {
-    control.addEventListener("click", () => {
-      state.version = show;
-      showTab();
-      save();
-    });
-  }
-  load(initial, focus, null, fresh);
+  version.addEventListener("click", () => {
+    state.version = currentRow.version_id;
+    showTab();
+    save();
+  });
+  back.addEventListener("click", () => {
+    state.version = false;
+    showTab();
+    version.focus({ preventScroll: true });
+    save();
+  });
+  load(focus);
   return { entry: initial.entry, path: initial.path, snapshot, save, dispose };
 }

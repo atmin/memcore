@@ -8,35 +8,21 @@ function issue(reply, id, doc, side) {
   if (reply.data.doc_id !== doc) return side + " belongs to another document.";
 }
 
-async function endpoints(pair, { pin: pinned, short }, readVersion, signal) {
-  const { doc, leftID, first, right } = pair;
+async function endpoints(pair, { short }, readVersion, signal) {
+  const { doc, leftID, right } = pair;
   const [next, old] = await Promise.all([
     readVersion(right.version_id, signal),
     leftID && readVersion(leftID, signal),
   ]);
   signal.throwIfAborted();
   const reason = issue(next, right.version_id, doc, "This version") ||
-    (leftID && issue(old, leftID, doc, pinned ? "The pinned version" : "The first parent"));
+    (leftID && issue(old, leftID, doc, "The first parent"));
   if (reason) return { error: reason };
-  const comparison = historyComparison(next.data, old && { version: old.data }, { leftID, short, role: pinned ? "pin" : "parent" });
-  if (comparison.notice && (first !== right || (pinned && leftID !== right.parents[0]))) {
-    comparison.notice = "The endpoints have identical text. Changes between them can differ.";
-  }
-  return comparison;
+  return historyComparison(next.data, old?.data, short);
 }
 
-// Keep explanations for loaded neighbors, but never keep their bodies or publish a stale read.
-export function historyReader(current, readVersion, explain) {
-  let active, requests;
-  function clear() {
-    active = null;
-    requests = null;
-    explain("");
-  }
-  function onItem(id) {
-    active = id;
-    explain(requests?.get(id)?.notice || "");
-  }
+export function historyReader(current, readVersion) {
+  let requests;
   function history(query, signal) {
     signal.throwIfAborted();
     const h = current();
@@ -46,7 +32,6 @@ export function historyReader(current, readVersion, explain) {
   function compare(query, owner) {
     const h = history(query, owner);
     const pairs = selectedPairs(h, query);
-    clear();
     const reads = new Map();
     requests = reads;
     const items = Object.freeze([...pairs.values()].map(({ item }) => Object.freeze(item)));
@@ -58,7 +43,6 @@ export function historyReader(current, readVersion, explain) {
       if (requests !== reads) throw new Error("Obsolete comparison.");
       const request = {};
       reads.set(id, request);
-      if (active === id) explain("");
       let result;
       try {
         result = await endpoints(pair, h, readVersion, both);
@@ -66,22 +50,20 @@ export function historyReader(current, readVersion, explain) {
         both.throwIfAborted();
         if (requests !== reads || reads.get(id) !== request) throw new Error("Obsolete comparison.");
       }
-      const { error, notice, ...body } = result;
-      if (error) return { reason: error };
-      request.notice = notice;
-      if (active === id) explain(notice || "");
-      return body;
+      return result.error ? { reason: result.error } : result;
     }
-    return Object.freeze({ items, read });
+    const aggregate = ![...pairs.values()].some((pair) => pair.split);
+    return Object.freeze({ items, read, aggregate });
   }
   function details(query, signal) {
     const h = history(query, signal);
-    return selectedRows(h, query).map((v) => describe(h, v)).join("\n\n");
+    const id = query.focus ?? (query.range.first === query.range.last ? query.range.first : null);
+    return id ? describe(h, h.byID.get(id)) : "";
   }
   function highlights(query, id, signal) {
     const h = history(query, signal);
     const doc = selectedPairs(h, query).get(id)?.doc;
     return selectedRows(h, query, true).filter((v) => v.doc_id === doc).map((v) => v.version_id);
   }
-  return { compare, details, highlights, onItem, dispose: clear };
+  return { compare, details, highlights, dispose() { requests = null; } };
 }

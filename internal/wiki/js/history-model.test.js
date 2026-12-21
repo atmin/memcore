@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { historyModel, selectedPairs, describe, pinFor, validSelection } from "../static/history-model.js";
+import { historyModel, selectedPairs, describe, validSelection } from "../static/history-model.js";
 
 const id = (n) => String(n).padStart(64, "0");
 const doc = "d".repeat(32);
@@ -21,7 +21,7 @@ test("fresh, requested, invalid and inspected selections keep server order and l
   assert.deepEqual(h.model.entries.map((e) => e.id), [id(1), id(2), id(3)]);
   const date = new Date(c.time);
   assert.equal(h.model.entries[0].day, date.getDate() === 30 ? "2026-11-30" : "2026-12-01");
-  assert.ok(h.model.entries[0].label.includes(id(1)));
+  assert.ok(!h.model.entries[0].label.includes(id(1)));
   assert.equal((await historyModel([])).model.range, null);
   assert.deepEqual((await historyModel(rows, {}, {}, id(1))).model.range, range(1));
   await assert.rejects(historyModel(rows, {}, {}, id(4)));
@@ -68,19 +68,12 @@ test("competing children, unrelated starts and gaps compare separately", async (
   }
 });
 
-test("only descendants through any known parent can use a pin", async () => {
+test("only a complete document identifies its heads", async () => {
   const rows = [row(5, [4, 3]), row(4, [9]), c, a];
   const h = await historyModel(rows, { doc });
   assert.match(describe(h, rows[0]), /Head/);
-  assert.equal(pinFor(h, id(1)), null);
-  assert.equal(pinFor(await historyModel(rows), id(3)), null);
-  assert.deepEqual([...pinFor(h, id(3)).enabled], [id(3), id(5)]);
-  const pinned = await historyModel(rows, { doc }, { range: range(5), pin: id(1) });
-  assert.deepEqual(pinned.model.entries.map((e) => e.id), [id(3), id(5)]);
-  assert.notEqual(h.model.key, pinned.model.key);
-  assert.equal(validSelection(pinned, { range: range(3, 5) }), false);
-  assert.equal((await historyModel(rows, { doc }, { range: range(4), pin: id(1) })).pin, null);
-  assert.equal(selectedPairs(pinned, pinned.model).get(doc).leftID, id(1));
+  assert.doesNotMatch(describe(h, c), /Head/);
+  assert.doesNotMatch(describe(await historyModel(rows), rows[0]), /Head/);
 });
 
 import { levelPath, inScope } from "../static/history-model.js";
@@ -107,7 +100,10 @@ test("long paths and reasons stay in details without widening the title", async 
   assert.ok(h.model.entries[0].subject.length <= 20);
   assert.match(h.model.entries[0].subject, /….*\.js$/);
   assert.ok(describe(h, long).includes(long.path));
-  assert.ok(describe(h, long).includes(long.reason));
+  assert.equal(h.model.entries[0].message, long.reason);
+  assert.ok(!describe(h, long).includes(long.reason));
+  assert.ok(!describe(h, long).includes(long.version_id));
+  assert.ok(!selectedPairs(h, h.model).get(doc).item.note.includes(long.reason));
 });
 
 test("a merge through the second parent does not guess the missing first parent's path", async () => {

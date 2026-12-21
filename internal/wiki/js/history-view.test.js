@@ -100,11 +100,12 @@ function browser(t, pathname = folder, saved, intercept) {
   });
   const main = el("main");
   const mounts = [];
-  let live, link;
-  mountHistory({ main, el, crumbs() {}, reveal() {}, permalink(value) { link = value; },
+  let live, link, path;
+  mountHistory({ main, el, crumbs(p, doc) { path = [p, doc]; }, reveal() {}, permalink(value) { link = value; },
     mountInspector(slot, model, options) {
       assert.ok(main.contains(slot));
       assert.ok(!live);
+      slot.append(options.actions);
       live = { model, options, offset: options.initialPosition?.offset ?? 0,
         position() { return { offset: this.offset }; },
         update(next) { this.model = next; return Promise.resolve(); },
@@ -119,74 +120,110 @@ function browser(t, pathname = folder, saved, intercept) {
     history.state = state;
     fire(win, "popstate", { state });
   };
-  return { calls, mounts, main, doc, win, history, location, click, pop, find, all, fire, findClass,
+  return { path: () => path, calls, mounts, main, doc, win, history, location, click, pop, find, all, fire, findClass,
     state: () => history.state.memcoreHistory, link: () => link, live: () => live };
 }
 
-test("a folder opens on the newest change and restores it after leaving its scope", async (t) => {
-  const b = browser(t, folder, { memcoreHistory: { view: "timeline", selected: id(1) } });
+test("a folder stays in the header across versions and ignores earlier browser formats", async (t) => {
+  const b = browser(t, folder, { memcoreHistory: { format: 1, path: folder, doc: docID, range: range(1) } });
   await until(b.live);
   assert.deepEqual(b.live().model.range, range(2));
   assert.equal(b.link(), "memcore://app/history/version/" + id(2));
   assert.ok(b.all(b.main).find((e) => e.tag === "label").hidden);
-  b.click("Document");
-  await until(() => b.mounts.length === 2);
-  assert.equal(b.location.pathname, folder);
-  b.live().options.onSelection({ ...b.live().model, range: range(3) });
-  b.click("Level");
-  await until(() => b.mounts.length === 3);
-  assert.equal(b.calls.at(-1).params.get("scope"), "work/notes");
-  assert.deepEqual(b.live().model.range, range(2));
-  assert.ok(b.doc.activeElement);
+  assert.deepEqual(b.path(), ["work/notes", false]);
+  assert.ok(b.live().options.actions.contains(b.find("Version")));
+  b.live().options.onSelection({ ...b.live().model, range: range(1) });
+  assert.deepEqual(b.path(), ["work/notes", false]);
+  assert.ok(!b.find("Level") && !b.find("Document") && !b.find("Pin left"));
+  assert.ok(!("pin" in b.state()) && !("origin" in b.state()));
 });
 
 test("Back, Forward and a reload preserve separate positions without another selection", async (t) => {
   const b = browser(t);
   await until(b.live);
   b.live().offset = 120;
-  b.click("Document history", { metaKey: true });
+  assert.ok(b.find("Document history").href.endsWith("/version/" + id(2)));
+  assert.equal(b.click("Document history", { metaKey: true }), true);
   assert.equal(b.location.pathname, folder);
   b.click("Document history");
   await until(() => b.mounts.length === 2);
   const origin = { memcoreHistory: { entry: 0 } };
   const destination = b.history.state;
+  assert.equal(b.location.pathname, versionPath);
+  assert.deepEqual(b.live().model.range, range(2));
+  assert.ok(b.find("Document history").hidden);
   b.live().offset = 780;
   b.pop(folder, origin);
   await until(() => b.mounts.length === 3);
   assert.equal(b.live().offset, 120);
-  b.pop(docPath, destination);
+  b.pop(versionPath, destination);
   await until(() => b.mounts.length === 4);
   assert.equal(b.live().offset, 780);
   b.fire(b.win, "pagehide");
-  const again = browser(t, docPath, b.history.state);
+  const again = browser(t, versionPath, b.history.state);
   await until(again.live);
   assert.equal(again.live().offset, 780);
   assert.equal(again.live().options.terms.item, "document");
 });
 
-test("a direct version, pin and unpin keep the right version and refresh the comparison", async (t) => {
+test("the document path stays fixed across a move", async (t) => {
+  const b = browser(t, docPath);
+  await until(b.live);
+  assert.deepEqual(b.path(), [rows[0].path, true]);
+  b.live().options.onSelection({ ...b.live().model, range: range(1) });
+  assert.deepEqual(b.path(), [rows[0].path, true]);
+  assert.ok(b.link().endsWith(id(1)));
+});
+
+test("a direct version uses the requested path and offers the complete document", async (t) => {
   const b = browser(t, versionPath);
   await until(b.live);
-  const view = b.live();
   assert.equal(b.calls[0].params.get("id"), id(2));
-  assert.deepEqual(view.model.range, range(2));
-  const key = view.model.key;
-  b.click("Pin left");
-  await until(() => view.model.key !== key);
-  assert.equal(view.options.allowSelection({ range: range(2, 3) }), false);
-  assert.equal(view.options.allowSelection({ range: range(1) }), false);
-  assert.deepEqual(view.model.entries.map((e) => e.id), [id(2), id(3)]);
-  b.click("Unpin");
-  await until(() => view.model.key === key);
-  assert.deepEqual(view.model.range, range(2));
-  b.click("Level");
-  await until(() => b.mounts.length === 2);
-  assert.equal(b.calls.at(-1).params.get("scope"), "work");
+  assert.deepEqual(b.live().model.range, range(2));
+  assert.deepEqual(b.live().model.entries.map((e) => e.id), [id(1), id(2), id(3)]);
+  assert.deepEqual(b.path(), [rows[1].path, true]);
+});
+
+test("a level with no changes can include child levels", async (t) => {
+  const b = browser(t, "/-/history/scope/work", null, (p) => ({
+    rows: p.has("recursive") ? rows : [], can_recurse: true,
+  }));
+  await until(() => b.main.textContent.includes("No changes."));
   const check = b.all(b.main).find((e) => e.tag === "input");
+  for (let e = check; e; e = e.parentElement) assert.ok(!e.hidden);
   check.checked = true;
   b.fire(check, "change");
-  await until(() => b.mounts.length === 3);
+  await until(b.live);
   assert.equal(b.calls.at(-1).params.get("recursive"), "1");
+  assert.ok(b.live().options.actions.contains(check));
+  assert.deepEqual(b.live().model.range, range(3));
+  assert.deepEqual(b.path(), ["work", false]);
+});
+
+test("the keyboard can return from an unreadable Version to the same mounted diff", async (t) => {
+  const b = browser(t, docPath, null, (p) => {
+    if (p.has("id")) throw new Error("offline");
+  });
+  await until(b.live);
+  b.click("Version");
+  await until(() => b.main.textContent.includes("could not read"));
+  assert.equal(b.doc.activeElement, b.find("Back to diff"));
+  b.click("Back to diff");
+  assert.equal(b.doc.activeElement, b.find("Version"));
+  assert.equal(b.mounts.length, 1);
+  assert.equal(b.state().version, false);
+});
+
+test("retry recovers a failed list without changing the route", async (t) => {
+  let fail = true;
+  const b = browser(t, folder, null, () => {
+    if (fail) throw new Error("offline");
+  });
+  await until(() => b.find("Retry"));
+  fail = false;
+  b.click("Retry");
+  await until(b.live);
+  assert.equal(b.location.pathname, folder);
 });
 
 test("inspection and Version follow the active endpoint, even with an unavailable parent", async (t) => {
@@ -202,13 +239,13 @@ test("inspection and Version follow the active endpoint, even with an unavailabl
   b.click("Version");
   await until(() => b.main.textContent.includes("private body"));
   assert.ok(!JSON.stringify(b.history.state).includes("private body"));
-  b.click("Diff");
+  b.click("Back to diff");
   options.onSelection({ ...q, focus: null });
   options.onItem(docID);
   assert.ok(b.link().endsWith(id(3)));
   options.onItem(null);
-  assert.ok(!b.link().endsWith(id(3)));
-  assert.ok(b.find("Version").disabled);
+  assert.ok(b.link().endsWith(id(3)));
+  assert.ok(!b.find("Version").disabled);
 });
 
 test("wrong direct ids and missing direct targets never open the latest change", async (t) => {
@@ -258,7 +295,7 @@ test("incompatible positions are discarded, and saved Version loads independentl
   const next = browser(t, docPath, b.history.state);
   await until(() => next.main.textContent.includes("private body"));
   assert.equal(next.live().offset, 0);
-  assert.equal(next.find("Version").attrs["aria-pressed"], "true");
+  assert.ok(!next.findClass(next.main, "history-source").hidden);
 });
 
 test("a fragment with no state keeps the document entry and its version", async (t) => {
@@ -267,26 +304,61 @@ test("a fragment with no state keeps the document entry and its version", async 
   b.click("Document history");
   await until(() => b.mounts.length === 2);
   b.click("Version");
-  b.pop(docPath, null);
+  b.pop(versionPath, null);
   assert.equal(b.state().entry, 1);
-  assert.equal(b.state().version, true);
+  assert.equal(b.state().version, id(2));
   assert.deepEqual(b.state().range, range(2));
   assert.equal(b.mounts.length, 2);
 });
 
-for (const name of ["Document", "Document history"]) {
-  test("an off-scope version restores the origin inspection through " + name, async (t) => {
-    const b = browser(t);
-    await until(b.live);
-    b.live().options.onSelection({ ...b.live().model, range: range(1, 2), focus: id(1) });
-    b.live().offset = 36;
-    b.click(name);
-    await until(() => b.mounts.length === 2);
-    b.live().options.onSelection({ ...b.live().model, range: range(3) });
-    b.click("Level");
-    await until(() => b.mounts.length === 3);
-    assert.deepEqual(b.live().model.range, range(1, 2));
-    assert.equal(b.live().model.focus, id(1));
-    assert.equal(b.live().offset, 36);
+test("Document history keeps an older version on ordinary and modified clicks and Back restores the inspection", async (t) => {
+  const b = browser(t);
+  await until(b.live);
+  b.live().options.onSelection({ ...b.live().model, range: range(1, 2), focus: id(1) });
+  b.live().offset = 36;
+  const origin = b.history.state;
+  assert.equal(b.find("Document history").href, "memcore://app/history/version/" + id(1));
+  assert.equal(b.click("Document history", { ctrlKey: true }), true);
+  assert.equal(b.location.pathname, folder);
+  assert.equal(b.click("Document history"), false);
+  await until(() => b.mounts.length === 2);
+  assert.deepEqual(b.live().model.range, range(1));
+  b.live().options.onSelection({ ...b.live().model, range: range(3) });
+  b.pop(folder, origin);
+  await until(() => b.mounts.length === 3);
+  assert.deepEqual(b.live().model.range, range(1, 2));
+  assert.equal(b.live().model.focus, id(1));
+  assert.equal(b.live().offset, 36);
+});
+
+test("a range with one document keeps Version after a failed first parent read", async (t) => {
+  const b = browser(t, docPath, null, (p) => {
+    if (p.get("id") === id(1)) throw new Error("offline");
   });
-}
+  await until(b.live);
+  const { model, options } = b.live();
+  const q = { ...model, range: range(2, 3) };
+  options.onSelection(q);
+  const signal = new AbortController().signal;
+  await assert.rejects(options.compare(q, signal).read(docID, signal));
+  options.onItem(null);
+  assert.equal(b.find("Version").disabled, false);
+  b.click("Version");
+  await until(() => b.main.textContent.includes("private body"));
+  assert.equal(b.calls.at(-1).params.get("id"), id(3));
+});
+
+test("a changed range cannot show a different document in Version after reload", async (t) => {
+  const other = { ...row(4), doc_id: "c".repeat(32) };
+  const b = browser(t, folder, null, () => ({ rows: [other, ...rows] }));
+  await until(b.live);
+  b.live().options.onSelection({ ...b.live().model, range: range(1, 4) });
+  b.live().options.onItem(other.doc_id);
+  b.click("Version");
+  b.fire(b.win, "pagehide");
+  const next = browser(t, folder, b.history.state, () => ({ rows: [row(5), other, ...rows] }));
+  await until(next.live);
+  next.live().options.onItem(docID);
+  assert.ok(next.findClass(next.main, "history-source").hidden);
+  assert.ok(next.calls.every((call) => !call.params.has("id")));
+});

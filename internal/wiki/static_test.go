@@ -234,9 +234,9 @@ func TestLinksKeepScheme(t *testing.T) {
 	}
 	hv := string(historyView)
 	for _, want := range []string{
-		`titlePath.href = schemeOf(path);`,
-		`const href = historyOf("doc", row.doc_id);`,
-		`permalink(historyOf("version", row.version_id));`,
+		`const href = historyOf("version", row.version_id);`,
+		`documentLink.href = href;`,
+		`permalink(href);`,
 	} {
 		if !strings.Contains(hv, want) {
 			t.Errorf("history-view.js holds no %s", want)
@@ -319,14 +319,14 @@ func TestReviewPageWritesNothing(t *testing.T) {
 }
 
 func TestHistoryHeaderStyles(t *testing.T) {
-	if rule, _ := cssRule(t, "main:has(.history-page)"); !strings.Contains(rule, "padding-inline: 0") {
+	if rule, _ := cssRule(t, "main:has(.history-page)"); !strings.Contains(rule, "padding: 0") {
 		t.Error("use the whole narrow viewport for History")
 	}
 	if rule, _ := cssRule(t, ".history-reader"); !strings.Contains(rule, "overflow: auto") {
 		t.Error("keep overflow inside the inspector on small touch screens")
 	}
-	if _, ok := cssRule(t, ".history-stack:not([hidden])"); !ok {
-		t.Error("apply the grid only to a visible stack")
+	if _, ok := cssRule(t, ".history-page"); !ok {
+		t.Error("place History under the header")
 	}
 	crumbs, ok := cssRule(t, ".bar .crumbs")
 	if !ok || !regexp.MustCompile(`max-height:\s*44px`).MatchString(crumbs) || !regexp.MustCompile(`overflow:\s*auto`).MatchString(crumbs) {
@@ -412,7 +412,7 @@ func TestWikiTheme(t *testing.T) {
 	for file, classes := range map[string][]string{
 		"wiki.js":         {"gr-table", "gr-code", "gr-result", "gr-action", "gr-nav", "gr-search", "gr-prose", "gr-link", "gr-notice", "gr-list", "aria-current"},
 		"review.js":       {"gr-notice", "gr-code", "gr-link"},
-		"history-view.js": {"gr-notice", "gr-nav", "gr-action", "gr-link", "aria-pressed"},
+		"history-view.js": {"gr-notice", "gr-action", "gr-link", "actions"},
 	} {
 		js := pageFile(t, file)
 		for _, class := range classes {
