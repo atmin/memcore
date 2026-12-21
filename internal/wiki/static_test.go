@@ -189,17 +189,17 @@ func TestLinksKeepScheme(t *testing.T) {
 	}
 	for _, want := range []string{
 		`const canonical = schemeHref(a.getAttribute("href"), location.href);`,
-		`el("a", { href: schemeOf(line.path) }, line.name)`,
-		`el("a", { href: schemeOf(node.path), tabindex: "-1" }, node.name)`,
-		`el("a", { href: schemeOf(m.path), tabindex: "-1" }, ...kids)`,
-		`el("a", { class: "mono", href: schemeOf(h.path) }, h.path)`,
+		`el("a", { class: "gr-link", href: schemeOf(line.path) }, line.name)`,
+		`el("a", { class: "gr-link", href: schemeOf(node.path), tabindex: "-1" }, node.name)`,
+		`el("a", { class: "gr-result", "aria-current": String(i === index), href: schemeOf(m.path), tabindex: "-1" }, ...kids)`,
+		`el("a", { class: "mono gr-link", href: schemeOf(h.path) }, h.path)`,
 		`document.addEventListener("click", follow);`,
 		`document.addEventListener("auxclick", follow);`,
 		`const to = httpHref(a.getAttribute("href"));`,
 		`location.assign(to);`,
 		`window.open(to, "_blank", "noopener");`,
-		`el("a", { href: rawOf(p) }, "Raw")`,
-		`el("a", { href: httpHref(rawOf(p)), download: p.slice(p.lastIndexOf("/") + 1) }, "Download")`,
+		`el("a", { class: "gr-link", href: rawOf(p) }, "Raw")`,
+		`el("a", { class: "gr-link", href: httpHref(rawOf(p)), download: p.slice(p.lastIndexOf("/") + 1) }, "Download")`,
 		`historyOf("scope", page.path)`,
 		`historyOf("doc", page.doc_id)`,
 	} {
@@ -212,11 +212,11 @@ func TestLinksKeepScheme(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`<a class="brand" href="memcore:///">`,
+		`<a class="brand gr-link" href="memcore:///">`,
 		`<nav id="memcore.crumbs" class="crumbs" aria-label="Path"></nav>
-  <a id="memcore.permalink" class="permalink" href="memcore:///" aria-label="Copy link">`,
-		`<a id="memcore.review" class="review" href="memcore://app/review">`,
-		`<a class="search" href="memcore://app/search">`,
+  <a id="memcore.permalink" class="permalink gr-link" href="memcore:///" aria-label="Copy link">`,
+		`<a id="memcore.review" class="review gr-link" href="memcore://app/review">`,
+		`<a class="search gr-link" href="memcore://app/search">`,
 	} {
 		if !strings.Contains(string(page), want) {
 			t.Errorf("index.html holds no %s", want)
@@ -264,7 +264,7 @@ func TestEmptyRootNamesImport(t *testing.T) {
 	for _, want := range []string{
 		`if (!(page.lines || []).length) {`,
 		`"The store holds no document. "`,
-		`el("code", {}, "memcore import <dir>")`,
+		`el("code", { class: "gr-code" }, "memcore import <dir>")`,
 		`"Folder is empty"`,
 	} {
 		if !strings.Contains(string(js), want) {
@@ -319,10 +319,16 @@ func TestReviewPageWritesNothing(t *testing.T) {
 }
 
 func TestHistoryHeaderStyles(t *testing.T) {
+	if rule, _ := cssRule(t, "main:has(.history-page)"); !strings.Contains(rule, "padding-inline: 0") {
+		t.Error("use the whole narrow viewport for History")
+	}
+	if rule, _ := cssRule(t, ".history-reader"); !strings.Contains(rule, "overflow: auto") {
+		t.Error("keep overflow inside the inspector on small touch screens")
+	}
 	if _, ok := cssRule(t, ".history-stack:not([hidden])"); !ok {
 		t.Error("apply the grid only to a visible stack")
 	}
-	crumbs, ok := cssRule(t, ".bar:has(.history-crumb) .crumbs, body:has(.history-page) .crumbs")
+	crumbs, ok := cssRule(t, ".bar .crumbs")
 	if !ok || !regexp.MustCompile(`max-height:\s*44px`).MatchString(crumbs) || !regexp.MustCompile(`overflow:\s*auto`).MatchString(crumbs) {
 		t.Errorf("history breadcrumbs do not scroll within the header: %s", crumbs)
 	}
@@ -330,7 +336,7 @@ func TestHistoryHeaderStyles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selector := regexp.QuoteMeta(".bar:has(.history-crumb), body:has(.history-page) .bar")
+	selector := regexp.QuoteMeta(".gr-theme .bar")
 	if regexp.MustCompile(selector + `\s*\{[^}]*\bheight:\s*auto`).Match(css) {
 		t.Error("the mobile history header can grow beyond its normal height")
 	}
@@ -384,16 +390,58 @@ func ruleIn(css, selector string) (string, bool) {
 	return m[1], true
 }
 
-// TestFullWidth checks that the content of the wiki uses the whole window: main has no maximum width and no auto
-// margin, and starts 24 px from the left: the second of two or three values of its padding. A footer, when the page
-// has one, follows the same rule.
+func TestWikiTheme(t *testing.T) {
+	if rule, _ := cssRule(t, ".bar .crumbs :focus-visible"); !strings.Contains(rule, "outline-offset: -") {
+		t.Error("show focus inside the scrollable crumbs")
+	}
+	if rule, _ := cssRule(t, ".menu"); !strings.Contains(rule, "box-sizing: border-box") || !strings.Contains(rule, "max-width: min(312px,") {
+		t.Error("fit a menu within the reserved 320px")
+	}
+
+	page := get(t, testServer(fakeBackend{}), "/").Body.String()
+	if !strings.Contains(page, "<html lang=\"en\" class=\"gr-theme\">") || !strings.Contains(page, "class=\"bar gr-nav\"") {
+		t.Error("use the theme at the root and on the bar")
+	}
+	for _, style := range append(ribbonFiles[:5:5], "wiki.css") {
+		var ok bool
+		_, page, ok = strings.Cut(page, "/-/static/"+style)
+		if !ok {
+			t.Fatalf("missing or misplaced style %s", style)
+		}
+	}
+	for file, classes := range map[string][]string{
+		"wiki.js":         {"gr-table", "gr-code", "gr-result", "gr-action", "gr-nav", "gr-search", "gr-prose", "gr-link", "gr-notice", "gr-list", "aria-current"},
+		"review.js":       {"gr-notice", "gr-code", "gr-link"},
+		"history-view.js": {"gr-notice", "gr-nav", "gr-action", "gr-link", "aria-pressed"},
+	} {
+		js := pageFile(t, file)
+		for _, class := range classes {
+			if !strings.Contains(js, class) {
+				t.Errorf("%s lacks %s", file, class)
+			}
+		}
+	}
+	css := pageFile(t, "wiki.css")
+	for _, bad := range []string{"#fff", "--bg:", ":root", "box-shadow", ".ribbon-", ".cmp-", "--mono:", "prefers-color-scheme"} {
+		if strings.Contains(css, bad) {
+			t.Errorf("wiki.css holds %s", bad)
+		}
+	}
+	for _, name := range []string{"*", "a", "input", "button", "pre", "code", ".line", ".gr-theme"} {
+		if _, ok := ruleIn(css, name); ok {
+			t.Errorf("global rule for %s", name)
+		}
+	}
+}
+
+// TestFullWidth checks that the content uses the whole window and the theme spacing.
 func TestFullWidth(t *testing.T) {
 	rule, ok := cssRule(t, "main")
 	if !ok {
 		t.Fatal("wiki.css holds no rule for main")
 	}
-	if !regexp.MustCompile(`padding:\s*\S+\s+24px(\s+\S+)?\s*;`).MatchString(rule) {
-		t.Errorf("main has no left padding of 24px: %s", rule)
+	if !strings.Contains(rule, "var(--gr-theme-space)") {
+		t.Error("main needs theme spacing")
 	}
 	for _, selector := range []string{"main", ".foot"} {
 		rule, ok := cssRule(t, selector)
@@ -467,7 +515,8 @@ func TestHighlightAfterCleaning(t *testing.T) {
 	clean := strings.Index(body, "DOMPurify.sanitize(")
 	links := strings.Index(body, "fixLinks(parsed.content);")
 	colour := strings.Index(body, "highlightCode(")
-	if clean < 0 || links < 0 || colour < 0 || !(clean < links && links < colour) {
+	style := strings.Index(body, "classList.add(")
+	if style < clean || clean < 0 || links < 0 || colour < 0 || !(clean < links && links < colour) {
 		t.Errorf("renderDocument does not clean, fix the links and then highlight, in that order:\n%s", body)
 	}
 	start = strings.Index(js, "function highlightCode(root) {")
@@ -573,7 +622,7 @@ func TestSourceIsRawText(t *testing.T) {
 	}
 	for _, want := range []string{
 		".source .ln::before { content: attr(data-line); }",
-		".source.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }",
+		"pre.source.gr-code.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }",
 		".source.wrap .line { position: relative; min-height: 1.5em; padding-left: calc(5ch + 16px); }",
 		".source.wrap .ln { position: absolute; top: 0; left: 0; }",
 	} {

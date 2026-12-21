@@ -87,7 +87,7 @@ export function historyComparison(version, earlier, { leftID = version.parents[0
 // historySource uses the numbered Source lines and keeps old Markdown as text.
 export function historySource(el, path, text, prism) {
   const lines = highlightLines(text, languageOf(path, text), prism);
-  return el("pre", { class: "source" }, el("code", {}, lines === null ? text : renderLines(el, lines, true)));
+  return el("pre", { class: "source gr-code" }, el("code", {}, lines === null ? text : renderLines(el, lines, true)));
 }
 
 // latestRequest cancels an earlier read. Check the signal after a reply before changing the page.

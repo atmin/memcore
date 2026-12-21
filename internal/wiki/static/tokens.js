@@ -140,7 +140,7 @@ export function tokenLines(tokens) {
 export function renderLines(make, lines, numbered) {
   return lines.map((runs, i) => {
     const n = String(i + 1);
-    const kids = numbered ? [make("a", { class: "ln", href: "#L" + n, "aria-hidden": "true", tabindex: "-1", "data-line": n })] : [];
+    const kids = numbered ? [make("a", { class: "ln gr-link", href: "#L" + n, "aria-hidden": "true", tabindex: "-1", "data-line": n })] : [];
     for (const run of runs) kids.push(run.classes.length ? make("span", { class: run.classes.join(" ") }, run.text) : run.text);
     if (i < lines.length - 1) kids.push("\n");
     return make("span", numbered ? { class: "line", id: "L" + n } : { class: "line" }, kids);

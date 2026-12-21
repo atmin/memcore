@@ -124,7 +124,7 @@ test("renderLines with numbers", () => {
   nodes.forEach((n, i) => {
     const num = String(i + 1);
     assert.deepEqual(n.attrs, { class: "line", id: "L" + num });
-    assert.deepEqual(n.kids[0], { tag: "a", attrs: { class: "ln", href: "#L" + num, "aria-hidden": "true", tabindex: "-1", "data-line": num }, kids: [] });
+    assert.deepEqual(n.kids[0], { tag: "a", attrs: { class: "ln gr-link", href: "#L" + num, "aria-hidden": "true", tabindex: "-1", "data-line": num }, kids: [] });
   });
   assert.deepEqual(nodes[0].kids.slice(1), ["one <script>", "\n"]);
   assert.deepEqual(nodes[1].kids.slice(1), [{ tag: "span", attrs: { class: "t-keyword" }, kids: ["two"] }, "\n"]);

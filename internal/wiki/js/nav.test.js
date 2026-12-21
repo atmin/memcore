@@ -264,6 +264,8 @@ test("finderRows", () => {
 });
 
 test("acceptLine", () => {
+  const full = "a".repeat(64);
+  assert.equal(acceptLine([full]), "memcore accept " + full);
   assert.equal(acceptLine(["0123456789ab"]), "memcore accept 0123456789ab");
   assert.equal(acceptLine(["0123456789ab", "ba9876543210"]), "memcore accept 0123456789ab ba9876543210");
 });
