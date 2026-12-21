@@ -174,6 +174,11 @@ Read the long` + skillExample + `
 Look at the diff.
 Keep the notes.
 <script>document.title = "PWNED by a diff"</script>
+
+[a link](https://example.com/)
+
+![an image](https://example.com/image.png)
+
 ` + skillPrepare + skillDisposable + skillCurrent + "Run the smoke test against a disposable store.\n" + skillEvidence + skillResults
 
 	skillPrepare = `
@@ -501,6 +506,63 @@ type: project
 		}
 		parents = []string{version.ID}
 	}
+	for _, tc := range []struct {
+		name        string
+		size, lines int
+	}{
+		{"bytes.sh", limit, 0}, {"bytes-over.sh", limit + 1, 0}, {"prism.sh", limit / 4, 0}, {"prism-over.sh", limit/4 + 1, 0},
+		{"lines.sh", 0, 10000}, {"lines-over.sh", 0, 10001},
+	} {
+		var parent []string
+		for _, word := range []string{"one", "two"} {
+			text := "echo " + word + "\n"
+			if tc.lines > 0 {
+				text += strings.Repeat("echo line\n", tc.lines-2) + "echo end"
+			} else {
+				text += padding[:tc.size-len(text)]
+			}
+			v, err := st.Write(sqlstore.Change{Level: "boundary", Kind: "script", Name: tc.name, Parents: parent, Body: []byte(text), Reason: "Step " + word})
+			if err != nil {
+				return fmt.Errorf("write %s: %w", tc.name, err)
+			}
+			if len(parent) == 0 {
+				if err := st.Accept([]string{v.ID}); err != nil {
+					return fmt.Errorf("set the baseline of %s: %w", tc.name, err)
+				}
+			}
+			parent = []string{v.ID}
+		}
+	}
+	return nil
+}
+
+// rangeFixture interleaves two documents. The same path names both before their moves.
+func rangeFixture(st *sqlstore.Store) error {
+	var rows sqlstore.RowSet
+	add := func(doc, name, text, reason string, parents ...string) string {
+		body := []byte("echo " + text + "\n")
+		fields := sqlstore.Fields{Level: "range", Kind: "script", Doc: strings.Repeat(doc, 32), Name: name, Body: sqlstore.BodyHash(body), Parents: parents}
+		id := sqlstore.VersionID(fields)
+		when := time.Date(2026, time.December, len(rows.Versions)+1, 12, 0, 0, 0, time.Local)
+		rows.Versions = append(rows.Versions, sqlstore.Version{ID: id, Fields: fields, Reason: reason, Machine: "wiki-check", Time: when.UnixNano()})
+		rows.Bodies = append(rows.Bodies, body)
+		return id
+	}
+	base := add("a", "one.sh", "base", "Start the script.")
+	edit := add("a", "one.sh", "edit", "Edit the command.", base)
+	other := add("b", "one.sh", "another", "Use the same path for another document.")
+	move := add("a", "two.sh", "edit", "Move the first script.", edit)
+	back := add("a", "two.sh", "base", "Restore the original text.", move)
+	add("a", "two.sh", "left", "Choose the first command.", back)
+	add("a", "two.sh", "right", "Choose the competing command.", back)
+	add("a", "two.sh", "gap", "Keep a change with a missing parent.", strings.Repeat("f", 64))
+	add("b", "three.sh", "another", "Move the second script.", other)
+	if _, _, err := st.IngestPass([]sqlstore.IngestObject{{Name: "range/rows", Rows: rows}}); err != nil {
+		return fmt.Errorf("ingest the range fixture: %w", err)
+	}
+	if err := st.Accept([]string{back, other}); err != nil {
+		return fmt.Errorf("set the range baselines: %w", err)
+	}
 	return nil
 }
 
@@ -619,6 +681,10 @@ func run() error {
 		st.Close()
 		return err
 	}
+	if err := rangeFixture(st); err != nil {
+		st.Close()
+		return err
+	}
 	if err := timelineFixture(st); err != nil {
 		st.Close()
 		return err
@@ -661,7 +727,7 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
 5. The name link "fact" opens %[1]s/work/memories/fact.md in the same tab.
 6. The link "a link of the scheme" opens %[1]s/work/memories/fact.md in the same tab.
 7. The link "the start page of the scheme" opens %[1]s/ in the same tab.
-8. The content starts 24 px from the left. A click on the icon after the crumbs shows a check, and copies
+8. The content uses the full width. A click on the icon after the crumbs shows a check, and copies
    memcore:///work/memories/hostile.md. A drag of the icon to the bookmarks bar keeps that address. Do not open
    the bookmark: it would use the installed launcher and its store.
 9. %[1]s/work shows the folder, with the memories fact, hostile and release-checks. A hover on fact shows
@@ -684,29 +750,21 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     type menus, and press Enter: the note opens.
 17. Escape closes the box, and so does a click outside it. Tab keeps the focus in the box. Cmd+P on macOS, or
     Ctrl+P on another system, still opens the print dialog of the browser.
-18. Every page shows Review (5) in the header. Click it and check that it opens %[1]s/-/review.
-    Check that the wiki loads viewer.js and viewer.css once each from its own origin.
-    Expect no diff.js and no Content Security Policy errors. Give the comparisons at least 720 CSS px.
-    Four comparisons open in Side by side. work/bin/run.sh adds every line, with /dev/null on the left.
-    work/bin/retire.sh removes every line, with /dev/null on the right and a note about the forget.
-    work/bin/after-rename.sh names before-rename.sh on the left and after-rename.sh on the right.
-    work/bin/missing.sh shows the note "Its body has not arrived." It has no comparison or view buttons.
-19. In both themes, check the signs, line numbers and bands for added, removed and changed lines.
-    Check that the marks in changed lines match the words that differ. A whole addition or removal tapers to its empty side.
-    The line <script>document.title = "PWNED by a diff"</script> shows as text. The tab title never starts with PWNED.
-20. Resize while the comparison stays at least 720 CSS px wide. The long line in the skill wraps.
-    Scroll the page. The columns move at different speeds through long changes, and the bands stay attached.
-    Below 720 CSS px, the comparisons show Unified and disable Side by side.
-    Widen them again. They restore Side by side.
-21. Give the skill comparison focus with Tab or a click. Press Down twice, then Up.
-    Each key visits a changed block, marks its lines and band, and centers it where there is room.
-    Repeat in the renamed script. Its keys leave the skill's active block alone.
-    Try the keys with a text selection, and with a menu open. Try Cmd+P or Ctrl+P.
-22. Choose Unified in the skill. It shows the unified diff with hunk lines. The other comparisons keep Side by side.
-    Narrow and widen the comparison again. The skill keeps Unified until you choose Side by side.
-    The network panel shows one request to /-/api/review. A change of view sends no request.
-23. One click on a line memcore accept <version> selects the whole line. The line at the top names all five versions.
-    Check that the individual and combined commands stay the same in both views. The page has no control that runs accept.
+18. Open %[1]s/-/review. Check one GET of /-/api/review for the header and the reader.
+    Count the held versions. Compare the selectable commands with their full ids. No control runs a command.
+19. Select the rename, the forget, the skill and the missing script. Check names, notes and the conflict notice.
+    In range/bin/three.sh the text stays the same through a move.
+20. In both readers try the tree, folds, change navigation, scrolling, numbered Unified and Split.
+    Try Markdown where offered. Links and images in comparisons must stay inert.
+21. Resize each comparison through 719 and 720 CSS pixels with the sidebar open and closed.
+    Split needs at least 720 pixels. Check that long changes stay aligned and the controls remain visible.
+22. Compare the scripts under boundary in Review and at %[1]s/-/history/scope/boundary.
+    Both sides of bytes.sh have 1 MiB. Both sides of lines.sh have 10,000 lines.
+    The extra byte in bytes-over.sh and the extra line in lines-over.sh disable Split.
+    At 720 CSS pixels or wider, prism.sh and prism-over.sh both allow Split.
+    Prism highlights only prism.sh. The extra byte in prism-over.sh exceeds 256 KiB.
+23. Check all pages at 1280 and 390 CSS pixels in light and dark modes. Try zoom and forced colors.
+    Check focus, the header, touch targets, menus, long paths, tables, empty results and errors.
 24. On %[1]s/work/memories/hostile.md, in the light and the dark scheme, the fence go shows colours, and the
     fence unknownlanguage stays plain. The fence html shows its script tag as text. Each Copy of a fence gives the
     whole block. Source shows [[fact]] as it is. The network panel shows no request for the raw text at a change
@@ -724,15 +782,10 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     %[1]s/-/raw/work/memories/hostile.md shows the tags as text, and the title never starts with PWNED. No
     request goes to example.com. run.sh and work/skills/check/SKILL.md show their notes with no bar, and
     %[1]s/-/raw/work/bin/run.sh and %[1]s/-/raw/work/skills/check/SKILL.md give 409.
-29. Open %[1]s/-/history/scope/work. The newest change revises release-checks.md.
-    At 720 CSS px or wider in the comparison, Diff opens in Side by side. It replaces a smoke test line,
-    removes the old tracker line and adds a check on an older store. Version shows the whole revised text.
-30. Include child levels. The list also shows work/app/memories/user.md. Choose the move of release-checks.md.
-    The detail shows both paths and says the text stayed the same. Open Document history and choose its first version.
-    Copy memcore://app/history/version/<id> from the header. Open %[1]s/-/history/version/<id> in a new tab of
-    the check. This keeps the check on the temporary wiki. The link still shows the version at
-    work/app/memories/release-checks.md. Back in the first tab restores the scope, its checkbox,
-    selected row and scroll. Repeat in a narrow window. Detail appears below the selected row.
+29. Open %[1]s/-/history/scope/work. History opens on the newest revision of release-checks.md.
+    Compare the selected change and its Version. Include child levels. Look for work/app/memories/user.md.
+30. Open Document history. Read an earlier version. Go Back and Forward. Each entry keeps its position.
+    Reload. Pin left and check the available descendants. Unpin and return to Level.
 31. Open %[1]s/work/plans/staging-rollout.md. The page shows the missing path and a history link.
     The first version shows the old plan and the forget has no body. Raw at
     %[1]s/-/raw/work/plans/staging-rollout.md gives 404. On the held skill at
@@ -748,63 +801,16 @@ The wiki of the check serves at %[1]s/. Open each address in Safari, Chrome and 
     Compare times and changes with the wiki. The CLI uses UTC. The wiki uses the browser's day and time.
     The revision's diff shows the same changes in both places. These commands start no resident memcore.
 
-33. Open %[1]s/-/history/scope/timeline in a browser with the same time zone as this command.
-    List opens first and shows five changes at local noon from 11 to 14 December 2026. Choose Timeline.
-    Level shows two document rows sharing a date axis. On release.md, choose 13 December. Its left endpoint
-    and diff come from the memory's 11 December version.
-    Check that the diff changes the smoke test, removes the old tracker and adds a check on the oldest store.
-    Choose Earlier. The 12 December forget compares with the 11 December version of rollout.md.
-    Choose Later. The 13 December change compares with the 11 December version of release.md again.
-34. Choose Document, choose Pin left, then choose Later. The 14 December version compares with 11 December.
-    Reload and check that the pin and the same two versions remain. Unpin to compare with 13 December.
-    Choose Earlier to step back. Check the reasons and paths above the diff.
-    Choose Version, reload and check the same selection and tab. Copy link gives the selected version's address.
-35. Choose Level again. The same change is selected on the shared axis. Choose List, open Document history
-    from a change and check that Back restores the list and selection. Repeat with Include child levels in work.
-36. In Timeline, Tab to the track and press Left and Right. They step one change at a time. Drag across several
-    dots. The endpoints preview the selection, and a release reads the comparison once. On a touch screen, start
-    a drag and interrupt it with a scroll. The former selection remains.
-37. Open %[1]s/-/history/scope/work, choose Timeline and find the count on release-checks.md. Open it and choose
-    a change by local time and short id. Change the window width and check that the groups redraw while the
-    selection stays. Below 720 CSS px in the timeline, the path labels stack above the tracks.
-38. Repeat in the light and dark schemes. Check that the dates, selected and earlier endpoints, focus, reason
-    and changed lines stay legible. Narrow the comparison to switch to Unified, then widen it again.
-39. In Review, find the Side by side comparison of work/skills/check/SKILL.md. Scroll down through the
-    addition above ## Current state. The old insertion point stays at the center as the new lines pass it.
-    When the heading reaches the center, the two copies meet there. Check the smaller change below it.
-    Continue through the removal of ## Staging sign-off. The new side holds the point where it was removed.
-    Scroll back up through both changes. The same lines meet in reverse, and each band stays attached.
-40. Focus the skill comparison and use Down and Up to visit its changed blocks. Each one centers when
-    there is room. Check that the first and last lines remain reachable on both sides.
-    Drag to select and copy several lines. The copied text keeps the words and omits the line numbers.
-    From the top of the comparison, use the browser's Find to reach "Keep the checksum manifest."
-    A match exposed as selected text in one column stays visible after alignment. The Find bar may only
-    highlight the match. In that case, try window.find("Keep the checksum manifest.") in the browser console
-    where available. Scroll away from the selected match and check that the view stays where you leave it.
-41. Open %[1]s/work/skills/check/SKILL.md and choose History. Select its held version and use Diff in List.
-    Give the comparison at least 720 CSS px. Repeat checks 39 and 40 while scrolling the detail panel.
-    Choose Timeline and repeat them while scrolling the page.
-42. In each of the three views, resize the comparison while it stays at least 720 CSS px wide.
-    Check that the wrapped lines and the bands still meet. Check both the light and dark schemes.
-    Switch to Unified and back to Side by side twice. Repeat a keyboard jump after switching back.
-    Narrow below 720 CSS px, then widen it again. The last choice of split or unified view returns.
-
-43. Open %[1]s/-/history/scope/limits in List. The first two versions each hold 1,048,576 UTF-8 bytes.
-    Select “Step two.” It opens in Side by side at a comparison width of 720 CSS px or more.
-    Select “Last step.” Its 1,048,577 bytes force Unified and disable Side by side.
-    In Version, both keep line numbers without Prism colours. Prism stops at 262,144 bytes.
-44. Select the second version in Diff with non-overlay scrollbars. Resize slowly across the width limit.
-    The short patch at 719 CSS px and the long split at 720 CSS px each settle without repeated switches.
-    In a narrow window, open %[1]s/work/skills/check/SKILL.md. Choose History and select the held version.
-    Widen List until the comparison reaches 720 CSS px. Repeat checks 39 and 40 while scrolling the detail panel.
-45. Focus a short Review comparison. Scroll until its first change sits behind the header.
-    Press Down. The change appears below the header.
-    Repeat in List at %[1]s/-/history/scope/work with the move to work/bin/after-rename.sh.
-    Keep the window wide and shorten it to about 205 CSS px. Scroll to the bottom of the list and the detail panel.
-46. In List at %[1]s/-/history/scope/timeline, select 13 December and open Document history.
-    Select several versions quickly and finish on 13 December. Only the comparison with 11 December remains.
-    Choose Timeline, Pin left, Later and Unpin. The comparison now uses 13 and 14 December.
-    Choose Version. No comparison remains. Back restores the scope list and the comparison of 11 and 13 December.
+33. Open %[1]s/-/history/scope/range. The newest change moves one.sh to three.sh.
+    Select 2 through 5 December. Two documents use one.sh. The first moves and returns to its original text.
+    Check the marks, inspect a version and return to the range. Open the details.
+    In History for %[1]s/work/skills/check/SKILL.md, select both versions.
+    Scroll down several screens. Inspect one version and return to the range. Check that the same line returns.
+34. Extend through 8 December. Each competing change has its own comparison. The gap lacks its first parent.
+    Choose Version to read the right side. Follow its full version link on this temporary server.
+35. Open %[1]s/-/history/scope/timeline. Select a range that includes the forgotten plan.
+    Confirm that only requested endpoints load. Delay and fail a read. Retry it and navigate during a read.
+    Check the restored page, console, headers and requests. Expect no write or external request.
 
 Ctrl-C ends the check.
 `, base, binary, cli, revised.ID)
