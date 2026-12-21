@@ -37,6 +37,6 @@ export function mountReview({ el, main, mountComparison, prism }, { waiting, not
     if (w.path) active.append(el("a", { class: "gr-link", href: schemeOf(w.path) }, w.path), " ");
     active.append(command([id]));
   }
-  const reader = mountComparison(slot, { items, read }, { terms: { item: "version", items: "versions" }, prism, onItem });
+  const reader = mountComparison(slot, { items, read, aggregate: false }, { terms: { item: "version", items: "versions" }, prism, onItem });
   return { dispose() { reader.dispose(); onItem(null); } };
 }

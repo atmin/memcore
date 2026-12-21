@@ -24,6 +24,7 @@ for (const count of [1, 3]) {
       return { dispose() { disposed = true; } };
     } }, { waiting, notices: ["<notice>"] });
     assert.equal(options.prism, 42);
+    assert.equal(source.aggregate, false);
     assert.deepEqual(options.terms, { item: "version", items: "versions" });
     assert.deepEqual(source.items.map((i) => i.id), waiting.map((w) => w.version_id));
     assert.equal(source.items[0].previousPath, "bin/b");
