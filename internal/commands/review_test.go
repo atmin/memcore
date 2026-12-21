@@ -944,6 +944,16 @@ func TestAnAcceptReachesAMachineThatJoinsAfterACompaction(t *testing.T) {
 // TestReviewPrintsExactly checks the whole print of review, byte for byte: the order of the blocks, the blank lines
 // between them, the notes of a block, a block with no changed lines, and the changed lines.
 func TestReviewPrintsExactly(t *testing.T) {
+	t.Run("move and flag", func(t *testing.T) {
+		_, s := reviewStore(t)
+		v := writeCheck(t, s)
+		acceptVersionsT(t, s, v)
+		next := writeVersionT(t, s, sqlstore.Change{Parents: []string{v.ID}, Kind: "script", Name: "run", Body: []byte(checkOne)})
+		want := "bin/run has a version that is not accepted: " + versionLabel(next) + "\nIt moves the document from bin/check.\nIt clears the executable flag.\n"
+		if got := reviewT(t); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
 	_, s := reviewStore(t)
 	v1 := writeCheck(t, s)
 	acceptVersionsT(t, s, v1)
@@ -1012,10 +1022,10 @@ func TestReviewPartsMatchTheText(t *testing.T) {
 
 	want := []reviewItem{
 		{path: "bin/check", version: v2.ID[:12], header: "bin/check has a version that is not accepted: " + versionLabel(v2),
-			oldName: "bin/check@" + v1.ID[:12], newName: "bin/check@" + v2.ID[:12], old: splitLines(checkOne), new: splitLines(checkTwo), lines: true},
+			oldName: "bin/check@" + v1.ID[:12], newName: "bin/check@" + v2.ID[:12], old: checkOne, new: checkTwo, lines: true},
 		{path: "bin/other", version: other.ID[:12], header: "bin/other has a version that is not accepted: " + versionLabel(other),
 			notes:   []string{"Its document has no accepted version.", "It sets the executable flag."},
-			oldName: "/dev/null", newName: "bin/other@" + other.ID[:12], new: splitLines("#!/bin/sh\necho other\n"), lines: true},
+			oldName: "/dev/null", newName: "bin/other@" + other.ID[:12], new: "#!/bin/sh\necho other\n", lines: true},
 	}
 	if fmt.Sprintf("%#v", items) != fmt.Sprintf("%#v", want) {
 		t.Errorf("reviewParts gives the items\n%#v\nwant\n%#v", items, want)

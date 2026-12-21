@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/atmin/git-ribbon/textdiff"
 	"io"
 	"io/fs"
 	"os"
@@ -406,7 +407,7 @@ func writeAtomic(p string, content []byte) error {
 // settingsDiff is the diff of two versions of the settings in the unified format, under one label, or "" when
 // they are equal.
 func settingsDiff(old, updated []byte, label string) string {
-	return unified(label, label+", after the change", splitLines(string(old)), splitLines(string(updated)))
+	return textdiff.Compare(string(old), string(updated)).Unified(label, label+", after the change")
 }
 
 // merge adds the additions to the record, each once. The first value of autoMemoryEnabled stays.

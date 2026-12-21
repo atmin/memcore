@@ -334,13 +334,13 @@ git diff -- go.mod go.sum
 go list -deps ./cmd/memcore | grep github.com/atmin/git-ribbon
 ```
 
-Check each file against the release. Only the viewer package should appear in the dependency list.
+Check each file against the release. Only the viewer and textdiff packages should appear in the dependency list.
 Update the hashes and the links to the tag. Check the licence against `$dir/../LICENSE`.
 Run the comparison checks and follow the printed browser checks for Review and History.
 
 ```sh
 go test -run '^(TestViewerAssets|TestViewerHashes|TestViewerWiring|TestVendorHashes|TestNoInlineScript|TestReviewPageWritesNothing)$' ./internal/wiki
-go test -run '^(TestUnifiedMatchesThePage|TestLineChangesPastTheBudget)$' ./internal/commands
+go test -run '^Test(History|Review|WikiReview|SettingsDiffBytes|ApplySettings|UndoSettings|StoreInitDryRun)' ./internal/commands
 node --test 'internal/wiki/js/*.test.js'
 go run ./scripts/wiki-check
 ```

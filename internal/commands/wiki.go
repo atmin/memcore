@@ -688,7 +688,7 @@ func (wikiBackend) Review(_ context.Context) (wiki.Review, error) {
 	for _, it := range items {
 		out.Waiting = append(out.Waiting, wiki.Waiting{
 			Path: it.path, Version: it.version, Header: it.header, Notes: it.notes,
-			OldName: it.oldName, NewName: it.newName, Old: strings.Join(it.old, ""), New: strings.Join(it.new, ""), Diff: it.lines,
+			OldName: it.oldName, NewName: it.newName, Old: it.old, New: it.new, Diff: it.lines,
 		})
 	}
 	return out, nil

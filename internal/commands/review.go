@@ -3,6 +3,7 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"github.com/atmin/git-ribbon/textdiff"
 	"io"
 	"slices"
 	"strings"
@@ -122,7 +123,7 @@ type reviewItem struct {
 	// oldName, newName, old and new are the texts of the changed lines and their names. old is the accepted
 	// version, or none.
 	oldName, newName string
-	old, new         []string
+	old, new         string
 	lines            bool // the block prints the changed lines; false when the body of the head is unreadable
 }
 
@@ -134,7 +135,7 @@ func (it reviewItem) text() string {
 		b.WriteString(n + "\n")
 	}
 	if it.lines {
-		b.WriteString(unified(it.oldName, it.newName, it.old, it.new))
+		b.WriteString(textdiff.Compare(it.old, it.new).Unified(it.oldName, it.newName))
 	}
 	return b.String()
 }
@@ -174,7 +175,7 @@ func reviewHead(s *sqlstore.Store, h sqlstore.Version, acs []sqlstore.Conflict) 
 		note("It forgets the document.")
 		it.newName = "/dev/null"
 	} else {
-		it.new, err = versionLines(s, h)
+		it.new, err = versionText(s, h)
 		if what, ok := unreadable(err); ok {
 			note("Its body %s.", what)
 			return it, nil
@@ -196,7 +197,7 @@ func reviewHead(s *sqlstore.Store, h sqlstore.Version, acs []sqlstore.Conflict) 
 		if base.Exec != h.Exec && !h.Forgotten {
 			note("%s", map[bool]string{true: "It sets the executable flag.", false: "It clears the executable flag."}[h.Exec])
 		}
-		a, err := versionLines(s, *base)
+		a, err := versionText(s, *base)
 		if what, ok := unreadable(err); ok {
 			note("Its accepted version %s has a body that %s, so it prints whole.", base.ID, what)
 		} else if err != nil {

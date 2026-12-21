@@ -576,3 +576,28 @@ func TestSettingsSafety(t *testing.T) {
 		}
 	})
 }
+
+func TestSettingsDiffBytes(t *testing.T) {
+	const header = "--- settings\n+++ settings, after the change\n"
+	const noLF = "\n\\ No newline at end of file\n"
+	for _, tc := range []struct{ old, next, want string }{
+		{"same", "same", ""},
+		{"", "{}\n", header + "@@ -0,0 +1 @@\n+{}\n"},
+		{"a\r\na\r\n\xff", "a\r\na\r\n\xfe", header + "@@ -1,3 +1,3 @@\n a\r\n a\r\n-\xff" + noLF + "+\xfe" + noLF},
+		{"0\n1\n2\n3\n4\n", "0\n1\n2\n3\n5\n", header + "@@ -2,4 +2,4 @@\n 1\n 2\n 3\n-4\n+5\n"},
+	} {
+		if got := settingsDiff([]byte(tc.old), []byte(tc.next), "settings"); got != tc.want {
+			t.Errorf("%q to %q: got %q, want %q", tc.old, tc.next, got, tc.want)
+		}
+	}
+	// The replacement exceeds the trace budget. Even the matching middle line appears on both sides.
+	body := func(prefix string) string {
+		return strings.Repeat(prefix+"x\n", 1050) + prefix + "middle\n" + strings.Repeat(prefix+"x\n", 1050)
+	}
+	old := "start\n" + body("") + "end\n"
+	next := strings.ReplaceAll(old, "x", "y")
+	want := header + "@@ -1,2103 +1,2103 @@\n start\n" + body("-") + strings.ReplaceAll(body("+"), "x", "y") + " end\n"
+	if got := settingsDiff([]byte(old), []byte(next), "settings"); got != want {
+		t.Error("wrong patch for a large replacement")
+	}
+}

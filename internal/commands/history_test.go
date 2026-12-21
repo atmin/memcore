@@ -60,6 +60,11 @@ func TestHistoryNamesEachKindOfChange(t *testing.T) {
 		t.Fatalf("the merge has the parents %v, want them sorted", merge.Parents)
 	}
 
+	for _, v := range []sqlstore.Version{move, flag, merge} {
+		if got := historyT(t, "bin/run", v.ID); got != "" {
+			t.Errorf("unchanged text printed %q", got)
+		}
+	}
 	lines := historyLines(t, historyT(t, "bin/run"), 9)
 
 	for _, tt := range []struct {
@@ -100,6 +105,12 @@ func TestHistoryNamesEachKindOfChange(t *testing.T) {
 
 func TestHistoryOfOneVersion(t *testing.T) {
 	s := openStoreT(t, storeEnv(t))
+	old := writeVersionT(t, s, sqlstore.Change{Kind: "script", Name: "old", Body: []byte("a\r\n\xff")})
+	next := writeVersionT(t, s, sqlstore.Change{Parents: []string{old.ID}, Kind: "script", Name: "new", Body: []byte("a\r\n\xfe")})
+	want := "--- bin/old@" + old.ID[:12] + "\n+++ bin/new@" + next.ID[:12] + "\n@@ -1,2 +1,2 @@\n a\r\n-\xff\n\\ No newline at end of file\n+\xfe\n\\ No newline at end of file\n"
+	if got := historyT(t, "bin/new", next.ID); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
 	v1 := writeVersionT(t, s, sqlstore.Change{Kind: "note", Name: "draft", Body: []byte("---\ndescription: Read when you need the draft.\n---\n\none\ntwo\n")})
 	v2 := writeVersionT(t, s, nextChange(v1, "---\ndescription: Read when you need the draft.\n---\n\none\nthree\n"))
 	gone := writeVersionT(t, s, forgetChange(v2))
@@ -125,6 +136,16 @@ func TestHistoryOfOneVersion(t *testing.T) {
 	} {
 		if out, err := run(t, t.TempDir(), "", append([]string{"history"}, args...)...); err == nil {
 			t.Errorf("history %s succeeded:\n%s", strings.Join(args, " "), out)
+		}
+	}
+	if err := s.Purge(v1.Body, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{v1.ID, v2.ID} {
+		out, err := run(t, t.TempDir(), "", "history", "notes/draft.md", id)
+		want := fmt.Sprintf("read the version %s: render %s: read the body %s: purged", v1.ID, v1.ID, v1.Body)
+		if out != "" || !errors.Is(err, sqlstore.ErrPurged) || err.Error() != want {
+			t.Errorf("%s printed %q with %v, want no output and %s", id, out, err, want)
 		}
 	}
 }

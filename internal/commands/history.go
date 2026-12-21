@@ -3,6 +3,7 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"github.com/atmin/git-ribbon/textdiff"
 	"io"
 	"math"
 	"slices"
@@ -406,17 +407,17 @@ func firstParent(v sqlstore.Version, byID map[string]sqlstore.Version) (sqlstore
 	return p, true, nil
 }
 
-// versionLines returns the lines of a version as show prints it, without the sessions of its document. A version
-// that forgets has no line.
-func versionLines(s *sqlstore.Store, v sqlstore.Version) ([]string, error) {
+// versionText returns the text of a version as show prints it, without the sessions of its document. A version
+// that forgets has no text.
+func versionText(s *sqlstore.Store, v sqlstore.Version) (string, error) {
 	if v.Forgotten {
-		return nil, nil
+		return "", nil
 	}
 	b, err := s.Render(v)
 	if err != nil {
-		return nil, fmt.Errorf("read the version %s: %w", v.ID, err)
+		return "", fmt.Errorf("read the version %s: %w", v.ID, err)
 	}
-	return splitLines(string(b)), nil
+	return string(b), nil
 }
 
 // describeChange says what a version changed against its first parent: the first version, a forget, a return, a
@@ -461,21 +462,21 @@ func describeChange(s *sqlstore.Store, v sqlstore.Version, byID map[string]sqlst
 // lineCounts returns the count of the lines that v adds and removes against p, or "" when it changes none. A
 // purged body has no lines to count, and the text says so.
 func lineCounts(s *sqlstore.Store, p, v sqlstore.Version) (string, error) {
-	a, err := versionLines(s, p)
+	a, err := versionText(s, p)
 	if errors.Is(err, sqlstore.ErrPurged) {
 		return "the lines of a purged body", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	b, err := versionLines(s, v)
+	b, err := versionText(s, v)
 	if errors.Is(err, sqlstore.ErrPurged) {
 		return "the lines of a purged body", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	added, removed := countChanges(lineChanges(a, b))
+	added, removed := textdiff.Compare(a, b).Counts()
 	if added+removed == 0 {
 		return "", nil
 	}
@@ -503,20 +504,20 @@ func printChange(w io.Writer, s *sqlstore.Store, v sqlstore.Version, byID map[st
 		return err
 	}
 	oldName, newName := "/dev/null", versionPath(v)+"@"+v.ID[:12]
-	var a []string
+	var a string
 	if ok {
 		oldName = versionPath(p) + "@" + p.ID[:12]
-		if a, err = versionLines(s, p); err != nil {
+		if a, err = versionText(s, p); err != nil {
 			return err
 		}
 	}
 	if v.Forgotten {
 		newName = "/dev/null"
 	}
-	b, err := versionLines(s, v)
+	b, err := versionText(s, v)
 	if err != nil {
 		return err
 	}
-	_, err = io.WriteString(w, unified(oldName, newName, a, b))
+	_, err = io.WriteString(w, textdiff.Compare(a, b).Unified(oldName, newName))
 	return err
 }
