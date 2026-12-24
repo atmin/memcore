@@ -1,11 +1,16 @@
-// Command reflect-eval compares a local model with the records of the reflect passes of the store. It runs extract
-// with the model over the transcripts that passes already judged, and prints how often the model agrees with the
-// records. The records are a reference, not the truth.
+// Command reflect-eval compares a local model with the records of the reflect passes of the store. It runs the two
+// parts of a pass, extract and judge, with the model over the transcripts that passes already judged, and prints how
+// often the model agrees with the records. The judge gets the same choice of memories as a pass. The records are a
+// reference, not the truth.
 //
-// The check reads the folder of the store: the records, the answers and the archive of transcripts. For a record of
+// The check reads the folder of the store: the records, the answers, the use log, the archive of transcripts and the
+// memories. For a record of
 // a pass on the store, it reads exactly the lines that the pass read. A record of the git store holds no count of
 // lines, so the check reads the lines up to the time of the record. That is near what the pass read, and not exact.
 // It writes only results.jsonl in the folder of --out, which lies outside the folder of the store.
+//
+// The judge part judges only the records of a pass on the store. The store holds no state of memory from the time of
+// a record of the git store, so such a record gets no judge, and the report counts it.
 //
 // It sends the transcripts only to a server on this machine. Start the model in a local server that serves the chat
 // completions API, set its context there, and give the same context here:
@@ -32,6 +37,7 @@ func main() {
 	flag.IntVar(&e.Context, "context", 32768, "the context of the model, in tokens, as the server sets it")
 	flag.StringVar(&e.Out, "out", "", "a new folder for results.jsonl, outside the folder of the store")
 	flag.IntVar(&e.Sessions, "sessions", 0, "the most records that the check reads; 0 for all")
+	flag.StringVar(&e.Stage, "stage", "", "extract or judge, to run one part only")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "reflect-eval: no argument besides the flags")

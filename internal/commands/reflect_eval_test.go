@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/atmin/memcore/internal/archive"
+	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/thinking"
 )
 
@@ -82,6 +83,11 @@ func evalAgent(t *testing.T, extract, judge func(req thinking.Request) (string, 
 // noCorrections is an extraction that finds nothing.
 func noCorrections(thinking.Request) (string, error) { return `{"corrections":[]}`, nil }
 
+// noneFound is a judge that finds no memory for one correction.
+func noneFound(thinking.Request) (string, error) {
+	return `{"findings":[{"index":0,"kind":"none","reason":"None."}]}`, nil
+}
+
 // evalResults returns the lines of results.jsonl in the folder dir.
 func evalResults(t *testing.T, dir string) []evalResult {
 	t.Helper()
@@ -135,7 +141,7 @@ func TestReflectEvalExtract(t *testing.T) {
 		calls := evalAgent(t, extract, nil)
 		out := filepath.Join(t.TempDir(), "eval")
 		var report bytes.Buffer
-		if err := RunReflectEval(ReflectEval{Endpoint: endpoint, Model: "small", Context: 32768, Out: out}, &report); err != nil {
+		if err := RunReflectEval(ReflectEval{Endpoint: endpoint, Model: "small", Context: 32768, Out: out, Stage: "extract"}, &report); err != nil {
 			t.Fatal(err)
 		}
 		in := 0
@@ -207,7 +213,7 @@ func TestReflectEvalExtract(t *testing.T) {
 		}, nil)
 		out := filepath.Join(t.TempDir(), "eval")
 		var report bytes.Buffer
-		e := ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: evalReserve + (len(header)+1+longest)/evalBytesPerToken + 1, Out: out}
+		e := ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: evalReserve + (len(header)+1+longest)/evalBytesPerToken + 1, Out: out, Stage: "extract"}
 		if err := RunReflectEval(e, &report); err != nil {
 			t.Fatal(err)
 		}
@@ -257,7 +263,7 @@ func TestReflectEvalExtract(t *testing.T) {
 			}, nil)
 			out := filepath.Join(t.TempDir(), "eval")
 			var report bytes.Buffer
-			if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: c.context, Out: out}, &report); err != nil {
+			if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: c.context, Out: out, Stage: "extract"}, &report); err != nil {
 				t.Fatal(err)
 			}
 			if len(*calls) != c.wantCalls {
@@ -342,7 +348,7 @@ func TestReflectEvalTakesTheNewestRecord(t *testing.T) {
 		return fmt.Sprintf(`{"corrections":[{"time":%q,"quote":"Never push without asking.","summary":"Ask first."}]}`, evalPush), nil
 	}, nil)
 	var report bytes.Buffer
-	if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: 32768, Out: filepath.Join(t.TempDir(), "eval")}, &report); err != nil {
+	if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: 32768, Out: filepath.Join(t.TempDir(), "eval"), Stage: "extract"}, &report); err != nil {
 		t.Fatal(err)
 	}
 	if len(*calls) != 1 || !strings.Contains((*calls)[0].Input, "Use small commits.") {
@@ -398,6 +404,7 @@ func TestReflectEvalRefuses(t *testing.T) {
 		{"no out", func(e *ReflectEval) { e.Out = "" }, "--out"},
 		{"a context of 8192", func(e *ReflectEval) { e.Context = 8192 }, "--context"},
 		{"a negative count of sessions", func(e *ReflectEval) { e.Sessions = -1 }, "--sessions"},
+		{"an unknown stage", func(e *ReflectEval) { e.Stage = "both" }, "--stage"},
 		{"an out inside the folder of the store", func(e *ReflectEval) { e.Out = filepath.Join(dir, "eval") }, "folder of the store"},
 		{"an out that is the folder of the store", func(e *ReflectEval) { e.Out = dir }, "folder of the store"},
 		{"an out that is a symlink into the folder of the store", func(e *ReflectEval) { e.Out = filepath.Join(link, "eval") }, "folder of the store"},
@@ -440,6 +447,38 @@ func TestReflectEvalRefuses(t *testing.T) {
 		// No file is left, so the next check can take the same folder.
 		if _, err := os.Lstat(filepath.Join(e.Out, "results.jsonl")); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("a check that failed left results.jsonl: %v", err)
+		}
+	})
+
+	t.Run("a store with no memory.db", func(t *testing.T) {
+		// The folder holds an archive and records, and no database of the store.
+		bare := storeEnv(t)
+		putTranscript(t, bare, "claude/p1/s-first.jsonl", claudeHeader("s-first"), personLines(passOld, "Add a retry."))
+		writeRecords(t, bare, []reflectRecord{evalRecord("s-first", 1)})
+		for _, stage := range []string{"judge", ""} {
+			e := ok
+			e.Out, e.Stage = filepath.Join(t.TempDir(), "eval"), stage
+			err := RunReflectEval(e, &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), "holds no memory.db") {
+				t.Errorf("stage %q: err = %v, want one with %q", stage, err, "holds no memory.db")
+			}
+			if _, err := os.Lstat(e.Out); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stage %q: a refused check made the folder of the results: %v", stage, err)
+			}
+		}
+		// The stage extract needs no memory, and makes no database.
+		prev := thinking.Run
+		defer func() { thinking.Run = prev }()
+		thinking.Run = func(thinking.Request) (thinking.Reply, error) {
+			return thinking.Reply{Output: []byte(`{"corrections":[]}`)}, nil
+		}
+		e := ok
+		e.Out, e.Stage = filepath.Join(t.TempDir(), "eval"), "extract"
+		if err := RunReflectEval(e, &bytes.Buffer{}); err != nil {
+			t.Errorf("the stage extract: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(bare, storeDB)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the check made the database of the store: %v", err)
 		}
 	})
 
@@ -507,7 +546,7 @@ func TestReflectEvalChangesNothing(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { startStoreBackground = old })
-	calls := evalAgent(t, noCorrections, nil)
+	calls := evalAgent(t, noCorrections, noneFound)
 	endpoint, out := evalTrap(t), filepath.Join(t.TempDir(), "eval")
 	marker := markerGit(t)
 	tmp := emptyTmp(t)
@@ -515,8 +554,8 @@ func TestReflectEvalChangesNothing(t *testing.T) {
 	if err := RunReflectEval(ReflectEval{Endpoint: endpoint, Model: "small", Context: 32768, Out: out}, &bytes.Buffer{}); err != nil {
 		t.Fatal(err)
 	}
-	if len(*calls) != 2 {
-		t.Errorf("%d calls, want one extract for each record", len(*calls))
+	if len(*calls) != 4 {
+		t.Errorf("%d calls, want one extract and one judge for each record", len(*calls))
 	}
 	for _, name := range files {
 		if got := readT(t, filepath.Join(dir, name)); got != before[name] {
@@ -533,4 +572,363 @@ func TestReflectEvalChangesNothing(t *testing.T) {
 		t.Errorf("the check started in the background: %v", starts)
 	}
 	wantNoGit(t, marker, tmp)
+}
+
+// The recorded corrections of s-first in the judge tests: one with a memory, and two captures of one line.
+var (
+	evalPushC   = reflectCorrection{Time: evalPush, Quote: "Never push without asking.", Summary: "Ask before a push.", Verdict: verdictRetrieval, Path: passMemory}
+	evalSmallC  = reflectCorrection{Time: evalSmall, Quote: "Use small commits.", Summary: "Commit small.", Verdict: verdictCapture}
+	evalSmallC2 = reflectCorrection{Time: evalSmall, Quote: "small commits.", Summary: "Keep commits small.", Verdict: verdictCapture}
+	evalBeforeC = reflectCorrection{Time: evalSecond, Quote: "Rename the flag.", Summary: "Name flags well.", Verdict: verdictBefore}
+)
+
+// heldNoneUnrelated judges three corrections: the memory of passFixture holds the first, none holds the second, and
+// the third concerns no memory.
+func heldNoneUnrelated(thinking.Request) (string, error) {
+	return `{"findings":[{"index":0,"kind":"holds","path":"dev/memories/ask-before-push.md","reason":"The memory says so."},{"index":1,"kind":"none","reason":"No memory holds it."},{"index":2,"kind":"unrelated","reason":"Only this task."}]}`, nil
+}
+
+func TestReflectEvalJudge(t *testing.T) {
+	failing := func(thinking.Request) (string, error) {
+		return "", errors.New("call the local model: it answered 500 Internal Server Error")
+	}
+	for _, c := range []struct {
+		name      string
+		records   []reflectRecord
+		judge     func(thinking.Request) (string, error)
+		context   int
+		wantCalls int
+		has       []string
+		hasNone   []string
+		outcomes  string // of the groups, in order
+	}{
+		{"same and different verdicts",
+			[]reflectRecord{evalRecord("s-first", 3, evalPushC, evalSmallC, evalSmallC2), evalRecord("s-second", 1, evalBeforeC)},
+			heldNoneUnrelated, 32768, 1,
+			[]string{"Judge: 1 group, 0 failed, 0 over the context.\n" +
+				"  Records of the git store, with no judge: 0.\n" +
+				"  Corrections judged: 3. Same verdict: 2 (67%).\n" +
+				"  With a memory: 1 of 1 same (100%).\n" +
+				"  The most frequent recorded verdict, capture: 2 of 3 (67%).\n" +
+				"  capture as unrelated: 1\n" +
+				"Calls: 1 in "},
+			[]string{"Extract:", "Recorded lines"}, "ok"},
+		// No correction is judged, so "With a memory" has a whole of 0, and the report names no most frequent verdict.
+		{"a call that fails",
+			[]reflectRecord{evalRecord("s-first", 3, evalPushC, evalSmallC)},
+			failing, 32768, 1,
+			[]string{"Judge: 1 group, 1 failed, 0 over the context.\n", "  Corrections judged: 0. Same verdict: 0.\n", "  With a memory: 0 of 0 same.\n"},
+			[]string{"The most frequent recorded verdict"}, "failed"},
+		// A context of 8192 + 200 tokens leaves 600 bytes for an input, and the summary alone takes more.
+		{"an input over the context",
+			[]reflectRecord{evalRecord("s-first", 3, reflectCorrection{Time: evalPush, Quote: "Never push without asking.", Summary: strings.Repeat("Ask before a push. ", 50), Verdict: verdictCapture})},
+			failing, 8392, 0,
+			[]string{"Judge: 1 group, 0 failed, 1 over the context.\n", "  Corrections judged: 0. Same verdict: 0.\n"},
+			nil, "over the context"},
+		{"a record with more lines than the archive holds",
+			[]reflectRecord{evalRecord("s-first", 4, evalPushC)},
+			failing, 32768, 0,
+			[]string{"Judge: 1 group, 1 failed, 0 over the context.\n", "  Corrections judged: 0. Same verdict: 0.\n"},
+			nil, "failed"},
+		{"a key that left the archive",
+			[]reflectRecord{evalRecord("s-gone", 1, evalPushC)},
+			failing, 32768, 0,
+			[]string{"Judge: 1 group, 1 failed, 0 over the context.\n", "  Corrections judged: 0. Same verdict: 0.\n"},
+			nil, "failed"},
+		{"a recorded before gives no call",
+			[]reflectRecord{evalRecord("s-second", 1, evalBeforeC)},
+			failing, 32768, 0,
+			[]string{"Judge: 0 groups, 0 failed, 0 over the context.\n", "  Corrections judged: 0. Same verdict: 0.\n"},
+			nil, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, dir, _ := passFixture(t)
+			writeRecords(t, dir, c.records)
+			endpoint := evalTrap(t)
+			calls := evalAgent(t, nil, c.judge)
+			out := filepath.Join(t.TempDir(), "eval")
+			var report bytes.Buffer
+			if err := RunReflectEval(ReflectEval{Endpoint: endpoint, Model: "small", Context: c.context, Out: out, Stage: "judge"}, &report); err != nil {
+				t.Fatal(err)
+			}
+			if len(*calls) != c.wantCalls {
+				t.Errorf("%d calls, want %d", len(*calls), c.wantCalls)
+			}
+			for _, req := range *calls {
+				if req.Endpoint != endpoint || req.Model != "small" {
+					t.Errorf("request with the endpoint %q and the model %q", req.Endpoint, req.Model)
+				}
+			}
+			wantReport(t, report.String(), c.has...)
+			for _, l := range c.hasNone {
+				if strings.Contains(report.String(), l) {
+					t.Errorf("the report holds %q:\n%s", l, report.String())
+				}
+			}
+			var outcomes []string
+			results := evalResults(t, out)
+			for _, r := range results {
+				if r.Extract != nil {
+					t.Errorf("the stage judge gave an extract: %+v", r.Extract)
+				}
+				for _, g := range r.Judge {
+					outcomes = append(outcomes, g.Outcome)
+				}
+			}
+			if got := strings.Join(outcomes, ","); got != c.outcomes {
+				t.Errorf("outcomes = %q, want %q", got, c.outcomes)
+			}
+			if c.name != "same and different verdicts" {
+				return
+			}
+			g := results[0].Judge[0]
+			if g.Memories != 1 || len(g.Pairs) != 3 {
+				t.Fatalf("group = %+v, want one memory and three pairs", g)
+			}
+			if p := g.Pairs[0]; p.Recorded != verdictRetrieval || p.Local != verdictRetrieval || p.Path != passMemory {
+				t.Errorf("pair = %+v", p)
+			}
+			if p := g.Pairs[2]; p.Time != evalSmall || p.Quote != "small commits." || p.Recorded != verdictCapture || p.Local != verdictUnrelated || p.Reason != "Only this task." {
+				t.Errorf("pair = %+v", p)
+			}
+			if len(results[1].Judge) != 0 {
+				t.Errorf("the record of a correction from before = %+v, want no group", results[1].Judge)
+			}
+		})
+	}
+}
+
+func TestReflectEvalJudgeFailsOnAClosedStore(t *testing.T) {
+	_, dir, _ := passFixture(t)
+	noAgent(t)
+	events, _, err := readStoreLog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := openStoreT(t, dir)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c := evalCounts{recorded: map[string]int{}, pairs: map[string]int{}}
+	e := ReflectEval{Endpoint: "http://127.0.0.1:0", Model: "small", Context: 32768}
+	groups := evalJudgePart(e, s, evalRecord("s-first", 3, evalPushC, evalSmallC), nil, events, 1<<20, &c)
+	if len(groups) != 1 || groups[0].Outcome != evalFailed || groups[0].Error == "" || len(groups[0].Pairs) != 0 {
+		t.Errorf("groups = %+v, want one failed group with its error and no pair", groups)
+	}
+	if c.groups != 1 || c.judgeFailed != 1 || c.judged != 0 || c.same != 0 || c.memory != 0 {
+		t.Errorf("counts = %+v, want one failed group and no judged correction", c)
+	}
+}
+
+// checkJudgePaths checks that the judge of req got the memories of the paths want, in that order.
+func checkJudgePaths(t *testing.T, req thinking.Request, want []string) {
+	t.Helper()
+	var in struct{ Memories []thinking.Memory }
+	if err := json.Unmarshal([]byte(req.Input), &in); err != nil {
+		t.Fatal(err)
+	}
+	if in.Memories == nil {
+		t.Fatal("the judge must receive a JSON array of memories")
+	}
+	var paths []string
+	for _, m := range in.Memories {
+		paths = append(paths, m.Path)
+	}
+	if !slices.Equal(paths, want) {
+		t.Errorf("judge got %v, want %v", paths, want)
+	}
+}
+
+func TestReflectEvalGivesTheJudgeTheMemoriesOfTheTime(t *testing.T) {
+	t.Run("a later version and a later memory stay out", func(t *testing.T) {
+		_, dir, v := passFixture(t)
+		// The memory changes, and a new one appears, after the corrections of s-first.
+		putVersion(t, dir, v.Doc, &v, passMemory, memoryAt("Read before you push: ask the person first.", "Push only after a yes."), passOld.Add(30*time.Minute))
+		putVersion(t, dir, sqlstore.NewDocID(), nil, "dev/memories/later.md", memoryAt("Read later.", "Later."), passOld.Add(30*time.Minute))
+		writeRecords(t, dir, []reflectRecord{evalRecord("s-first", 3, evalPushC, evalSmallC)})
+		calls := evalAgent(t, nil, func(thinking.Request) (string, error) {
+			return `{"findings":[{"index":0,"kind":"none","reason":"None."},{"index":1,"kind":"none","reason":"None."}]}`, nil
+		})
+		if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: 32768, Out: filepath.Join(t.TempDir(), "eval"), Stage: "judge"}, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(*calls) != 1 {
+			t.Fatalf("%d calls of the judge, want 1", len(*calls))
+		}
+		in := (*calls)[0].Input
+		if !strings.Contains(in, "Push only when the person asks.") || strings.Contains(in, "Push only after a yes.") || strings.Contains(in, "dev/memories/later.md") {
+			t.Errorf("the judge does not get the memories at the time of the corrections:\n%s", in)
+		}
+	})
+
+	// The level holds eight memories. Five match "push". The session reads a sixth at its last correction, and a
+	// seventh after it. The eighth alone is over the context of the check.
+	t.Run("the nearest memories and the read ones", func(t *testing.T) {
+		_, dir, _ := passFixture(t)
+		for _, name := range []string{"push-a", "push-b", "push-c", "push-d", "frost", "later", "long"} {
+			body := "Snow."
+			if strings.HasPrefix(name, "push-") {
+				body = "Push."
+			}
+			if name == "long" {
+				body = strings.Repeat("Snow. ", 1000)
+			}
+			putVersion(t, dir, sqlstore.NewDocID(), nil, "dev/memories/"+name+".md", memoryAt("Weather.", body), passOld.Add(-time.Hour))
+		}
+		writeStoreLog(t, dir, startEvent("s-first", passOld, ""),
+			Event{Session: "s-first", Time: evalSmall, Command: "show", Outcome: "ok", Paths: []string{"dev/memories/frost.md"}},
+			Event{Session: "s-first", Time: passOld.Add(2*time.Minute + time.Second).Format(time.RFC3339), Command: "show", Outcome: "ok", Paths: []string{"dev/memories/later.md"}})
+		// The latest correction comes first in the record.
+		writeRecords(t, dir, []reflectRecord{evalRecord("s-first", 3,
+			reflectCorrection{Time: evalSmall, Quote: "Use small commits.", Summary: "Commit small.", Verdict: verdictCapture},
+			reflectCorrection{Time: evalPush, Quote: "Never push without asking.", Summary: "Ask before a push.", Verdict: verdictCapture})})
+		calls := evalAgent(t, nil, func(req thinking.Request) (string, error) {
+			checkJudgePaths(t, req, nearestPaths)
+			return `{"findings":[{"index":0,"kind":"none","reason":"Absent."},{"index":1,"kind":"none","reason":"Absent."}]}`, nil
+		})
+		// The available 3,000 bytes fit the chosen memories. The long memory alone takes 6,000 bytes.
+		out := filepath.Join(t.TempDir(), "eval")
+		var report bytes.Buffer
+		if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: evalReserve + 1000, Out: out, Stage: "judge"}, &report); err != nil {
+			t.Fatal(err)
+		}
+		if len(*calls) != 1 || !strings.Contains(report.String(), "Judge: 1 group, 0 failed, 0 over the context.") {
+			t.Errorf("judge made %d calls:\n%s", len(*calls), report.String())
+		}
+		if g := evalResults(t, out)[0].Judge; len(g) != 1 || g[0].Memories != len(nearestPaths) {
+			t.Errorf("groups = %+v, want one with %d memories", g, len(nearestPaths))
+		}
+	})
+}
+
+func TestReflectEvalJudgesNoRecordOfTheGitStore(t *testing.T) {
+	_, dir, _ := passFixture(t)
+	old := evalRecord("s-first", 0, evalPushC, evalSmallC)
+	old.Blob = "0123456789abcdef0123456789abcdef01234567"
+	writeRecords(t, dir, []reflectRecord{old})
+	noAgent(t)
+	out := filepath.Join(t.TempDir(), "eval")
+	var report bytes.Buffer
+	if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: 32768, Out: out, Stage: "judge"}, &report); err != nil {
+		t.Fatal(err)
+	}
+	wantReport(t, report.String(), "Judge: 0 groups, 0 failed, 0 over the context.\n  Records of the git store, with no judge: 1.\n  Corrections judged: 0. Same verdict: 0.\n")
+	if r := evalResults(t, out); len(r) != 1 || len(r[0].Judge) != 0 {
+		t.Errorf("results = %+v, want one record with no group", r)
+	}
+}
+
+func TestReflectEvalStage(t *testing.T) {
+	extract := func(thinking.Request) (string, error) {
+		return fmt.Sprintf(`{"corrections":[{"time":%q,"quote":"Never push without asking.","summary":"Ask first."}]}`, evalPush), nil
+	}
+	judges := func(calls []thinking.Request) (n int) {
+		for _, req := range calls {
+			if strings.Contains(req.Schema, `"findings"`) {
+				n++
+			}
+		}
+		return n
+	}
+	for _, c := range []struct {
+		stage    string
+		extracts int
+		judges   int
+		has      []string
+		hasNone  []string
+	}{
+		{"extract", 1, 0, []string{"Extract: 1 record, 0 failed, 0 over the context.\n", "Calls: 1 in"}, []string{"Judge:", "Records of the git store", "With a memory", "The most frequent recorded verdict"}},
+		{"judge", 0, 1, []string{"Judge: 1 group, 0 failed, 0 over the context.\n", "Calls: 1 in"}, []string{"Extract:", "Recorded lines", "With a document", "Extra lines", "Quotes that match no line"}},
+	} {
+		t.Run(c.stage, func(t *testing.T) {
+			_, dir, _ := passFixture(t)
+			writeRecords(t, dir, []reflectRecord{evalRecord("s-first", 3, evalPushC, evalSmallC, evalSmallC2)})
+			calls := evalAgent(t, extract, heldNoneUnrelated)
+			out := filepath.Join(t.TempDir(), "eval")
+			var report bytes.Buffer
+			if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: 32768, Out: out, Stage: c.stage}, &report); err != nil {
+				t.Fatal(err)
+			}
+			if j := judges(*calls); j != c.judges || len(*calls)-j != c.extracts {
+				t.Errorf("%d calls of extract and %d of the judge, want %d and %d", len(*calls)-j, j, c.extracts, c.judges)
+			}
+			wantReport(t, report.String(), c.has...)
+			for _, l := range c.hasNone {
+				if strings.Contains(report.String(), l) {
+					t.Errorf("the report holds %q:\n%s", l, report.String())
+				}
+			}
+			if r := evalResults(t, out)[0]; (r.Extract != nil) != (c.extracts > 0) || (len(r.Judge) > 0) != (c.judges > 0) {
+				t.Errorf("result = %+v", r)
+			}
+		})
+	}
+
+	t.Run("no stage gives both parts", func(t *testing.T) {
+		_, dir, _ := passFixture(t)
+		writeRecords(t, dir, []reflectRecord{evalRecord("s-first", 3, evalPushC, evalSmallC, evalSmallC2), evalRecord("s-second", 1, evalBeforeC)})
+		endpoint := evalTrap(t)
+		evalClock(t)
+		calls := evalAgent(t, func(req thinking.Request) (string, error) {
+			if strings.Contains(req.Input, `"session":"s-first"`) {
+				return extract(req)
+			}
+			return `{"corrections":[]}`, nil
+		}, heldNoneUnrelated)
+		var report bytes.Buffer
+		if err := RunReflectEval(ReflectEval{Endpoint: endpoint, Model: "small", Context: 32768, Out: filepath.Join(t.TempDir(), "eval")}, &report); err != nil {
+			t.Fatal(err)
+		}
+		in := 0
+		for _, req := range *calls {
+			in += (len(req.Prompt) + len(req.Input)) / 2
+		}
+		want := "Model small at " + endpoint + ", with a context of 32768 tokens.\n" +
+			"\n" +
+			"Extract: 2 records, 0 failed, 0 over the context.\n" +
+			"  Recorded lines: 3. Found: 1 (33%). Missed: 2.\n" +
+			"  With a document: 0 of 0 found.\n" +
+			"  Extra lines: 0.\n" +
+			"  Quotes that match no line: 0.\n" +
+			"Judge: 1 group, 0 failed, 0 over the context.\n" +
+			"  Records of the git store, with no judge: 0.\n" +
+			"  Corrections judged: 3. Same verdict: 2 (67%).\n" +
+			"  With a memory: 1 of 1 same (100%).\n" +
+			"  The most frequent recorded verdict, capture: 2 of 3 (67%).\n" +
+			"  capture as unrelated: 1\n" +
+			fmt.Sprintf("Calls: 3 in 1m30s. Tokens: %d in, 30 out, at 2.0 bytes for a token.\n", in)
+		if report.String() != want {
+			t.Errorf("report:\n%s\nwant:\n%s", report.String(), want)
+		}
+	})
+
+	t.Run("no stage and a record that the archive no longer matches give no call", func(t *testing.T) {
+		_, dir, _ := passFixture(t)
+		writeRecords(t, dir, []reflectRecord{evalRecord("s-first", 4, evalPushC)})
+		calls := evalAgent(t, nil, nil)
+		out := filepath.Join(t.TempDir(), "eval")
+		var report bytes.Buffer
+		if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: 32768, Out: out}, &report); err != nil {
+			t.Fatal(err)
+		}
+		if len(*calls) != 0 {
+			t.Errorf("%d calls, want none", len(*calls))
+		}
+		wantReport(t, report.String(), "Extract: 1 record, 1 failed, 0 over the context.\n", "Judge: 1 group, 1 failed, 0 over the context.\n")
+		r := evalResults(t, out)[0]
+		want := "the record read 4 lines of claude/p1/s-first.jsonl, and the archive holds 3"
+		if r.Extract == nil || r.Extract.Error != want || len(r.Judge) != 1 || r.Judge[0].Error != want {
+			t.Errorf("result = %+v, want the error %q in both parts", r, want)
+		}
+	})
+
+	t.Run("another value is an error", func(t *testing.T) {
+		_, dir, _ := passFixture(t)
+		writeRecords(t, dir, []reflectRecord{evalRecord("s-first", 3, evalPushC)})
+		noAgent(t)
+		err := RunReflectEval(ReflectEval{Endpoint: "http://127.0.0.1:0", Model: "small", Context: 32768, Out: filepath.Join(t.TempDir(), "eval"), Stage: "measure"}, &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "--stage") {
+			t.Errorf("err = %v, want one with %q", err, "--stage")
+		}
+	})
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/atmin/memcore/internal/archive"
+	"github.com/atmin/memcore/internal/sqlstore"
 	"github.com/atmin/memcore/internal/thinking"
 )
 
@@ -27,6 +28,7 @@ type ReflectEval struct {
 	Context  int    // the context of the model, in tokens
 	Out      string // the folder of results.jsonl
 	Sessions int    // the most records that the check reads, in the order of the file; 0 for all
+	Stage    string // extract, judge, or "" for both
 }
 
 // evalLookupIP resolves the name localhost. A test replaces it.
@@ -39,7 +41,13 @@ const (
 	evalBytesPerToken = 3
 )
 
-// The outcomes of a record in the extract part.
+// The stages of the check that run one part only.
+const (
+	stageExtract = "extract"
+	stageJudge   = "judge"
+)
+
+// The outcomes of a record in the extract part, and of a group in the judge part.
 const (
 	evalOK     = "ok"
 	evalFailed = "failed"
@@ -51,6 +59,7 @@ type evalResult struct {
 	Session string       `json:"session"`
 	File    string       `json:"file"`
 	Extract *evalExtract `json:"extract,omitempty"`
+	Judge   []evalGroup  `json:"judge,omitempty"`
 }
 
 // evalExtract is the extract part of one record. A line is one time of a line of the person. Unmatched holds the
@@ -85,20 +94,48 @@ type evalUnmatched struct {
 	Summary string `json:"summary"`
 }
 
+// evalGroup is the judge part of the corrections of one record that saw the same heads of the memories.
+type evalGroup struct {
+	Memories int        `json:"memories"` // the count of the memories chosen for the judge, also when they are over the context
+	Outcome  string     `json:"outcome"`
+	Error    string     `json:"error,omitempty"`
+	Pairs    []evalPair `json:"pairs,omitempty"`
+}
+
+// evalPair is the recorded verdict of a correction, and the verdict of the local model.
+type evalPair struct {
+	Time     string `json:"time"`
+	Quote    string `json:"quote"`
+	Recorded string `json:"recorded"`
+	Local    string `json:"local"`
+	Path     string `json:"path,omitempty"`   // the memory of the local verdict
+	Reason   string `json:"reason,omitempty"` // the reason of the local model
+}
+
 // evalCounts are the totals of the report.
 type evalCounts struct {
 	records, extractFailed, extractOver              int
 	lines, found, documented, documentedFound, extra int
 	unmatched                                        int
+	gitRecords                                       int // the records of the git store, which get no judge
+	groups, judgeFailed, judgeOver                   int
+	judged, same                                     int
+	memory, memorySame                               int            // the judged corrections whose recorded verdict names a memory
+	recorded                                         map[string]int // the judged corrections by recorded verdict
+	pairs                                            map[string]int // the pairs that differ, as "<recorded> as <local>"
 	calls                                            int
 	took                                             time.Duration
 	in, out, inBytes                                 int
 }
 
-// RunReflectEval runs the check: it runs extract with a local model over the transcripts that reflect passes
-// recorded, compares the results with the records, prints a report to out and writes results.jsonl in e.Out. It
-// reads the records, the answers and the archive of the store, and writes no record, no answer and no line of a
-// transcript. A call that fails, or an input over the context, counts in the report and stops nothing.
+// RunReflectEval runs the check: it runs extract and judge with a local model over the transcripts that reflect
+// passes recorded, compares the results with the records, prints a report to out and writes results.jsonl in e.Out.
+// It reads the records, the answers, the use log, the archive and the memories of the store. It writes no record,
+// no answer, no event, no version and no line of a transcript. A call that fails, or an input over the context,
+// counts in the report and stops nothing.
+//
+// The judge part judges only the records of a pass on the store. A record of the git store names no state of memory
+// that the store holds, so it gets no judge, and the report counts it.
 func RunReflectEval(e ReflectEval, out io.Writer) error {
 	if err := checkEval(e); err != nil {
 		return err
@@ -112,6 +149,14 @@ func RunReflectEval(e ReflectEval, out io.Writer) error {
 	} else if !ok {
 		return fmt.Errorf("the store in %s holds no archive of transcripts, so the check has nothing to read", dir)
 	}
+	// The judge reads the memories of the store. sqlstore.Open would make a missing database, so the check stops first.
+	if e.Stage != stageExtract {
+		if _, err := os.Stat(filepath.Join(dir, storeDB)); errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("the store in %s holds no %s, so the judge has no memories: give --stage extract", dir, storeDB)
+		} else if err != nil {
+			return fmt.Errorf("read the store: %w", err)
+		}
+	}
 	// readReflectFile keeps the newest record of each transcript, which read the most lines.
 	records, err := readReflectFile(filepath.Join(dir, storeReflectFile))
 	if err != nil {
@@ -120,6 +165,17 @@ func RunReflectEval(e ReflectEval, out io.Writer) error {
 	answers, err := readAnswersFile(filepath.Join(dir, storeAnswersFile))
 	if err != nil {
 		return err
+	}
+	var events []Event
+	var s *sqlstore.Store
+	if e.Stage != stageExtract {
+		if events, _, err = readStoreLog(dir); err != nil {
+			return err
+		}
+		if s, err = openStore(); err != nil {
+			return err
+		}
+		defer s.Close()
 	}
 	// The file of the results comes after the reads, so a read that fails leaves no file that blocks the next check.
 	results, err := createResults(dir, e.Out)
@@ -131,7 +187,7 @@ func RunReflectEval(e ReflectEval, out io.Writer) error {
 		records = records[:e.Sessions]
 	}
 
-	var c evalCounts
+	c := evalCounts{recorded: map[string]int{}, pairs: map[string]int{}}
 	prev := thinking.Run
 	defer func() { thinking.Run = prev }()
 	thinking.Run = func(req thinking.Request) (thinking.Reply, error) {
@@ -150,7 +206,23 @@ func RunReflectEval(e ReflectEval, out io.Writer) error {
 	limit := (e.Context - evalReserve) * evalBytesPerToken
 	for _, r := range records {
 		res := evalResult{Session: r.Session, File: r.File}
-		res.Extract = evalExtractPart(e, dir, r, answers, limit, &c)
+		// A record that the archive no longer matches fails in both parts, with no call of the model. The judge
+		// reads no transcript of a record of the git store, so only the extract part reads one for it.
+		var transcript string
+		var mismatch error
+		if e.Stage != stageJudge || r.Lines > 0 {
+			transcript, mismatch = evalTranscript(dir, r)
+		}
+		if e.Stage != stageJudge {
+			res.Extract = evalExtractPart(e, transcript, mismatch, r, answers, limit, &c)
+		}
+		if e.Stage != stageExtract {
+			if r.Lines == 0 {
+				c.gitRecords++
+			} else {
+				res.Judge = evalJudgePart(e, s, r, mismatch, events, limit, &c)
+			}
+		}
 		line, err := json.Marshal(res)
 		if err != nil {
 			return fmt.Errorf("write the result of %s: %w", r.File, err)
@@ -197,6 +269,9 @@ func checkEval(e ReflectEval) error {
 	}
 	if e.Sessions < 0 {
 		return fmt.Errorf("--sessions: %d is no count of records: give 0 for all, or more", e.Sessions)
+	}
+	if e.Stage != "" && e.Stage != stageExtract && e.Stage != stageJudge {
+		return fmt.Errorf("--stage: %q is no part of the check: give extract or judge, or nothing for both", e.Stage)
 	}
 	return nil
 }
@@ -319,13 +394,13 @@ func linesUntil(lines []archive.Line, until time.Time) []archive.Line {
 
 // evalExtractPart runs the extract of the local model over the transcript of one record, and compares the lines
 // of the person that it finds with those of the record. It also counts and keeps each correction whose quote matches
-// no line, also those of the parts before a call that fails.
-func evalExtractPart(e ReflectEval, dir string, r reflectRecord, answers map[string]reflectAnswer, limit int, c *evalCounts) *evalExtract {
+// no line, also those of the parts before a call that fails. mismatch is the error of evalTranscript for the record,
+// and such a record fails with no call.
+func evalExtractPart(e ReflectEval, transcript string, mismatch error, r reflectRecord, answers map[string]reflectAnswer, limit int, c *evalCounts) *evalExtract {
 	x := &evalExtract{Outcome: evalOK}
-	transcript, err := evalTranscript(dir, r)
-	if err != nil {
+	if mismatch != nil {
 		c.extractFailed++
-		x.Outcome, x.Error = evalFailed, err.Error()
+		x.Outcome, x.Error = evalFailed, mismatch.Error()
 		return x
 	}
 	// The extract gives a line over the size of a part a part of its own, so such a line is over the context.
@@ -384,6 +459,115 @@ func evalExtractPart(e ReflectEval, dir string, r reflectRecord, answers map[str
 	return x
 }
 
+// evalJudgePart runs the judge of the local model over the recorded corrections of one record of the store, grouped
+// as a pass groups them, and compares each verdict with the recorded one. The judge gets the memories that a pass
+// gives it: the heads at the time of the corrections, and of those the nearest and the read ones. A correction from
+// before memcore saw its session has no judge. When the heads cannot be read, the record gives one failed group, and
+// none of its corrections is scored. The same holds for mismatch, the error of evalTranscript for the record: the
+// archive no longer matches what the pass read.
+func evalJudgePart(e ReflectEval, s *sqlstore.Store, r reflectRecord, mismatch error, events []Event, limit int, c *evalCounts) []evalGroup {
+	var kept []reflectCorrection
+	var corrections []thinking.Correction
+	for _, rc := range r.Corrections {
+		if rc.Verdict != verdictBefore {
+			kept = append(kept, rc)
+			corrections = append(corrections, thinking.Correction{Time: rc.Time, Quote: rc.Quote, Summary: rc.Summary})
+		}
+	}
+	if len(corrections) == 0 {
+		return nil
+	}
+	var groups []headGroup
+	err := mismatch
+	if err == nil {
+		groups, err = groupByHeads(s, events, r.Session, r.Level, corrections)
+	}
+	if err != nil {
+		c.groups++
+		c.judgeFailed++
+		return []evalGroup{{Outcome: evalFailed, Error: err.Error()}}
+	}
+	var out []evalGroup
+	for _, group := range groups {
+		c.groups++
+		g := evalGroup{Outcome: evalOK}
+		fail := func(cause string) {
+			c.judgeFailed++
+			g.Outcome, g.Error = evalFailed, cause
+			out = append(out, g)
+		}
+		if group.before {
+			// A pass judged these corrections, so the use log held an event of the session before them then.
+			fail("the use log holds no event of the session at or before these corrections, so nothing says what memory held then")
+			continue
+		}
+		memories, err := renderMemories(s, group.heads)
+		if err != nil {
+			fail(err.Error())
+			continue
+		}
+		memories = group.nearest(memories, events, r.Session)
+		g.Memories = len(memories)
+		if size, err := judgeInputSize(group.corrections, memories); err != nil || size > limit {
+			c.judgeOver++
+			g.Outcome = evalOver
+			out = append(out, g)
+			continue
+		}
+		findings, _, err := thinking.Judge(thinking.JudgeRequest{Corrections: group.corrections, Memories: memories, Model: e.Model, Endpoint: e.Endpoint})
+		if err != nil {
+			fail(err.Error())
+			continue
+		}
+		for k, v := range verdicts(group.corrections, findings, events, r.Session) {
+			was := kept[group.indices[k]]
+			c.judged++
+			c.recorded[was.Verdict]++
+			sameVerdict := was.Verdict == v.Verdict
+			if sameVerdict {
+				c.same++
+			} else {
+				c.pairs[was.Verdict+" as "+v.Verdict]++
+			}
+			switch was.Verdict {
+			case verdictRetrieval, verdictApplication, verdictStale:
+				c.memory++
+				if sameVerdict {
+					c.memorySame++
+				}
+			}
+			g.Pairs = append(g.Pairs, evalPair{Time: v.Time, Quote: v.Quote, Recorded: was.Verdict, Local: v.Verdict, Path: v.Path, Reason: v.Reason})
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+// judgeInputSize returns the size of the input that the judge gets for corrections and memories, in bytes.
+// It writes the JSON as thinking.Judge writes it.
+func judgeInputSize(corrections []thinking.Correction, memories []thinking.Memory) (int, error) {
+	type item struct {
+		Index   int    `json:"index"`
+		Quote   string `json:"quote"`
+		Summary string `json:"summary"`
+	}
+	in := struct {
+		Corrections []item            `json:"corrections"`
+		Memories    []thinking.Memory `json:"memories"`
+	}{Memories: memories}
+	if in.Memories == nil {
+		in.Memories = []thinking.Memory{}
+	}
+	for i, c := range corrections {
+		in.Corrections = append(in.Corrections, item{i, c.Quote, c.Summary})
+	}
+	data, err := json.Marshal(in)
+	if err != nil {
+		return 0, fmt.Errorf("write the input of the judge: %w", err)
+	}
+	return len(data), nil
+}
+
 // sortedKeys returns the keys of a map in order.
 func sortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
@@ -394,14 +578,39 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-// printEval prints the report of the check. A part of no whole prints no percentage.
+// printEval prints the report of the check. With a stage, it leaves out the lines of the other part. The judge part
+// prints the share of same verdicts among the corrections whose recorded verdict names a memory, and the score of a
+// judge that always gives the most frequent recorded verdict, with equal counts to the first name in alphabetical
+// order. A part of no whole prints no percentage, and with no judged correction the report names no verdict.
 func printEval(w io.Writer, e ReflectEval, c evalCounts) {
 	fmt.Fprintf(w, "Model %s at %s, with a context of %d tokens.\n\n", e.Model, e.Endpoint, e.Context)
-	fmt.Fprintf(w, "Extract: %s, %d failed, %d over the context.\n", plural(c.records, "record"), c.extractFailed, c.extractOver)
-	fmt.Fprintf(w, "  Recorded lines: %d. Found: %d%s. Missed: %d.\n", c.lines, c.found, percent(c.found, c.lines), c.lines-c.found)
-	fmt.Fprintf(w, "  With a document: %d of %d found%s.\n", c.documentedFound, c.documented, percent(c.documentedFound, c.documented))
-	fmt.Fprintf(w, "  Extra lines: %d.\n", c.extra)
-	fmt.Fprintf(w, "  Quotes that match no line: %d.\n", c.unmatched)
+	if e.Stage != stageJudge {
+		fmt.Fprintf(w, "Extract: %s, %d failed, %d over the context.\n", plural(c.records, "record"), c.extractFailed, c.extractOver)
+		fmt.Fprintf(w, "  Recorded lines: %d. Found: %d%s. Missed: %d.\n", c.lines, c.found, percent(c.found, c.lines), c.lines-c.found)
+		fmt.Fprintf(w, "  With a document: %d of %d found%s.\n", c.documentedFound, c.documented, percent(c.documentedFound, c.documented))
+		fmt.Fprintf(w, "  Extra lines: %d.\n", c.extra)
+		fmt.Fprintf(w, "  Quotes that match no line: %d.\n", c.unmatched)
+	}
+	if e.Stage != stageExtract {
+		fmt.Fprintf(w, "Judge: %s, %d failed, %d over the context.\n", plural(c.groups, "group"), c.judgeFailed, c.judgeOver)
+		fmt.Fprintf(w, "  Records of the git store, with no judge: %d.\n", c.gitRecords)
+		fmt.Fprintf(w, "  Corrections judged: %d. Same verdict: %d%s.\n", c.judged, c.same, percent(c.same, c.judged))
+		fmt.Fprintf(w, "  With a memory: %d of %d same%s.\n", c.memorySame, c.memory, percent(c.memorySame, c.memory))
+		if c.judged > 0 {
+			top := ""
+			for _, v := range sortedKeys(c.recorded) {
+				if c.recorded[v] > c.recorded[top] {
+					top = v
+				}
+			}
+			fmt.Fprintf(w, "  The most frequent recorded verdict, %s: %d of %d%s.\n", top, c.recorded[top], c.judged, percent(c.recorded[top], c.judged))
+		}
+		pairs := sortedKeys(c.pairs)
+		sort.SliceStable(pairs, func(i, j int) bool { return c.pairs[pairs[i]] > c.pairs[pairs[j]] })
+		for _, p := range pairs {
+			fmt.Fprintf(w, "  %s: %d\n", p, c.pairs[p])
+		}
+	}
 	tokens := fmt.Sprintf("Tokens: %d in, %d out", c.in, c.out)
 	if c.in > 0 {
 		tokens += fmt.Sprintf(", at %.1f bytes for a token", float64(c.inBytes)/float64(c.in))
