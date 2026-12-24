@@ -151,7 +151,7 @@ func TestReflectEvalExtract(t *testing.T) {
 				t.Errorf("request with the endpoint %q and the model %q", req.Endpoint, req.Model)
 			}
 		}
-		want := "Model small at " + endpoint + ", with a context of 32768 tokens.\n" +
+		want := "Model small at " + endpoint + ", with a context of 32768 tokens and extract parts of 73728 bytes.\n" +
 			"\n" +
 			"Extract: 2 records, 0 failed, 0 over the context.\n" +
 			"  Recorded lines: 3. Found: 2 (67%). Missed: 1.\n" +
@@ -404,6 +404,8 @@ func TestReflectEvalRefuses(t *testing.T) {
 		{"no out", func(e *ReflectEval) { e.Out = "" }, "--out"},
 		{"a context of 8192", func(e *ReflectEval) { e.Context = 8192 }, "--context"},
 		{"a negative count of sessions", func(e *ReflectEval) { e.Sessions = -1 }, "--sessions"},
+		{"a negative part", func(e *ReflectEval) { e.Part = -1 }, "--part"},
+		{"a part over the limit of the context", func(e *ReflectEval) { e.Part = (32768-evalReserve)*evalBytesPerToken + 1 }, "--part"},
 		{"an unknown stage", func(e *ReflectEval) { e.Stage = "both" }, "--stage"},
 		{"an out inside the folder of the store", func(e *ReflectEval) { e.Out = filepath.Join(dir, "eval") }, "folder of the store"},
 		{"an out that is the folder of the store", func(e *ReflectEval) { e.Out = dir }, "folder of the store"},
@@ -635,6 +637,11 @@ func TestReflectEvalJudge(t *testing.T) {
 			failing, 32768, 0,
 			[]string{"Judge: 1 group, 1 failed, 0 over the context.\n", "  Corrections judged: 0. Same verdict: 0.\n"},
 			nil, "failed"},
+		{"a record with no correction and more lines than the archive holds",
+			[]reflectRecord{evalRecord("s-first", 4)},
+			failing, 32768, 0,
+			[]string{"Judge: 1 group, 1 failed, 0 over the context.\n", "  Corrections judged: 0. Same verdict: 0.\n"},
+			nil, "failed"},
 		{"a recorded before gives no call",
 			[]reflectRecord{evalRecord("s-second", 1, evalBeforeC)},
 			failing, 32768, 0,
@@ -838,7 +845,7 @@ func TestReflectEvalStage(t *testing.T) {
 		hasNone  []string
 	}{
 		{"extract", 1, 0, []string{"Extract: 1 record, 0 failed, 0 over the context.\n", "Calls: 1 in"}, []string{"Judge:", "Records of the git store", "With a memory", "The most frequent recorded verdict"}},
-		{"judge", 0, 1, []string{"Judge: 1 group, 0 failed, 0 over the context.\n", "Calls: 1 in"}, []string{"Extract:", "Recorded lines", "With a document", "Extra lines", "Quotes that match no line"}},
+		{"judge", 0, 1, []string{"Judge: 1 group, 0 failed, 0 over the context.\n", "Calls: 1 in"}, []string{"Extract:", "extract parts", "Recorded lines", "With a document", "Extra lines", "Quotes that match no line"}},
 	} {
 		t.Run(c.stage, func(t *testing.T) {
 			_, dir, _ := passFixture(t)
@@ -883,7 +890,7 @@ func TestReflectEvalStage(t *testing.T) {
 		for _, req := range *calls {
 			in += (len(req.Prompt) + len(req.Input)) / 2
 		}
-		want := "Model small at " + endpoint + ", with a context of 32768 tokens.\n" +
+		want := "Model small at " + endpoint + ", with a context of 32768 tokens and extract parts of 73728 bytes.\n" +
 			"\n" +
 			"Extract: 2 records, 0 failed, 0 over the context.\n" +
 			"  Recorded lines: 3. Found: 1 (33%). Missed: 2.\n" +
@@ -931,4 +938,62 @@ func TestReflectEvalStage(t *testing.T) {
 			t.Errorf("err = %v, want one with %q", err, "--stage")
 		}
 	})
+}
+
+func TestReflectEvalPart(t *testing.T) {
+	// Six short lines of the person, then one line of about 1,500 bytes, then two short ones.
+	var texts []string
+	for i := 0; i < 6; i++ {
+		texts = append(texts, fmt.Sprintf("Line %d. %s", i, strings.Repeat("Keep it short. ", 12)))
+	}
+	texts = append(texts, strings.Repeat("One long line. ", 100), "Then a short one.", "And a last one.")
+	limit := (32768 - evalReserve) * evalBytesPerToken
+	for _, c := range []struct {
+		name   string
+		part   int
+		report string // the part of the first line of the report
+		calls  int    // 0 for more than one
+	}{
+		{"a part size", 600, "with a context of 32768 tokens and extract parts of 600 bytes.\n", 0},
+		{"no part size", 0, fmt.Sprintf("with a context of 32768 tokens and extract parts of %d bytes.\n", limit), 1},
+		{"the limit of the context", limit, fmt.Sprintf("with a context of 32768 tokens and extract parts of %d bytes.\n", limit), 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, dir, _ := passFixture(t)
+			putTranscript(t, dir, "claude/p1/s-parts.jsonl", claudeHeader("s-parts"), personLines(passOld, texts...))
+			writeRecords(t, dir, []reflectRecord{evalRecord("s-parts", len(texts))})
+			calls := evalAgent(t, noCorrections, nil)
+			out := filepath.Join(t.TempDir(), "eval")
+			var report bytes.Buffer
+			if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: 32768, Out: out, Stage: "extract", Part: c.part}, &report); err != nil {
+				t.Fatal(err)
+			}
+			wantReport(t, report.String(), c.report, "Extract: 1 record, 0 failed, 0 over the context.\n")
+			if x := evalResults(t, out)[0].Extract; x == nil || x.Outcome != evalOK {
+				t.Errorf("extract = %+v, want the outcome ok", x)
+			}
+			if c.calls == 1 && len(*calls) != 1 || c.calls == 0 && len(*calls) < 3 {
+				t.Fatalf("%d calls, want %d, or at least 3 for 0", len(*calls), c.calls)
+			}
+			seen, long := 0, 0
+			for _, req := range *calls {
+				// An input holds the header, and then its lines.
+				lines := strings.Count(strings.TrimSuffix(req.Input, "\n"), "\n")
+				seen += lines
+				if c.part == 0 || len(req.Input) <= c.part {
+					continue
+				}
+				long++
+				if lines != 1 || !strings.Contains(req.Input, "One long line.") {
+					t.Errorf("an input of %d bytes and %d lines is over the part of %d bytes", len(req.Input), lines, c.part)
+				}
+			}
+			if seen != len(texts) {
+				t.Errorf("the inputs hold %d lines, want %d", seen, len(texts))
+			}
+			if c.calls == 0 && long != 1 {
+				t.Errorf("%d inputs over the part, want 1: the long line", long)
+			}
+		})
+	}
 }

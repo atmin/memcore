@@ -29,6 +29,7 @@ type ReflectEval struct {
 	Out      string // the folder of results.jsonl
 	Sessions int    // the most records that the check reads, in the order of the file; 0 for all
 	Stage    string // extract, judge, or "" for both
+	Part     int    // the most bytes that one call of extract reads, apart from one longer line, or 0 for the limit of the context
 }
 
 // evalLookupIP resolves the name localhost. A test replaces it.
@@ -203,7 +204,11 @@ func RunReflectEval(e ReflectEval, out io.Writer) error {
 		return reply, err
 	}
 
-	limit := (e.Context - evalReserve) * evalBytesPerToken
+	limit := evalLimit(e)
+	// The size of a part is never 0 here, since thinking.Extract reads 0 as its own size.
+	if e.Part == 0 {
+		e.Part = limit
+	}
 	for _, r := range records {
 		res := evalResult{Session: r.Session, File: r.File}
 		// A record that the archive no longer matches fails in both parts, with no call of the model. The judge
@@ -267,6 +272,9 @@ func checkEval(e ReflectEval) error {
 	if e.Context <= evalReserve {
 		return fmt.Errorf("--context: %d tokens leave no room for an input: give more than %d", e.Context, evalReserve)
 	}
+	if limit := evalLimit(e); e.Part < 0 || e.Part > limit {
+		return fmt.Errorf("--part: %d bytes is no size of a part: give 0 for the limit of the context, or up to its %d bytes", e.Part, limit)
+	}
 	if e.Sessions < 0 {
 		return fmt.Errorf("--sessions: %d is no count of records: give 0 for all, or more", e.Sessions)
 	}
@@ -274,6 +282,11 @@ func checkEval(e ReflectEval) error {
 		return fmt.Errorf("--stage: %q is no part of the check: give extract or judge, or nothing for both", e.Stage)
 	}
 	return nil
+}
+
+// evalLimit returns the most bytes of one input that fit the context of the model.
+func evalLimit(e ReflectEval) int {
+	return (e.Context - evalReserve) * evalBytesPerToken
 }
 
 // createResults makes the folder dir, and creates results.jsonl in it. It refuses a folder that is the folder of the
@@ -403,7 +416,8 @@ func evalExtractPart(e ReflectEval, transcript string, mismatch error, r reflect
 		x.Outcome, x.Error = evalFailed, mismatch.Error()
 		return x
 	}
-	// The extract gives a line over the size of a part a part of its own, so such a line is over the context.
+	// The extract gives a line over the size of a part a part of its own. So only a line over the limit of the
+	// context is over the context, whatever the size of a part.
 	header, rest, _ := strings.Cut(transcript, "\n")
 	for _, l := range strings.SplitAfter(rest, "\n") {
 		if len(header)+1+len(l) > limit {
@@ -412,7 +426,7 @@ func evalExtractPart(e ReflectEval, transcript string, mismatch error, r reflect
 			return x
 		}
 	}
-	found, _, err := thinking.Extract(thinking.ExtractRequest{Transcript: transcript, Model: e.Model, Endpoint: e.Endpoint, PartBytes: limit,
+	found, _, err := thinking.Extract(thinking.ExtractRequest{Transcript: transcript, Model: e.Model, Endpoint: e.Endpoint, PartBytes: e.Part,
 		Unmatched: func(u thinking.Correction) {
 			c.unmatched++
 			x.Unmatched = append(x.Unmatched, evalUnmatched{u.Time, u.Quote, u.Summary})
@@ -464,8 +478,13 @@ func evalExtractPart(e ReflectEval, transcript string, mismatch error, r reflect
 // gives it: the heads at the time of the corrections, and of those the nearest and the read ones. A correction from
 // before memcore saw its session has no judge. When the heads cannot be read, the record gives one failed group, and
 // none of its corrections is scored. The same holds for mismatch, the error of evalTranscript for the record: the
-// archive no longer matches what the pass read.
+// archive no longer matches what the pass read. Such a record fails also when it holds no correction to judge.
 func evalJudgePart(e ReflectEval, s *sqlstore.Store, r reflectRecord, mismatch error, events []Event, limit int, c *evalCounts) []evalGroup {
+	if mismatch != nil {
+		c.groups++
+		c.judgeFailed++
+		return []evalGroup{{Outcome: evalFailed, Error: mismatch.Error()}}
+	}
 	var kept []reflectCorrection
 	var corrections []thinking.Correction
 	for _, rc := range r.Corrections {
@@ -477,11 +496,7 @@ func evalJudgePart(e ReflectEval, s *sqlstore.Store, r reflectRecord, mismatch e
 	if len(corrections) == 0 {
 		return nil
 	}
-	var groups []headGroup
-	err := mismatch
-	if err == nil {
-		groups, err = groupByHeads(s, events, r.Session, r.Level, corrections)
-	}
+	groups, err := groupByHeads(s, events, r.Session, r.Level, corrections)
 	if err != nil {
 		c.groups++
 		c.judgeFailed++
@@ -578,12 +593,17 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-// printEval prints the report of the check. With a stage, it leaves out the lines of the other part. The judge part
+// printEval prints the report of the check. With a stage, it leaves out the lines of the other part, and the
+// stage judge leaves out the size of an extract part. The judge part
 // prints the share of same verdicts among the corrections whose recorded verdict names a memory, and the score of a
 // judge that always gives the most frequent recorded verdict, with equal counts to the first name in alphabetical
 // order. A part of no whole prints no percentage, and with no judged correction the report names no verdict.
 func printEval(w io.Writer, e ReflectEval, c evalCounts) {
-	fmt.Fprintf(w, "Model %s at %s, with a context of %d tokens.\n\n", e.Model, e.Endpoint, e.Context)
+	parts := ""
+	if e.Stage != stageJudge {
+		parts = fmt.Sprintf(" and extract parts of %d bytes", e.Part)
+	}
+	fmt.Fprintf(w, "Model %s at %s, with a context of %d tokens%s.\n\n", e.Model, e.Endpoint, e.Context, parts)
 	if e.Stage != stageJudge {
 		fmt.Fprintf(w, "Extract: %s, %d failed, %d over the context.\n", plural(c.records, "record"), c.extractFailed, c.extractOver)
 		fmt.Fprintf(w, "  Recorded lines: %d. Found: %d%s. Missed: %d.\n", c.lines, c.found, percent(c.found, c.lines), c.lines-c.found)

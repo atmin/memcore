@@ -17,6 +17,9 @@
 //
 //	go run ./scripts/reflect-eval --endpoint http://127.0.0.1:<port> --model <model> --context 65536 --out <new folder>
 //
+// Extract splits a long transcript into parts. A part holds all that fits the context, and --part sets a smaller
+// size in bytes. A line over that size is a part of its own.
+//
 // Start with --sessions 3. A large model can exhaust the memory of the machine, so start with a small one.
 //
 // No test runs this command, and memcore never calls it.
@@ -37,6 +40,7 @@ func main() {
 	flag.IntVar(&e.Context, "context", 32768, "the context of the model, in tokens, as the server sets it")
 	flag.StringVar(&e.Out, "out", "", "a new folder for results.jsonl, outside the folder of the store")
 	flag.IntVar(&e.Sessions, "sessions", 0, "the most records that the check reads; 0 for all")
+	flag.IntVar(&e.Part, "part", 0, "the most bytes that one call of extract reads, apart from one longer line; 0 for all that fits the context")
 	flag.StringVar(&e.Stage, "stage", "", "extract or judge, to run one part only")
 	flag.Parse()
 	if flag.NArg() != 0 {
