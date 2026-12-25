@@ -2,6 +2,7 @@ package thinking
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -30,6 +31,8 @@ type ExtractRequest struct {
 	Unmatched func(Correction)
 }
 
+// extractPrompt shows the answer itself. A server that constrains no decoding gives the model only the schema, and
+// a model then copies the frame of the schema.
 const extractPrompt = `Standard input holds the transcript of one session between a person and a coding agent, as JSON lines.
 Each line has a time, a "who" and a text. "you" is the person. "agent" is the agent. "call" is a tool call of the agent.
 "rejected" is a call that the person rejected, and the next "you" line often gives the reason.
@@ -46,7 +49,10 @@ For each correction give:
 - "quote": the words of the person that state the correction, copied exactly from that line, at most three sentences;
 - "summary": one sentence that states the rule for a future session, without the details of this task.
 
-Return an empty list when the person corrected nothing.`
+Answer with one JSON object of this shape, and with nothing before or after it:
+{"corrections":[{"time":"<time>","quote":"<quote>","summary":"<summary>"}]}
+When the person corrected nothing, answer with this object:
+{"corrections":[]}`
 
 const extractSchema = `{"type":"object","properties":{"corrections":{"type":"array","items":{"type":"object","properties":{"time":{"type":"string"},"quote":{"type":"string"},"summary":{"type":"string"}},"required":["time","quote","summary"]}}},"required":["corrections"]}`
 
@@ -60,7 +66,8 @@ type line struct {
 // Extract returns the corrections of a transcript, and the cost of its calls. It keeps a correction only when
 // its quote matches the text of one line of the person. The correction then takes the time of that line and the
 // words as the line spells them, so nothing of the agent's own wording reaches the record. It passes each
-// correction whose quote matches no line to req.Unmatched, when that is not nil. On an error it returns no
+// correction whose quote matches no line to req.Unmatched, when that is not nil. An answer with no list of
+// corrections is an error, and an empty list is none. On an error it returns no
 // correction, with the cost so far, and req.Unmatched may already have got the corrections of earlier parts.
 func Extract(req ExtractRequest) ([]Correction, float64, error) {
 	var yours []line
@@ -95,6 +102,11 @@ func Extract(req ExtractRequest) ([]Correction, float64, error) {
 		}
 		if err := json.Unmarshal(reply.Output, &out); err != nil {
 			return nil, cost, fmt.Errorf("read the corrections of the agent: %w", err)
+		}
+		// An agent with no constrained decoding can break the schema, for example with the schema itself around
+		// the data. A missing list is an error, so it never counts as a session with no correction.
+		if out.Corrections == nil {
+			return nil, cost, errors.New(`read the corrections of the agent: the answer holds no list "corrections"`)
 		}
 		for _, c := range out.Corrections {
 			summary := strings.Join(strings.Fields(c.Summary), " ")

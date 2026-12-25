@@ -95,6 +95,29 @@ func TestExtract(t *testing.T) {
 			t.Errorf("err = %v, cost %v; want an error with the cost", err, cost)
 		}
 	})
+
+	// A model that gets no constrained decoding can leave out the list of corrections. Such an answer is an error,
+	// and never an empty list.
+	for _, c := range []struct{ name, output string }{
+		{"an answer with no list", `{}`},
+		{"an answer with a null list", `{"corrections":null}`},
+		{"an answer wrapped in the schema", `{"type":"object","properties":{"corrections":[{"time":"2026-11-18T10:04:00Z","quote":"Use small commits.","summary":"Commit small."}]},"required":["corrections"]}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeRun(t, answer(c.output, 0.1))
+			got, cost, err := Extract(ExtractRequest{Transcript: tr})
+			if err == nil || !strings.Contains(err.Error(), `no list "corrections"`) || got != nil || cost != 0.1 {
+				t.Errorf("got %v, cost %v, err = %v; want an error about the list, with the cost", got, cost, err)
+			}
+		})
+	}
+
+	t.Run("an empty list", func(t *testing.T) {
+		fakeRun(t, answer(`{"corrections":[]}`, 0.1))
+		if got, _, err := Extract(ExtractRequest{Transcript: tr}); err != nil || len(got) != 0 {
+			t.Errorf("got %v, %v; want no correction and no error", got, err)
+		}
+	})
 }
 
 func TestExtractParts(t *testing.T) {
@@ -197,5 +220,40 @@ func TestExtractUnmatched(t *testing.T) {
 	want := []Correction{{"2026-11-18T10:01:00Z", "Never force  push.", "Ask before a force push."}}
 	if !reflect.DeepEqual(unmatched, want) {
 		t.Errorf("unmatched:\n got %q\nwant %q", unmatched, want)
+	}
+}
+
+// examples returns the example answers of a prompt: its lines that start a JSON object.
+func examples(prompt string) []string {
+	var out []string
+	for _, l := range strings.Split(prompt, "\n") {
+		if strings.HasPrefix(l, "{") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// A server that constrains no decoding shows the model only the schema, and a model then copies the frame of the
+// schema. So the prompt shows the answer itself, and Extract must read what the prompt shows.
+func TestExtractPromptShowsTheAnswer(t *testing.T) {
+	tr := transcript("2026-11-18T10:04:00Z|you|Use small commits.")
+	shown := examples(extractPrompt)
+	if len(shown) != 2 || !strings.HasPrefix(shown[0], `{"corrections":[{"time":`) || shown[1] != `{"corrections":[]}` {
+		t.Fatalf("the examples of the prompt = %q, want one answer with a correction and the empty answer", shown)
+	}
+	// The first example, with the values of a line of the transcript in its places, gives that correction whole.
+	filled := strings.NewReplacer("<time>", "2026-11-18T10:04:00Z", "<quote>", "Use small commits.", "<summary>", "Commit small.").Replace(shown[0])
+	fakeRun(t, answer(filled, 0))
+	want := []Correction{{Time: "2026-11-18T10:04:00Z", Quote: "Use small commits.", Summary: "Commit small."}}
+	if got, _, err := Extract(ExtractRequest{Transcript: tr}); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("Extract reads the first example of its own prompt as %+v, %v; want %+v", got, err, want)
+	}
+	fakeRun(t, answer(shown[1], 0))
+	if got, _, err := Extract(ExtractRequest{Transcript: tr}); err != nil || len(got) != 0 {
+		t.Errorf("Extract reads the empty example of its own prompt as %+v, %v; want no correction and no error", got, err)
+	}
+	if strings.Contains(extractPrompt, `"properties"`) {
+		t.Error("the prompt shows a schema, which a model copies")
 	}
 }

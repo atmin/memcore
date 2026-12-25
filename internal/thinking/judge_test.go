@@ -3,6 +3,7 @@ package thinking
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -84,6 +85,21 @@ func TestJudge(t *testing.T) {
 		}
 	})
 
+	// An answer with no list of findings is an error, and never a list of unrelated findings.
+	for _, c := range []struct{ name, output string }{
+		{"an answer with no list", `{}`},
+		{"an answer with a null list", `{"findings":null}`},
+		{"an answer wrapped in the schema", `{"type":"object","properties":{"findings":[{"index":0,"kind":"none","reason":"None."}]},"required":["findings"]}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeRun(t, answer(c.output, 0.2))
+			got, cost, err := Judge(JudgeRequest{Corrections: corrections[:1]})
+			if err == nil || !strings.Contains(err.Error(), `no list "findings"`) || got != nil || cost != 0.2 {
+				t.Errorf("got %+v, cost %v, err = %v; want an error about the list, with the cost", got, cost, err)
+			}
+		})
+	}
+
 	t.Run("no correction", func(t *testing.T) {
 		fakeRun(t)
 		if got, cost, err := Judge(JudgeRequest{Memories: memories}); err != nil || got != nil || cost != 0 {
@@ -99,5 +115,27 @@ func TestJudgeEndpoint(t *testing.T) {
 	}
 	if req := (*calls)[0]; req.Endpoint != "http://127.0.0.1:0" || req.Model != "small" {
 		t.Errorf("endpoint %q, model %q", req.Endpoint, req.Model)
+	}
+}
+
+// The prompt shows the answer itself, as for extract, and Judge must read what the prompt shows.
+func TestJudgePromptShowsTheAnswer(t *testing.T) {
+	shown := examples(judgePrompt)
+	if len(shown) != 1 || !strings.HasPrefix(shown[0], `{"findings":[{"index":0,`) {
+		t.Fatalf("the examples of the prompt = %q, want one answer", shown)
+	}
+	corrections := []Correction{{Quote: "Never push without asking.", Summary: "Ask before a push."}, {Quote: "Use small commits.", Summary: "Commit small."}}
+	fakeRun(t, answer(shown[0], 0))
+	got, _, err := Judge(JudgeRequest{Corrections: corrections, Memories: []Memory{{Path: "<path>", Description: "d", Body: "b"}}})
+	if err != nil {
+		t.Fatalf("Judge refuses the example of its own prompt: %v", err)
+	}
+	// The example names a memory for the first correction, and none for the second.
+	if len(got) != 2 || got[0].Kind != Holds || got[0].Path != "<path>" || got[1].Kind != None ||
+		got[0].Reason != "<reason>" || got[1].Reason != "<reason>" {
+		t.Errorf("findings = %+v, want a holds finding and a none finding, each with the reason of the example", got)
+	}
+	if strings.Contains(judgePrompt, `"properties"`) {
+		t.Error("the prompt shows a schema, which a model copies")
 	}
 }
