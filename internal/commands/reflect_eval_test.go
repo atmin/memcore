@@ -158,6 +158,7 @@ func TestReflectEvalExtract(t *testing.T) {
 			"  With a document: 1 of 1 found (100%).\n" +
 			"  Extra lines: 1.\n" +
 			"  Quotes that match no line: 1.\n" +
+			"  Lines of more than one record, each counted once: 0.\n" +
 			fmt.Sprintf("Calls: 2 in 1m00s. Tokens: %d in, 20 out, at 2.0 bytes for a token.\n", in)
 		if report.String() != want {
 			t.Errorf("report:\n%s\nwant:\n%s", report.String(), want)
@@ -897,6 +898,7 @@ func TestReflectEvalStage(t *testing.T) {
 			"  With a document: 0 of 0 found.\n" +
 			"  Extra lines: 0.\n" +
 			"  Quotes that match no line: 0.\n" +
+			"  Lines of more than one record, each counted once: 0.\n" +
 			"Judge: 1 group, 0 failed, 0 over the context.\n" +
 			"  Records of the git store, with no judge: 0.\n" +
 			"  Corrections judged: 3. Same verdict: 2 (67%).\n" +
@@ -994,6 +996,98 @@ func TestReflectEvalPart(t *testing.T) {
 			if c.calls == 0 && long != 1 {
 				t.Errorf("%d inputs over the part, want 1: the long line", long)
 			}
+		})
+	}
+}
+
+// Transcripts of one family share lines: a session that a person forks or resumes starts with the lines of the first.
+// The report counts such a line once, whichever record names it. The results keep the view of each record.
+func TestReflectEvalCountsASharedLineOnce(t *testing.T) {
+	_, dir, _ := passFixture(t)
+	at := passOld.Add(5 * time.Hour)
+	shared := []string{"Add a cache.", "Never force push.", "Keep it short."}
+	putTranscript(t, dir, "claude/p1/s-a.jsonl", claudeHeader("s-a"), personLines(at, shared...))
+	putTranscript(t, dir, "claude/p1/s-b.jsonl", claudeHeader("s-b"), personLines(at, append(shared, "Use tabs.")...))
+	// Another session holds another line at the time of "Never force push.". It is no shared line.
+	putTranscript(t, dir, "claude/p1/s-c.jsonl", claudeHeader("s-c"), personLines(at.Add(time.Minute), "Something else."))
+	force, short, tabs := at.Add(time.Minute).Format(time.RFC3339), at.Add(2*time.Minute).Format(time.RFC3339), at.Add(3*time.Minute).Format(time.RFC3339)
+	forceC := reflectCorrection{Time: force, Quote: "Never force push.", Summary: "Ask before a force push.", Verdict: verdictCapture}
+	writeRecords(t, dir, []reflectRecord{
+		// The first pass recorded the shared line in s-a, and not in s-b.
+		evalRecord("s-a", 3, forceC),
+		evalRecord("s-b", 4, reflectCorrection{Time: tabs, Quote: "Use tabs.", Summary: "Indent with tabs.", Verdict: verdictCapture}),
+		evalRecord("s-c", 1, reflectCorrection{Time: force, Quote: "Something else.", Summary: "Else.", Verdict: verdictCapture}),
+	})
+	// The person documented the shared line from s-a.
+	if err := appendAnswersFile(filepath.Join(dir, storeAnswersFile), []reflectAnswer{
+		{ID: correctionID("s-a", force, "Never force push."), Session: "s-a", Time: force, Path: passMemory, Answered: reflectNow.Format(time.RFC3339)},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	// The local model finds the shared line in s-b only, with one more line.
+	evalAgent(t, func(req thinking.Request) (string, error) {
+		if strings.Contains(req.Input, `"session":"s-b"`) {
+			return fmt.Sprintf(`{"corrections":[{"time":%q,"quote":"Never force push.","summary":"Ask first."},{"time":%q,"quote":"Keep it short.","summary":"Be brief."}]}`, force, short), nil
+		}
+		return `{"corrections":[]}`, nil
+	}, nil)
+	out := filepath.Join(t.TempDir(), "eval")
+	var report bytes.Buffer
+	if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: 32768, Out: out, Stage: "extract"}, &report); err != nil {
+		t.Fatal(err)
+	}
+	wantReport(t, report.String(), "Extract: 3 records, 0 failed, 0 over the context.\n"+
+		"  Recorded lines: 3. Found: 1 (33%). Missed: 2.\n"+
+		"  With a document: 1 of 1 found (100%).\n"+
+		"  Extra lines: 1.\n"+
+		"  Quotes that match no line: 0.\n"+
+		"  Lines of more than one record, each counted once: 1.\n")
+	// Each record keeps its own view: s-a missed the line, and s-b returned it as an extra line.
+	results := evalResults(t, out)
+	if a, b, c := results[0].Extract, results[1].Extract, results[2].Extract; len(a.Missed) != 1 || len(a.Found) != 0 ||
+		len(b.Extra) != 2 || len(b.Missed) != 1 || len(b.Found) != 0 || len(c.Missed) != 1 {
+		t.Errorf("results = %+v, %+v, %+v", a, b, c)
+	}
+}
+
+// Two lines are one line only when the pass can prove it: the same turn after the same events, as turnSources
+// proves a copied turn. A line that merely has the time and the text of another stays apart.
+func TestReflectEvalKeepsUnprovenLinesApart(t *testing.T) {
+	at := passOld.Add(5 * time.Hour)
+	force := at.Add(time.Minute).Format(time.RFC3339)
+	you := func(when, text string) archive.Line { return archive.Line{Time: when, Who: "you", Text: text} }
+	for _, c := range []struct {
+		name          string
+		first, second []archive.Line
+		quote         string // what the local model returns for the second transcript, at the time of the recorded line
+	}{
+		{"an equal line after other events",
+			personLines(at, "Add a cache.", "Never force push."),
+			personLines(at, "Add a queue.", "Never force push."), "Never force push."},
+		{"another line of the same time",
+			[]archive.Line{you(at.Format(time.RFC3339), "Add a cache."), you(force, "Never force push."), you(force, "Keep it short.")},
+			[]archive.Line{you(at.Format(time.RFC3339), "Add a cache."), you(force, "Never force push."), you(force, "Keep it short.")}, "Keep it short."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, dir, _ := passFixture(t)
+			putTranscript(t, dir, "claude/p1/s-a.jsonl", claudeHeader("s-a"), c.first)
+			putTranscript(t, dir, "claude/p1/s-b.jsonl", claudeHeader("s-b"), c.second)
+			writeRecords(t, dir, []reflectRecord{
+				evalRecord("s-a", len(c.first), reflectCorrection{Time: force, Quote: "Never force push.", Summary: "Ask before a force push.", Verdict: verdictCapture}),
+				evalRecord("s-b", len(c.second)),
+			})
+			evalAgent(t, func(req thinking.Request) (string, error) {
+				if strings.Contains(req.Input, `"session":"s-b"`) {
+					return fmt.Sprintf(`{"corrections":[{"time":%q,"quote":%q,"summary":"A summary."}]}`, force, c.quote), nil
+				}
+				return `{"corrections":[]}`, nil
+			}, nil)
+			var report bytes.Buffer
+			if err := RunReflectEval(ReflectEval{Endpoint: evalTrap(t), Model: "small", Context: 32768, Out: filepath.Join(t.TempDir(), "eval"), Stage: "extract"}, &report); err != nil {
+				t.Fatal(err)
+			}
+			wantReport(t, report.String(), "  Recorded lines: 1. Found: 0 (0%). Missed: 1.\n", "  Extra lines: 1.\n",
+				"  Lines of more than one record, each counted once: 0.\n")
 		})
 	}
 }

@@ -113,10 +113,21 @@ type evalPair struct {
 	Reason   string `json:"reason,omitempty"` // the reason of the local model
 }
 
-// evalCounts are the totals of the report.
+// evalSeen is what the records say about one line of the person. Transcripts of one family share lines, so several
+// records can name one line. Only a proven turn joins the lines of two records.
+type evalSeen struct {
+	records    int  // the records that name the line, as recorded or as found by the local model
+	recorded   bool // a record holds a correction of the line
+	local      bool // the local model returned the line
+	documented bool // an answer names a document for a recorded correction of the line
+}
+
+// evalCounts are the totals of the report. The extract part counts each line once, also a line of several records.
 type evalCounts struct {
 	records, extractFailed, extractOver              int
+	seen                                             map[string]*evalSeen // by the proven turn of the line, or else by its record and time
 	lines, found, documented, documentedFound, extra int
+	shared                                           int // the lines that more than one record names
 	unmatched                                        int
 	gitRecords                                       int // the records of the git store, which get no judge
 	groups, judgeFailed, judgeOver                   int
@@ -188,7 +199,7 @@ func RunReflectEval(e ReflectEval, out io.Writer) error {
 		records = records[:e.Sessions]
 	}
 
-	c := evalCounts{recorded: map[string]int{}, pairs: map[string]int{}}
+	c := evalCounts{seen: map[string]*evalSeen{}, recorded: map[string]int{}, pairs: map[string]int{}}
 	prev := thinking.Run
 	defer func() { thinking.Run = prev }()
 	thinking.Run = func(req thinking.Request) (thinking.Reply, error) {
@@ -240,6 +251,7 @@ func RunReflectEval(e ReflectEval, out io.Writer) error {
 		return fmt.Errorf("write the results of the check: %w", err)
 	}
 	c.records = len(records)
+	c.countLines()
 	printEval(out, e, c)
 	return nil
 }
@@ -406,7 +418,8 @@ func linesUntil(lines []archive.Line, until time.Time) []archive.Line {
 }
 
 // evalExtractPart runs the extract of the local model over the transcript of one record, and compares the lines
-// of the person that it finds with those of the record. It also counts and keeps each correction whose quote matches
+// of the person that it finds with those of the record. The result holds the view of this record, and c.seen takes
+// each line for the totals, which count a line of several records once. It also counts and keeps each correction whose quote matches
 // no line, also those of the parts before a call that fails. mismatch is the error of evalTranscript for the record,
 // and such a record fails with no call.
 func evalExtractPart(e ReflectEval, transcript string, mismatch error, r reflectRecord, answers map[string]reflectAnswer, limit int, c *evalCounts) *evalExtract {
@@ -436,6 +449,37 @@ func evalExtractPart(e ReflectEval, transcript string, mismatch error, r reflect
 		x.Outcome, x.Error = evalFailed, err.Error()
 		return x
 	}
+	// Two records name one line only with a proof, as a pass proves a copied turn: turnSources finds the one turn
+	// of each correction, and hashes every event through it. The lines of a time are one line of the totals when
+	// every correction of that time, recorded or local, has the same proven turn. Otherwise they stay a line of
+	// this record alone: an equal line after other events, or another line of the same time, is no shared line.
+	var all []reflectCorrection
+	for _, rc := range r.Corrections {
+		all = append(all, reflectCorrection{Time: rc.Time, Quote: rc.Quote})
+	}
+	for _, f := range found {
+		all = append(all, reflectCorrection{Time: f.Time, Quote: f.Quote})
+	}
+	turns := map[string]string{}
+	for i, proof := range turnSources(transcript, all) {
+		t := all[i].Time
+		if prev, ok := turns[t]; !proof.OK || (ok && prev != proof.Prefix) {
+			turns[t] = ""
+		} else {
+			turns[t] = proof.Prefix
+		}
+	}
+	seen := func(t string) *evalSeen {
+		id := "turn\x00" + turns[t]
+		if turns[t] == "" {
+			id = "record\x00" + r.File + "\x00" + t
+		}
+		if c.seen[id] == nil {
+			c.seen[id] = &evalSeen{}
+		}
+		c.seen[id].records++
+		return c.seen[id]
+	}
 	recorded := map[string][]evalQuote{}
 	documented := map[string]bool{}
 	for _, rc := range r.Corrections {
@@ -449,16 +493,12 @@ func evalExtractPart(e ReflectEval, transcript string, mismatch error, r reflect
 		local[f.Time] = append(local[f.Time], evalQuote{f.Quote, f.Summary})
 	}
 	for _, t := range sortedKeys(recorded) {
-		c.lines++
 		line := evalLine{Time: t, Recorded: recorded[t], Local: local[t]}
-		if documented[t] {
-			c.documented++
-		}
+		st := seen(t)
+		st.recorded = true
+		st.documented = st.documented || documented[t]
 		if _, ok := local[t]; ok {
-			c.found++
-			if documented[t] {
-				c.documentedFound++
-			}
+			st.local = true
 			x.Found = append(x.Found, line)
 		} else {
 			x.Missed = append(x.Missed, line)
@@ -466,11 +506,36 @@ func evalExtractPart(e ReflectEval, transcript string, mismatch error, r reflect
 	}
 	for _, t := range sortedKeys(local) {
 		if _, ok := recorded[t]; !ok {
-			c.extra++
+			seen(t).local = true
 			x.Extra = append(x.Extra, evalLine{Time: t, Local: local[t]})
 		}
 	}
 	return x
+}
+
+// countLines sets the totals of the extract part from the lines that the records name. It counts each line once: a
+// line is recorded when any record holds it, and found when the local model returned it for any record.
+func (c *evalCounts) countLines() {
+	for _, st := range c.seen {
+		if st.records > 1 {
+			c.shared++
+		}
+		switch {
+		case st.recorded:
+			c.lines++
+			if st.local {
+				c.found++
+			}
+			if st.documented {
+				c.documented++
+				if st.local {
+					c.documentedFound++
+				}
+			}
+		case st.local:
+			c.extra++
+		}
+	}
 }
 
 // evalJudgePart runs the judge of the local model over the recorded corrections of one record of the store, grouped
@@ -610,6 +675,7 @@ func printEval(w io.Writer, e ReflectEval, c evalCounts) {
 		fmt.Fprintf(w, "  With a document: %d of %d found%s.\n", c.documentedFound, c.documented, percent(c.documentedFound, c.documented))
 		fmt.Fprintf(w, "  Extra lines: %d.\n", c.extra)
 		fmt.Fprintf(w, "  Quotes that match no line: %d.\n", c.unmatched)
+		fmt.Fprintf(w, "  Lines of more than one record, each counted once: %d.\n", c.shared)
 	}
 	if e.Stage != stageExtract {
 		fmt.Fprintf(w, "Judge: %s, %d failed, %d over the context.\n", plural(c.groups, "group"), c.judgeFailed, c.judgeOver)

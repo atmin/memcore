@@ -9,6 +9,11 @@
 // lines, so the check reads the lines up to the time of the record. That is near what the pass read, and not exact.
 // It writes only results.jsonl in the folder of --out, which lies outside the folder of the store.
 //
+// Transcripts of one family share lines, so two records can name one line. The report counts such a line once: it is
+// recorded when any record holds it, and found when the model returned it for any record. Two lines are one line
+// only when they are the same turn after the same events, as a pass proves a copied turn. results.jsonl keeps the
+// view of each record.
+//
 // The judge part judges only the records of a pass on the store. The store holds no state of memory from the time of
 // a record of the git store, so such a record gets no judge, and the report counts it.
 //
