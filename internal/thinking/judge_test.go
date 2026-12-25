@@ -117,3 +117,25 @@ func TestJudgeEndpoint(t *testing.T) {
 		t.Errorf("endpoint %q, model %q", req.Endpoint, req.Model)
 	}
 }
+
+// The prompt shows the answer itself, as for extract, and Judge must read what the prompt shows.
+func TestJudgePromptShowsTheAnswer(t *testing.T) {
+	shown := examples(judgePrompt)
+	if len(shown) != 1 || !strings.HasPrefix(shown[0], `{"findings":[{"index":0,`) {
+		t.Fatalf("the examples of the prompt = %q, want one answer", shown)
+	}
+	corrections := []Correction{{Quote: "Never push without asking.", Summary: "Ask before a push."}, {Quote: "Use small commits.", Summary: "Commit small."}}
+	fakeRun(t, answer(shown[0], 0))
+	got, _, err := Judge(JudgeRequest{Corrections: corrections, Memories: []Memory{{Path: "<path>", Description: "d", Body: "b"}}})
+	if err != nil {
+		t.Fatalf("Judge refuses the example of its own prompt: %v", err)
+	}
+	// The example names a memory for the first correction, and none for the second.
+	if len(got) != 2 || got[0].Kind != Holds || got[0].Path != "<path>" || got[1].Kind != None ||
+		got[0].Reason != "<reason>" || got[1].Reason != "<reason>" {
+		t.Errorf("findings = %+v, want a holds finding and a none finding, each with the reason of the example", got)
+	}
+	if strings.Contains(judgePrompt, `"properties"`) {
+		t.Error("the prompt shows a schema, which a model copies")
+	}
+}

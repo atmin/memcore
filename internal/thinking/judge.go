@@ -37,6 +37,7 @@ type JudgeRequest struct {
 	Endpoint    string // the base URL of a local model server, or "" for Claude Code
 }
 
+// judgePrompt shows the answer itself, as extractPrompt does.
 const judgePrompt = `Standard input holds one JSON object. "corrections" lists what a person corrected in a session with a coding agent:
 each has an index, the quote of the person and a summary of the rule. "memories" lists the memories that the session
 could see: each has a path, a description and a body.
@@ -48,7 +49,10 @@ For each correction, decide which of these holds, and give one finding:
 - "unrelated": the correction concerns only the task of that session, and no future session needs it.
 
 Judge by the bodies of the memories, not by their descriptions. Copy a path exactly. Give one sentence of reason.
-Return one finding for every correction, with its index.`
+Return one finding for every correction, with its index.
+
+Answer with one JSON object of this shape, and with nothing before or after it:
+{"findings":[{"index":0,"kind":"holds","path":"<path>","reason":"<reason>"},{"index":1,"kind":"none","reason":"<reason>"}]}`
 
 const judgeSchema = `{"type":"object","properties":{"findings":{"type":"array","items":{"type":"object","properties":{"index":{"type":"integer"},"kind":{"type":"string","enum":["holds","contradicts","none","unrelated"]},"path":{"type":"string"},"reason":{"type":"string"}},"required":["index","kind","reason"]}}},"required":["findings"]}`
 

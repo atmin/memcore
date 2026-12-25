@@ -31,6 +31,8 @@ type ExtractRequest struct {
 	Unmatched func(Correction)
 }
 
+// extractPrompt shows the answer itself. A server that constrains no decoding gives the model only the schema, and
+// a model then copies the frame of the schema.
 const extractPrompt = `Standard input holds the transcript of one session between a person and a coding agent, as JSON lines.
 Each line has a time, a "who" and a text. "you" is the person. "agent" is the agent. "call" is a tool call of the agent.
 "rejected" is a call that the person rejected, and the next "you" line often gives the reason.
@@ -47,7 +49,10 @@ For each correction give:
 - "quote": the words of the person that state the correction, copied exactly from that line, at most three sentences;
 - "summary": one sentence that states the rule for a future session, without the details of this task.
 
-Return an empty list when the person corrected nothing.`
+Answer with one JSON object of this shape, and with nothing before or after it:
+{"corrections":[{"time":"<time>","quote":"<quote>","summary":"<summary>"}]}
+When the person corrected nothing, answer with this object:
+{"corrections":[]}`
 
 const extractSchema = `{"type":"object","properties":{"corrections":{"type":"array","items":{"type":"object","properties":{"time":{"type":"string"},"quote":{"type":"string"},"summary":{"type":"string"}},"required":["time","quote","summary"]}}},"required":["corrections"]}`
 
