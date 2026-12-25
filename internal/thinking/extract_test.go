@@ -95,6 +95,29 @@ func TestExtract(t *testing.T) {
 			t.Errorf("err = %v, cost %v; want an error with the cost", err, cost)
 		}
 	})
+
+	// A model that gets no constrained decoding can leave out the list of corrections. Such an answer is an error,
+	// and never an empty list.
+	for _, c := range []struct{ name, output string }{
+		{"an answer with no list", `{}`},
+		{"an answer with a null list", `{"corrections":null}`},
+		{"an answer wrapped in the schema", `{"type":"object","properties":{"corrections":[{"time":"2026-11-18T10:04:00Z","quote":"Use small commits.","summary":"Commit small."}]},"required":["corrections"]}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeRun(t, answer(c.output, 0.1))
+			got, cost, err := Extract(ExtractRequest{Transcript: tr})
+			if err == nil || !strings.Contains(err.Error(), `no list "corrections"`) || got != nil || cost != 0.1 {
+				t.Errorf("got %v, cost %v, err = %v; want an error about the list, with the cost", got, cost, err)
+			}
+		})
+	}
+
+	t.Run("an empty list", func(t *testing.T) {
+		fakeRun(t, answer(`{"corrections":[]}`, 0.1))
+		if got, _, err := Extract(ExtractRequest{Transcript: tr}); err != nil || len(got) != 0 {
+			t.Errorf("got %v, %v; want no correction and no error", got, err)
+		}
+	})
 }
 
 func TestExtractParts(t *testing.T) {

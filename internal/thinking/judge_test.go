@@ -3,6 +3,7 @@ package thinking
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -83,6 +84,21 @@ func TestJudge(t *testing.T) {
 			t.Errorf("got %+v, %v; want one unrelated finding", got, err)
 		}
 	})
+
+	// An answer with no list of findings is an error, and never a list of unrelated findings.
+	for _, c := range []struct{ name, output string }{
+		{"an answer with no list", `{}`},
+		{"an answer with a null list", `{"findings":null}`},
+		{"an answer wrapped in the schema", `{"type":"object","properties":{"findings":[{"index":0,"kind":"none","reason":"None."}]},"required":["findings"]}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fakeRun(t, answer(c.output, 0.2))
+			got, cost, err := Judge(JudgeRequest{Corrections: corrections[:1]})
+			if err == nil || !strings.Contains(err.Error(), `no list "findings"`) || got != nil || cost != 0.2 {
+				t.Errorf("got %+v, cost %v, err = %v; want an error about the list, with the cost", got, cost, err)
+			}
+		})
+	}
 
 	t.Run("no correction", func(t *testing.T) {
 		fakeRun(t)

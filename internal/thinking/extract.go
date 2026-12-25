@@ -2,6 +2,7 @@ package thinking
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -60,7 +61,8 @@ type line struct {
 // Extract returns the corrections of a transcript, and the cost of its calls. It keeps a correction only when
 // its quote matches the text of one line of the person. The correction then takes the time of that line and the
 // words as the line spells them, so nothing of the agent's own wording reaches the record. It passes each
-// correction whose quote matches no line to req.Unmatched, when that is not nil. On an error it returns no
+// correction whose quote matches no line to req.Unmatched, when that is not nil. An answer with no list of
+// corrections is an error, and an empty list is none. On an error it returns no
 // correction, with the cost so far, and req.Unmatched may already have got the corrections of earlier parts.
 func Extract(req ExtractRequest) ([]Correction, float64, error) {
 	var yours []line
@@ -95,6 +97,11 @@ func Extract(req ExtractRequest) ([]Correction, float64, error) {
 		}
 		if err := json.Unmarshal(reply.Output, &out); err != nil {
 			return nil, cost, fmt.Errorf("read the corrections of the agent: %w", err)
+		}
+		// An agent with no constrained decoding can break the schema, for example with the schema itself around
+		// the data. A missing list is an error, so it never counts as a session with no correction.
+		if out.Corrections == nil {
+			return nil, cost, errors.New(`read the corrections of the agent: the answer holds no list "corrections"`)
 		}
 		for _, c := range out.Corrections {
 			summary := strings.Join(strings.Fields(c.Summary), " ")

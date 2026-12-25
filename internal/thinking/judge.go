@@ -2,6 +2,7 @@ package thinking
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -91,6 +92,11 @@ func Judge(req JudgeRequest) ([]Finding, float64, error) {
 	}
 	if err := json.Unmarshal(reply.Output, &out); err != nil {
 		return nil, reply.Cost, fmt.Errorf("read the findings of the agent: %w", err)
+	}
+	// A missing list breaks the schema, and is an error. A list that lacks a finding is none: that correction
+	// gets an unrelated finding below.
+	if out.Findings == nil {
+		return nil, reply.Cost, errors.New(`read the findings of the agent: the answer holds no list "findings"`)
 	}
 	known := map[string]bool{}
 	for _, m := range req.Memories {
